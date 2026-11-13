@@ -458,17 +458,36 @@ def test_the_endpoint_watches_for_its_own_disconnect():
     """Without a reader, `client_state` never leaves CONNECTED and a dead
     socket is indistinguishable from an idle one — which is the whole reason
     the token was never released."""
+    # WP-1.5 renamed `_watch_for_disconnect` -> `_ws_reader` (it now also reads
+    # hud.command frames) and moved the receive loop into modules/ws_commands.py
+    # so it can be harnessed without importing main.py. The three guarantees
+    # below are unchanged; only where they are looked for moved.
     ep = _node("websocket_endpoint")
-    watcher = _node("_watch_for_disconnect")
-    check(watcher is not None, "_watch_for_disconnect exists")
-    check(ep is not None and _calls_named(ep, "_watch_for_disconnect"),
+    watcher = _node("_ws_reader")
+    check(watcher is not None, "_ws_reader (the disconnect watcher) exists")
+    check(ep is not None and _calls_named(ep, "_ws_reader"),
           "the endpoint starts a disconnect watcher for its own socket")
     check(watcher is not None and _calls_named(watcher, "_release_voice_loop"),
           "the watcher releases ownership itself — it must not wait for the "
           "handler's finally, which is blocked in the mic thread")
-    receives = any(isinstance(c, ast.Attribute) and c.attr == "receive"
-                   for c in ast.walk(watcher)) if watcher else False
-    check(receives, "and it does so by actually calling receive()")
+    loop_src = (HERE / "modules" / "ws_commands.py").read_text(encoding="utf-8")
+    loop = next((n for n in ast.walk(ast.parse(loop_src))
+                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "reader_loop"), None)
+    receives = loop is not None and any(
+        isinstance(c, ast.Attribute) and c.attr == "receive" for c in ast.walk(loop))
+    closes_in_finally = loop is not None and any(
+        isinstance(t, ast.Try) and any(_calls_named(s, "on_close") for s in t.finalbody)
+        for t in ast.walk(loop))
+    calls_loop = watcher is not None and any(
+        isinstance(c, ast.Call) and (
+            (isinstance(c.func, ast.Name) and c.func.id == "reader_loop")
+            or (isinstance(c.func, ast.Attribute) and c.func.attr == "reader_loop"))
+        for c in ast.walk(watcher))
+    check(calls_loop and receives,
+          "and it does so by actually calling receive()")
+    check(closes_in_finally,
+          "the reader loop hands back ownership in a finally (on_close), so a "
+          "crashing reader cannot keep the mic")
 
 
 def test_the_endpoint_scopes_the_wake_wait_to_its_ownership():

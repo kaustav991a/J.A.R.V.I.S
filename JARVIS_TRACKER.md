@@ -577,6 +577,34 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### MCU sprint, Phase 1 — code complete, hardware owed (2026-11-14)
+
+`JARVIS_BLUEPRINT.md` Phase 1 (Core Nervous System), WP-1.1 … WP-1.9, is on disk
+with a harness per package: **130/130 harnesses, 4525 checks, 0 failed**
+(was 121/4136). Committed locally, **not pushed** — a push touching
+`jarvis-backend/` redeploys Render; read `/health` after it.
+
+| WP | What | Harness |
+|---|---|---|
+| 1.1 | `modules/contracts.py` (+3 fixes: restart resets errors; `expired`/`live` accept `now=0.0`) | `test_contracts.py` |
+| 1.2 | `modules/config.py`, `modules/jlog.py` | `test_config_log.py` |
+| 1.3 | `modules/event_bus.py` | `test_event_bus.py` |
+| 1.4 | `socket_manager.py` — per-client writer, `cseq` (gap-free per connection) | `test_ws_hub.py` |
+| 1.5 | two-way `/ws`, `modules/ws_commands.py`, HUD `src/bus.js` | `test_ws_reader.py` |
+| 1.6 | `modules/governor.py`, non-blocking `sensors.get_system_telemetry` | `test_governor.py` |
+| 1.7 | heartbeat supervisor, one `ActionEngine`, bounded §2.8 shutdown | `test_daemon_supervisor.py` |
+| 1.8 | loop hygiene; **lifespan `import threading` shadowing — clock + model-liveness preflight had never run** | `test_loop_hygiene.py` |
+| 1.9 | `modules/orchestrator.py`; `owner_notify` desk leg → STIMULUS | `test_orchestrator.py` |
+
+**Still owed — live, at the desk (none run):**
+1. HUD console `jarvisBus.send("ping")` → rtt < 20 ms; HUD reload restores from `sys.hello`.
+2. `jarvisBus.send("stop")` silences speech.
+3. Ctrl+C exits ≤ 5 s, no "Task was destroyed but it is pending"; `id(engine)` logged once.
+4. CPU burner → `[GOVERNOR] WARN: throttling vision`, HUD gauges move.
+
+These are NOT gate rows and do not count toward §0.5; they are the sprint's own
+MCU checks.
+
 **Stamped 2026-09-05, evening. Everything below is measured, not remembered** —
 every claim in this section was re-checked against the machine at the moment it
 was written, not carried over from earlier in the day.

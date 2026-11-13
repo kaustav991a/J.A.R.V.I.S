@@ -31,6 +31,8 @@ from __future__ import annotations
 import traceback
 from typing import Awaitable, Callable, Optional
 
+from modules.contracts import Ev, Priority, Source, StimulusPayload, make_event
+
 # Injected from main.py at startup (same callbacks the daemons use).
 _broadcast_fn: Optional[Callable[[dict], Awaitable[None]]] = None
 _speak_fn: Optional[Callable[[str], Awaitable[None]]] = None
@@ -73,7 +75,8 @@ async def send_to_phone(text: str) -> bool:
 
 async def notify_owner(message: str, *, speak: bool | None = None,
                        phone: bool | None = None,
-                       hud_payload: Optional[dict] = None) -> dict:
+                       hud_payload: Optional[dict] = None,
+                       priority: Optional[Priority] = None) -> dict:
     """Fan one message out to desk HUD + desk TTS + phone.
 
     speak=False suppresses TTS (standby mode / owner known absent).
@@ -86,6 +89,8 @@ async def notify_owner(message: str, *, speak: bool | None = None,
     one failure mode an alert path must not have. An explicit True/False from the
     caller always wins.
     hud_payload overrides the default HUD frame (e.g. security_override).
+    priority (default PROACTIVE) is the Orchestrator priority of the desk TTS
+    stimulus; intruder-class callers pass Priority.SAFETY.
     Returns {"hud": bool, "tts": bool, "phone": bool} — what actually delivered.
     """
     report = {"hud": False, "tts": False, "phone": False}
@@ -110,12 +115,29 @@ async def notify_owner(message: str, *, speak: bool | None = None,
         except Exception as e:  # noqa: BLE001
             print(f"[NOTIFY] HUD leg failed: {e}", flush=True)
 
-    if speak and _speak_fn is not None:
+    if speak:
+        bus = None
         try:
-            await _speak_fn(clean)
-            report["tts"] = True
-        except Exception:  # noqa: BLE001
-            print(f"[NOTIFY] TTS leg failed:\n{traceback.format_exc()}", flush=True)
+            from modules.event_bus import get_bus
+            bus = get_bus()
+        except Exception:  # noqa: BLE001 -- no bus yet: fall back to the direct path
+            bus = None
+        if bus is not None:
+            try:
+                bus.publish(make_event(
+                    Ev.STIMULUS, Source.SYSTEM,
+                    StimulusPayload(kind="notify", say=clean),
+                    priority=priority if priority is not None else Priority.PROACTIVE,
+                    dedup_key=None))
+                report["tts"] = True      # queued for the Orchestrator, not yet spoken
+            except Exception:  # noqa: BLE001
+                print(f"[NOTIFY] TTS stimulus failed: {traceback.format_exc()}", flush=True)
+        elif _speak_fn is not None:
+            try:
+                await _speak_fn(clean)
+                report["tts"] = True
+            except Exception:  # noqa: BLE001
+                print(f"[NOTIFY] TTS leg failed: {traceback.format_exc()}", flush=True)
 
     if phone:
         report["phone"] = await send_to_phone(clean)

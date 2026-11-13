@@ -1,0 +1,65 @@
+"""config.py — one typed view of .env. New code reads settings; it never calls os.getenv."""
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent      # every path anchors here, never on cwd
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore",
+                                      case_sensitive=False)
+
+    # server
+    jarvis_host: str = "127.0.0.1"
+    jarvis_port: int = 8000
+    # voice — the three STT timings are accessibility floors (F-33). Do not lower the defaults.
+    jarvis_stt_pause_s: float = Field(2.5, ge=1.5)
+    jarvis_stt_phrase_limit_s: float = Field(30.0, ge=10.0)
+    jarvis_stt_start_timeout_s: float = Field(12.0, ge=5.0)
+    jarvis_stt_provisional_s: float = Field(0.7, ge=0.3)   # silence that starts speculative work
+    jarvis_kws: bool = True
+    jarvis_kws_wake: str = "wake up,hey jarvis,hello jarvis,jarvis"
+    jarvis_kws_stop: str = "jarvis stop,stop,quiet,enough,silence,cancel"
+    jarvis_barge_in: bool = True
+    jarvis_aec: bool = True
+    jarvis_speculative: bool = False
+    jarvis_tts_voice: str = "en-GB-RyanNeural"
+    jarvis_audio_in_device: str = ""                       # empty = system default
+    # eyes
+    jarvis_cam_sources: str = ""
+    jarvis_cam: str = "0"
+    jarvis_gesture: bool = True
+    jarvis_ambient_vision: bool = True
+    jarvis_perception_proc: bool = False                   # True = P2 process, False = thread fallback
+    jarvis_gesture_target: str = "os"                      # "os" | "hud"
+    jarvis_auto_lock: bool = True
+    jarvis_lock_after: float = 60.0
+    jarvis_never_lock: bool = False
+    # context
+    jarvis_screen_context: bool = True
+    jarvis_screen_exclude: str = "password,keepass,bitwarden,1password,incognito,inprivate,bank"
+    # proactive
+    jarvis_greet_after_s: float = 600.0
+    jarvis_greet_cooldown_s: float = 1800.0
+    # hands
+    jarvis_tv_ip: str = ""                                 # no default: an absent TV is absent
+    jarvis_city: str = ""
+    # governor
+    jarvis_cpu_high: float = 85.0
+    jarvis_loop_lag_high_ms: float = 100.0
+    # logging
+    jarvis_log_dir: str = str(BACKEND_DIR / "logs")
+    jarvis_log_jsonl: bool = True
+
+    def csv(self, name: str) -> list[str]:
+        return [part.strip() for part in str(getattr(self, name)).split(",") if part.strip()]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

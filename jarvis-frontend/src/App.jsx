@@ -31,6 +31,7 @@ import AgentTrace from "./components/AgentTrace";
 import MicIndicator from "./components/MicIndicator";
 import TaskHud from "./components/TaskHud";
 import { API_BASE, WS_BASE, API_HOST } from "./api";
+import { jarvisBus } from "./bus";
 import "./App.scss";
 
 // Background-worker lifecycle events broadcast by the Overnight Worker / Autopilot.
@@ -241,8 +242,6 @@ function App() {
 
   const socket = useRef(null);
   const commandInputRef = useRef(null);
-  const reconnectTimer = useRef(null);
-  const reconnectDelay = useRef(1000);   // backoff, 1s -> 30s
   const wsWantOpen = useRef(true);        // false once the effect unmounts
 
   // --- Keep ref in sync with state ---
@@ -306,37 +305,17 @@ function App() {
   useEffect(() => {
     wsWantOpen.current = true;
 
-    const scheduleReconnect = () => {
-      if (!wsWantOpen.current || reconnectTimer.current) return;
-      const delay = reconnectDelay.current;
-      reconnectTimer.current = setTimeout(() => {
-        reconnectTimer.current = null;
-        connect();
-      }, delay);
-      reconnectDelay.current = Math.min(delay * 2, 30000); // exponential backoff, cap 30s
-    };
-
-    const connect = () => {
-      if (!wsWantOpen.current) return;
-      try {
-        socket.current = new WebSocket(`${WS_BASE}/ws`);
-      } catch (e) {
-        setBackendUnreachable(true);
-        scheduleReconnect();
-        return;
-      }
-
-    socket.current.onopen = () => {
-      reconnectDelay.current = 1000;   // reset backoff on a healthy connection
+    // Reconnect/backoff + cseq gap detection + hud.command live in src/bus.js.
+    const legacyOnOpen = () => {
       setBackendUnreachable(false);
       setStatus("online");
     };
 
-    socket.current.onerror = () => {
+    const legacyOnError = () => {
       setBackendUnreachable(true);
     };
 
-    socket.current.onmessage = (event) => {
+    const legacyOnMessage = (event) => {
       let data;
       try {
         data = JSON.parse(event.data);
@@ -658,7 +637,7 @@ function App() {
       }
     };
 
-    socket.current.onclose = (ev) => {
+    const legacyOnClose = (ev) => {
       if (ev.code !== 1000) {
         setBackendUnreachable(true);
       }
@@ -678,19 +657,21 @@ function App() {
       setIsMapOpen(false);
       setOverlayData(null);
       setGestureState(null);   // clear the gesture chip so it can't latch after a drop
-      scheduleReconnect();     // keep trying until the backend comes back
+      // the bus keeps retrying until the backend comes back
     };
-    };  // end connect()
 
-    connect();
+    const offRaw = jarvisBus.onRaw(legacyOnMessage);
+    jarvisBus.connect(`${WS_BASE}/ws`, {
+      onopen: legacyOnOpen,
+      onerror: legacyOnError,
+      onclose: legacyOnClose,
+      onconnectfail: () => setBackendUnreachable(true),
+    });
 
     return () => {
       wsWantOpen.current = false;
-      if (reconnectTimer.current) {
-        clearTimeout(reconnectTimer.current);
-        reconnectTimer.current = null;
-      }
-      try { socket.current && socket.current.close(1000); } catch (e) { /* noop */ }
+      offRaw();
+      jarvisBus.close();
     };
   }, []);
 

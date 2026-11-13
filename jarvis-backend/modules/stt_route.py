@@ -30,6 +30,10 @@ import concurrent.futures
 
 import speech_recognition as sr
 
+# Shared pool: a per-call `with ThreadPoolExecutor()` waits for the hung call on
+# __exit__, defeating cloud_timeout (WP-1.8).
+_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="stt")
+
 # Cheap enough to run on every fallback: faster-whisper tiny.en, int8.
 _local = None
 
@@ -63,14 +67,20 @@ def transcribe(recognizer, audio, *, cloud_timeout: float = 5.0,
     if prefer_local:
         return _local_transcribe(audio), "local"
 
+    future = None
     try:
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            future = pool.submit(recognizer.recognize_google, audio)
-            return future.result(timeout=cloud_timeout).strip(), "cloud"
+        try:
+            recognizer.operation_timeout = cloud_timeout
+        except Exception:  # noqa: BLE001
+            pass
+        future = _POOL.submit(recognizer.recognize_google, audio)
+        return future.result(timeout=cloud_timeout).strip(), "cloud"
     except sr.UnknownValueError:
         # Heard, judged, rejected. Not an outage — do not guess.
         return "", "cloud"
     except concurrent.futures.TimeoutError:
+        if future is not None:
+            future.cancel()  # never wait on the hung call
         print(f"[{tag}] Cloud STT timed out ({cloud_timeout:.0f}s) — "
               f"falling back to the local model.", flush=True)
     except sr.RequestError as e:

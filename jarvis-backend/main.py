@@ -75,6 +75,8 @@ from modules import partner_contact    # --- butler: content-free contact events
 # Phase 6 – Governance Engine
 from governance_manager import governance_manager
 from socket_manager import register_client, unregister_client, send_ui_update, set_app_loop
+from socket_manager import send_to_client, schedule_to_client
+from modules import ws_commands as _ws_commands  # --- WP-1.5: hud.command intake ---
 
 # --- Global Session Tracker ---
 active_user = "KAUSTAV"
@@ -818,9 +820,13 @@ async def _stream_synthesize_speak(
     loop = asyncio.get_event_loop()
     sentence_queue: asyncio.Queue = asyncio.Queue()
 
+    stop = threading.Event()
+
     def _producer():
         try:
             for sentence in synthesize_info_gen(original_query, raw_data, active_user_, sass_index=sass_index):
+                if stop.is_set():
+                    break
                 loop.call_soon_threadsafe(sentence_queue.put_nowait, sentence)
         except Exception as exc:
             loop.call_soon_threadsafe(
@@ -834,38 +840,42 @@ async def _stream_synthesize_speak(
     t.start()
 
     full_sentences: list[str] = []
-    while True:
-        sentence = await sentence_queue.get()
-        if sentence is None:
-            break
-        # ── Barge-in: user said "stop"/"quiet" — abandon the rest of the stream ──
-        if interrupt_flag.is_set():
-            print("[BARGE-IN] Synthesis stream interrupted by user.", flush=True)
-            break
-        full_sentences.append(sentence)
-        assembled = " ".join(full_sentences).strip()
+    try:
+        while True:
+            sentence = await sentence_queue.get()
+            if sentence is None:
+                break
+            # ── Barge-in: user said "stop"/"quiet" — abandon the rest of the stream ──
+            if interrupt_flag.is_set():
+                print("[BARGE-IN] Synthesis stream interrupted by user.", flush=True)
+                stop.set()
+                break
+            full_sentences.append(sentence)
+            assembled = " ".join(full_sentences).strip()
 
-        # ── UI/Audio Concurrency: push text to UI BEFORE blocking on TTS ──────
-        if has_web_search:
-            # Progressive satellite text update
-            await safe_send_fn(
-                {
-                    "status": "search_result",
-                    "message": "SATELLITE DATA LINK",
-                    "result": assembled,
-                }
-            )
-        else:
-            # For non-web synthesis: stream each sentence progressively so the
-            # chat bubble builds up word-by-word as JARVIS speaks.
-            await safe_send_fn({"status": "complete", "result": assembled})
+            # ── UI/Audio Concurrency: push text to UI BEFORE blocking on TTS ──────
+            if has_web_search:
+                # Progressive satellite text update
+                await safe_send_fn(
+                    {
+                        "status": "search_result",
+                        "message": "SATELLITE DATA LINK",
+                        "result": assembled,
+                    }
+                )
+            else:
+                # For non-web synthesis: stream each sentence progressively so the
+                # chat bubble builds up word-by-word as JARVIS speaks.
+                await safe_send_fn({"status": "complete", "result": assembled})
 
-        # Await TTS AFTER the UI has already received the text.
-        # Phase 7.1.2 ordering: awaiting (not fire-and-forget) ensures concurrent
-        # HTTP/commands cannot interleave TTS from a prior synthesis stream.
-        await speaker.speak_text(sentence)
+            # Await TTS AFTER the UI has already received the text.
+            # Phase 7.1.2 ordering: awaiting (not fire-and-forget) ensures concurrent
+            # HTTP/commands cannot interleave TTS from a prior synthesis stream.
+            await speaker.speak_text(sentence)
+    finally:
+        stop.set()  # also on cancellation: stop generating for a dead consumer
 
-    t.join(timeout=3.0)
+    await asyncio.to_thread(t.join, 3.0)
     return " ".join(full_sentences)
 
 
@@ -935,9 +945,13 @@ async def _stream_deep_memory_speak(
     loop = asyncio.get_event_loop()
     sentence_queue: asyncio.Queue = asyncio.Queue()
 
+    stop = threading.Event()
+
     def _producer():
         try:
             for sentence in synthesize_deep_memory_gen(deep_memory_payload, active_user=active_user_):
+                if stop.is_set():
+                    break
                 loop.call_soon_threadsafe(sentence_queue.put_nowait, sentence)
         except Exception as exc:
             loop.call_soon_threadsafe(
@@ -951,23 +965,27 @@ async def _stream_deep_memory_speak(
     t.start()
 
     full_sentences: list[str] = []
-    while True:
-        sentence = await sentence_queue.get()
-        if sentence is None:
-            break
-        # ── Barge-in: abandon the deep-memory recap if the user cut JARVIS off ──
-        if interrupt_flag.is_set():
-            print("[BARGE-IN] Deep-memory stream interrupted by user.", flush=True)
-            break
-        full_sentences.append(sentence)
-        assembled = " ".join(full_sentences).strip()
-        # ── UI/Audio Concurrency: push assembled text to UI BEFORE TTS blocks ─
-        await asyncio.gather(
-            safe_send_fn({"status": "complete", "result": assembled}),
-            speaker.speak_text(sentence),
-        )
+    try:
+        while True:
+            sentence = await sentence_queue.get()
+            if sentence is None:
+                break
+            # ── Barge-in: abandon the deep-memory recap if the user cut JARVIS off ──
+            if interrupt_flag.is_set():
+                print("[BARGE-IN] Deep-memory stream interrupted by user.", flush=True)
+                stop.set()
+                break
+            full_sentences.append(sentence)
+            assembled = " ".join(full_sentences).strip()
+            # ── UI/Audio Concurrency: push assembled text to UI BEFORE TTS blocks ─
+            await asyncio.gather(
+                safe_send_fn({"status": "complete", "result": assembled}),
+                speaker.speak_text(sentence),
+            )
+    finally:
+        stop.set()  # also on cancellation: stop generating for a dead consumer
 
-    t.join(timeout=3.0)
+    await asyncio.to_thread(t.join, 3.0)
     full_text = " ".join(full_sentences).strip()
     if full_text:
         # SILENCE PROTOCOL: log terse placeholder — not the full monologue
@@ -978,9 +996,41 @@ async def _stream_deep_memory_speak(
 class BackdoorRequest(BaseModel):
     command: str
 
+# WP-1.8: strong refs to fire-and-forget tasks so they are not GC'd mid-flight,
+# and so a failure is logged instead of vanishing.
+_BG_TASKS: set = set()
+
+
+def _log_bg_task_exc(task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        from modules.jlog import get_logger
+        get_logger("SPEAK").error("background speak task failed", error=repr(exc))
+
+
+# WP-1.7: ONE ActionEngine for the whole process - the overnight worker, routines
+# and every request handler share this instance (was: a second one in lifespan).
+engine = ActionEngine()
+
+_BUS = None            # WP-1.3 EventBus, created in lifespan
+_GOVERNOR = None       # WP-1.6 Governor, created in lifespan
+_DAEMON_SUPERVISOR = None
+_ORCHESTRATOR = None  # WP-1.9 Orchestrator, created in lifespan
+_LIFESPAN_TASKS: set = set()   # strong refs to every task lifespan creates
+
+
+def _spawn_lifespan_task(coro, name=None):
+    task = asyncio.create_task(coro, name=name)
+    _LIFESPAN_TASKS.add(task)
+    task.add_done_callback(_LIFESPAN_TASKS.discard)
+    return task
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global proactive_agent, overnight_worker
+    global proactive_agent, overnight_worker, _BUS, _GOVERNOR, _DAEMON_SUPERVISOR, _ORCHESTRATOR
 
     set_app_loop(asyncio.get_running_loop())
 
@@ -1005,7 +1055,6 @@ async def lifespan(app: FastAPI):
         # because an unreachable provider is reported as UNVERIFIED rather than
         # dead — a laptop on a train must not be told its models are gone.
         # JARVIS_MODEL_PREFLIGHT=0 switches it off.
-        import threading
         threading.Thread(target=boot_preflight.log_model_liveness,
                          name="model-liveness", daemon=True).start()
     except Exception as e:  # noqa: BLE001
@@ -1015,22 +1064,47 @@ async def lifespan(app: FastAPI):
         await send_ui_update(payload)
                 
     async def global_speak(text):
-        asyncio.create_task(speaker.speak_text(text))
+        task = asyncio.create_task(speaker.speak_text(text))
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
+        task.add_done_callback(_log_bg_task_exc)
 
     # Phase 4.1: register desk delivery legs with the owner-notify fan-out so
     # proactive/worker alerts can reach HUD + TTS + phone from one call.
     from modules import owner_notify
     owner_notify.configure(safe_send_all, global_speak)
 
+    # WP-1.7 boot order (blueprint 2.8): bus -> WS hub -> governor -> daemons -> supervisor.
+    from modules.jlog import get_logger as _get_logger
+    from modules.event_bus import EventBus, set_bus
+    from modules.governor import Governor
+    import socket_manager as _socket_manager
+    _BUS = EventBus(asyncio.get_running_loop())
+    set_bus(_BUS)
+    _detach_hub = _socket_manager.attach_bus(_BUS)
+    _GOVERNOR = Governor(_BUS)
+    _gov_task = _GOVERNOR.start()
+    _get_logger("BOOT").info("engine", id=id(engine))
+
     # §3.1: in-process supervisor that restarts any daemon that crashes/wedges
     # (the standalone watchdog.py covers the whole server; this covers the daemons).
     from modules.daemon_supervisor import DaemonSupervisor
     # Don't restart daemons that exit cleanly during shutdown.
     daemon_supervisor = DaemonSupervisor(should_continue=lambda: not is_shutting_down.is_set())
+    _DAEMON_SUPERVISOR = daemon_supervisor
+    daemon_supervisor.adopt("governor", lambda: _GOVERNOR.run(), _gov_task)
+
+    # WP-1.9: the one stimulus consumer / floor arbiter. Proactive sources publish
+    # stimuli; only the Orchestrator decides what is spoken.
+    from modules.orchestrator import Orchestrator
+    _ORCHESTRATOR = Orchestrator(_BUS, speak=speaker.speak_text,
+                                 cancel_all=lambda reason: speaker.stop_audio())
+    _orch_task = _spawn_lifespan_task(_ORCHESTRATOR.run(), "orchestrator")
+    daemon_supervisor.adopt("orchestrator", lambda: _ORCHESTRATOR.run(), _orch_task)
 
     proactive_agent = ProactiveAgent(safe_send_all, global_speak, lambda: SYSTEM_ONLINE)
     daemon_supervisor.adopt("proactive", lambda: proactive_agent.start(),
-                            asyncio.create_task(proactive_agent.start()))
+                            _spawn_lifespan_task(proactive_agent.start(), "proactive"))
 
     # --- Phase 8.7: Start Overwatch Daemon ---
     overwatch_daemon = OverwatchDaemon(
@@ -1040,7 +1114,7 @@ async def lifespan(app: FastAPI):
         active_user_fn=lambda: active_user,
     )
     daemon_supervisor.adopt("overwatch", lambda: overwatch_daemon.start(),
-                            asyncio.create_task(overwatch_daemon.start()))
+                            _spawn_lifespan_task(overwatch_daemon.start(), "overwatch"))
     
     # --- Phase 5: Start Ambient Vision Daemon ---
     # JARVIS_AMBIENT_VISION=0 skips it entirely, the same opt-out the gesture
@@ -1053,6 +1127,11 @@ async def lifespan(app: FastAPI):
     # raises nothing.
     if os.getenv("JARVIS_AMBIENT_VISION", "1") == "1":
         ambient_vision_daemon.start()
+        daemon_supervisor.adopt_thread(
+            "ambient_vision",
+            is_alive=lambda: ambient_vision_daemon.thread is not None and ambient_vision_daemon.thread.is_alive(),
+            restart=ambient_vision_daemon.start,
+            stop=ambient_vision_daemon.stop)
     else:
         print("[AMBIENT VISION] disabled by JARVIS_AMBIENT_VISION=0 "
               "— scene perception and intruder detection are OFF.", flush=True)
@@ -1065,6 +1144,22 @@ async def lifespan(app: FastAPI):
         if os.getenv("JARVIS_GESTURE", "1") == "1":
             gesture_daemon.loop = asyncio.get_running_loop()
             gesture_daemon.start()
+
+            def _restart_gesture():
+                # gesture_daemon.start() is a no-op while `running` is still True,
+                # and a thread that died on an exception leaves it True — so a
+                # supervisor "restart" would do nothing until the cap. Clear the
+                # stale flag first when the thread is really gone.
+                _t = gesture_daemon.thread
+                if _t is None or not _t.is_alive():
+                    gesture_daemon.running = False
+                gesture_daemon.start()
+
+            daemon_supervisor.adopt_thread(
+                "gesture",
+                is_alive=lambda: gesture_daemon.thread is not None and gesture_daemon.thread.is_alive(),
+                restart=_restart_gesture,
+                stop=gesture_daemon.stop)
     except Exception as e:
         print(f"[GESTURE] daemon failed to start: {e}", flush=True)
 
@@ -1076,6 +1171,17 @@ async def lifespan(app: FastAPI):
         from modules.presence_probe import PresenceMonitor
         presence_monitor = PresenceMonitor()
         presence_monitor.start()
+        _pm = presence_monitor
+        # start() returns WITHOUT a thread when no phone IP/MAC is configured
+        # (self-disabled). Adopting that would read as a dead daemon: restarted
+        # every poll up to the cap, then an owner alert about a "crash" that is
+        # really a deliberate opt-out. Supervise it only when it actually runs.
+        if _pm.thread is not None:
+            daemon_supervisor.adopt_thread(
+                "presence",
+                is_alive=lambda: _pm.thread is not None and _pm.thread.is_alive(),
+                restart=_pm.start,
+                stop=_pm.stop)
     except Exception as e:
         print(f"[PRESENCE] probe failed to start: {e}", flush=True)
 
@@ -1084,13 +1190,23 @@ async def lifespan(app: FastAPI):
     scheduler_daemon = ScheduleDaemon(asyncio.get_running_loop(), active_user,
                                       is_online_fn=lambda: SYSTEM_ONLINE)
     scheduler_daemon.start()
+    _sched = {"d": scheduler_daemon}
+    _sched_loop = asyncio.get_running_loop()
+
+    def _restart_scheduler():
+        # A threading.Thread can only start once - a restart is a fresh instance.
+        _sched["d"] = ScheduleDaemon(_sched_loop, active_user,
+                                     is_online_fn=lambda: SYSTEM_ONLINE)
+        _sched["d"].start()
+    # ScheduleDaemon has no stop flag (daemon thread, dies with the process).
+    daemon_supervisor.adopt_thread("scheduler", is_alive=lambda: _sched["d"].is_alive(),
+                                   restart=_restart_scheduler)
 
     # --- Phase 7: Start Zero-CPU Routine Scheduler ---
     from modules.routines import RoutineEngine
-    engine = ActionEngine()
     routine_engine = RoutineEngine(engine.execute, global_speak)
     daemon_supervisor.adopt("routines", lambda: routine_engine.run_scheduler(),
-                            asyncio.create_task(routine_engine.run_scheduler()))
+                            _spawn_lifespan_task(routine_engine.run_scheduler(), "routines"))
 
     # --- Roadmap §1.1: Start the Overnight Worker Loop (Continuous Autonomous Agency) ---
     # Drains the durable task queue, executes queued goals with self-correction, and
@@ -1106,10 +1222,10 @@ async def lifespan(app: FastAPI):
         replan_fn=planner.replan_after_failure,
     )
     daemon_supervisor.adopt("overnight_worker", lambda: overnight_worker.start(),
-                            asyncio.create_task(overnight_worker.start()))
+                            _spawn_lifespan_task(overnight_worker.start(), "overnight_worker"))
 
     # Start the health-monitor last, after all daemons are adopted.
-    asyncio.create_task(daemon_supervisor.start())
+    _supervisor_task = _spawn_lifespan_task(daemon_supervisor.start(), "daemon_supervisor")
 
     # --- Remote access: untether J.A.R.V.I.S. from the desk ---
     # Two mutually-exclusive front doors, both routing phone commands through the
@@ -1140,6 +1256,7 @@ async def lifespan(app: FastAPI):
     # run_remote_command pipeline (brain + engine) and are spoken back. Speech onset
     # triggers barge-in. Off unless JARVIS_FULL_DUPLEX_PIPELINE=1 — the classic
     # wakeword/recorder loop remains the default so nothing existing changes.
+    _fd_engine = None
     try:
         from modules import audio_pipeline
         if audio_pipeline.is_enabled():
@@ -1177,33 +1294,60 @@ async def lifespan(app: FastAPI):
 
     yield
     print("\n[SYSTEM] Gracefully shutting down...")
-    # Signal shutdown FIRST so the daemon supervisor won't restart daemons that
-    # are about to exit cleanly.
+
+    async def _bounded(coro, label):
+        try:
+            await asyncio.wait_for(coro, 3)
+        except Exception as e:  # noqa: BLE001 - shutdown must run every step
+            _get_logger("BOOT").error(f"shutdown step '{label}' failed", error=repr(e))
+
+    # 2.8 reverse order. Signal shutdown FIRST so the daemon supervisor won't
+    # restart daemons that are about to exit cleanly.
     is_shutting_down.set()
     daemon_supervisor.is_running = False
-    try:
-        await telegram_bot.stop_bot()
-    except Exception:
-        pass
+    await _bounded(telegram_bot.stop_bot(), "telegram")
     try:
         from modules import cloud_bridge
-        await cloud_bridge.stop_bridge()
+        await _bounded(cloud_bridge.stop_bridge(), "cloud_bridge")
     except Exception:
         pass
     if proactive_agent:
         proactive_agent.is_running = False
     if overnight_worker:
         overnight_worker.is_running = False
-    ambient_vision_daemon.stop()
+    if _fd_engine is not None:
+        _fd_stop = getattr(_fd_engine, "stop", None)
+        if callable(_fd_stop):
+            await _bounded(asyncio.to_thread(_fd_stop), "full_duplex")
+    await _bounded(asyncio.to_thread(ambient_vision_daemon.stop), "ambient")
     try:
         from gesture_daemon import gesture_daemon
-        gesture_daemon.stop()
-        if presence_monitor is not None:
-            presence_monitor.stop()
+        await _bounded(asyncio.to_thread(gesture_daemon.stop), "gesture")
     except Exception:
         pass
-    is_shutting_down.set()
-    await asyncio.sleep(1)
+    if presence_monitor is not None:
+        await _bounded(asyncio.to_thread(presence_monitor.stop), "presence")
+    await _bounded(_GOVERNOR.stop(), "governor")
+    await _bounded(daemon_supervisor.stop_all(3.0), "supervisor")
+    if _ORCHESTRATOR is not None:
+        _ORCHESTRATOR.stop()
+    # Cancel + gather whatever lifespan tasks remain.
+    _left = [t for t in _LIFESPAN_TASKS if not t.done()]
+    for t in _left:
+        t.cancel()
+    if _left:
+        await asyncio.wait(_left, timeout=3)
+    # Detach the WS hub BEFORE closing the bus (send_ui_update routes through
+    # the bus while attached).
+    try:
+        _detach_hub()
+    except Exception:
+        pass
+    await _bounded(_BUS.close(), "bus")
+    set_bus(None)
+    _GOVERNOR = None
+    _ORCHESTRATOR = None
+    _BUS = None
 
 app = FastAPI(lifespan=lifespan)
 
@@ -1256,8 +1400,6 @@ else:
                                f"Run `npm run build` in jarvis-frontend."},
         )
 
-engine = ActionEngine()
-
 # --- Phase 4 regression hooks (opt-in: avoids exposing classify / speech trace in production) ---
 if os.getenv("JARVIS_REGRESSION_ROUTES") == "1":
     @app.get("/api/regression/spoken")
@@ -1287,7 +1429,11 @@ def health():
     answering and whether a HUD build is mounted, and touches no subsystem. A
     readiness probe that can itself be slow or throw is not a readiness probe.
     """
-    return {"status": "ok", "hud": _HUD_DIST.is_dir()}
+    out = {"status": "ok", "hud": _HUD_DIST.is_dir()}
+    # WP-1.7: cheap in-memory reads only - no subsystem is touched.
+    out["loop_lag_ms"] = _GOVERNOR.loop_lag_ms if _GOVERNOR is not None else 0.0
+    out["daemons"] = _DAEMON_SUPERVISOR.health_summary() if _DAEMON_SUPERVISOR is not None else {}
+    return out
 
 @app.get("/api/tv/status")
 async def tv_status():
@@ -1296,6 +1442,10 @@ async def tv_status():
 @app.get("/api/telemetry")
 async def system_telemetry():
     """Returns real-time CPU, RAM, disk, and uptime data."""
+    if _GOVERNOR is not None:
+        latest = _GOVERNOR.latest()
+        if latest:
+            return latest
     return await asyncio.to_thread(sensors.get_system_telemetry)
 
 @app.get("/api/email/summary")
@@ -3153,6 +3303,11 @@ def _claim_voice_loop(websocket) -> bool:
     return _voice_ownership.claim(websocket)
 
 
+def _get_event_bus():
+    from modules.event_bus import get_bus
+    return get_bus()
+
+
 def _release_voice_loop(websocket) -> None:
     """Give the loop up, but only if this connection is what holds it."""
     _voice_ownership.release(websocket)
@@ -3177,33 +3332,41 @@ def _wake_word_for(websocket):
             should_abort=lambda: not _voice_ownership.owns(websocket))
 
 
-async def _watch_for_disconnect(websocket, gone: asyncio.Event) -> None:
+async def _ws_reader(websocket, gone: asyncio.Event, *, origin_ok: bool) -> None:
     """The one and only reader on this socket, for the life of the connection.
 
-    Nothing in the HUD protocol travels client→server over `/ws` (click-to-talk
-    is `POST /api/listen` for exactly that reason), so this task exists purely
-    to OBSERVE the disconnect: `receive()` is what moves `client_state` to
-    DISCONNECTED, and without someone calling it a dead socket is
-    indistinguishable from an idle one.
-
-    It releases ownership itself rather than waiting for the handler's
-    `finally`, because the handler may be parked in the mic thread for another
-    five seconds and the whole point is that the next HUD gets the microphone
-    immediately.
+    WP-1.5: besides OBSERVING the disconnect (`receive()` is what moves
+    `client_state` to DISCONNECTED), it now takes `hud.command` text frames from
+    the HUD. Parsing, the 20/s rate limit, priority and local handling live in
+    modules/ws_commands.py; this wrapper injects the real bus, socket_manager
+    and speaker. It releases ownership itself rather than waiting for the
+    handler's `finally`, because the handler may be parked in the mic thread
+    for another five seconds and the next HUD should get the microphone at once.
     """
-    try:
-        while True:
-            message = await websocket.receive()
-            if message.get("type") == "websocket.disconnect":
-                break
-    except Exception:
-        # A closed socket, a cancelled task, a receive after disconnect — all
-        # of them mean the same thing here.
-        pass
-    finally:
-        gone.set()
+    from modules.event_bus import get_bus
+    import socket_manager as _sm
+
+    def _stop_audio():
+        speaker.stop_audio()
+
+    deps = _ws_commands.Deps(bus_getter=get_bus, send=send_to_client,
+                             stop_audio=_stop_audio, set_captions=_sm.set_captions)
+
+    def _on_close():
         _release_voice_loop(websocket)
         unregister_client(websocket)
+
+    await _ws_commands.reader_loop(websocket, gone, origin_ok=origin_ok,
+                                   deps=deps, on_close=_on_close)
+
+
+def _ws_origin_ok(websocket) -> bool:
+    """Same predicate the REST POSTs use (modules/local_origin.py)."""
+    try:
+        from modules import local_origin
+        return local_origin.cross_site_problem(websocket) is None
+    except Exception:  # noqa: BLE001 -- fail closed: no commands from an unjudged socket
+        return False
 
 
 @app.websocket("/ws")
@@ -3214,34 +3377,52 @@ async def websocket_endpoint(websocket: WebSocket):
     print("UI Connected to WebSocket")
     loop = asyncio.get_running_loop()
 
-    # Set the moment this client is observed to have gone. See
-    # _watch_for_disconnect — without a reader, a dead socket looks idle.
+    # sys.hello is the FIRST frame this client gets (through the per-client
+    # writer, so it carries cseq 1) and is never delayed by network I/O.
+    send_to_client(websocket, _ws_commands.build_hello(_get_event_bus))
+
+    # Set the moment this client is observed to have gone. See _ws_reader --
+    # without a reader, a dead socket looks idle.
     gone = asyncio.Event()
-    disconnect_watcher = asyncio.create_task(_watch_for_disconnect(websocket, gone))
+    disconnect_watcher = asyncio.create_task(
+        _ws_reader(websocket, gone, origin_ok=_ws_origin_ok(websocket)))
 
     async def safe_send(payload):
-        if websocket.client_state.value == 1:
-            await websocket.send_json(payload)
+        send_to_client(websocket, payload)
 
     def sync_status_update(status_str, message_str):
-        if websocket.client_state.value == 1:
-            asyncio.run_coroutine_threadsafe(
-                websocket.send_json({"status": status_str, "message": message_str}), 
-                loop
-            )
+        schedule_to_client(websocket, {"status": status_str, "message": message_str})
 
-    try:
-        weather = await sensors.get_weather_data()
-        if weather:
-            await safe_send({"status": "sync", "type": "weather", "data": weather})
-        
+    weather = None
+
+    async def _bootstrap_sync():
+        # Weather (network) + telemetry used to gate the first frame; now they
+        # trail hello in the background.
+        nonlocal weather
+        try:
+            weather = await sensors.get_weather_data()
+            if weather:
+                await safe_send({"status": "sync", "type": "weather", "data": weather})
+        except Exception as e:
+            print(f"[SYSTEM] Weather sync failed: {e}")
         # --- Phase 4: Sync real system telemetry to frontend on connect ---
         try:
             telemetry = await asyncio.to_thread(sensors.get_system_telemetry)
             await safe_send({"status": "sync", "type": "telemetry", "data": telemetry})
         except Exception as e:
             print(f"[SYSTEM] Telemetry sync failed: {e}")
-        
+
+    bootstrap_task = asyncio.create_task(_bootstrap_sync())
+
+    async def _weather_now():
+        # The briefing used to run after an awaited weather fetch. The fetch now
+        # trails hello, so wait for it (bounded: requests timeout is 5 s) rather
+        # than brief without weather on a slow API.
+        if not bootstrap_task.done():
+            await asyncio.wait({bootstrap_task}, timeout=6.0)
+        return weather
+
+    try:
         # One microphone, one wake-word loop. A second HUD (or a reloaded page
         # whose old socket has not closed yet) stays connected and keeps
         # receiving broadcasts, but does not start a rival listener.
@@ -3329,7 +3510,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 active_user = "KAUSTAV"
                 await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN OVERRIDE ACCEPTED. INITIATING BOOT...", "user": active_user})
                 await asyncio.sleep(1.0)
-                briefing_text = await asyncio.to_thread(_smart_briefing, weather, str(wake_phrase), active_user)
+                briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
                 await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
                 await speaker.speak_text(briefing_text)
 
@@ -3379,7 +3560,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     
                     await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
                     await asyncio.sleep(1.0)
-                    briefing_text = await asyncio.to_thread(_smart_briefing, weather, str(wake_phrase), active_user)
+                    briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
                     await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
                     await speaker.speak_text(briefing_text)
                     
@@ -3513,7 +3694,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         
                         await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
                         await asyncio.sleep(1.0)
-                        briefing_text = await asyncio.to_thread(_smart_briefing, weather, str(wake_phrase), active_user)
+                        briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
                         await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
                         await speaker.speak_text(briefing_text)
 
@@ -4355,3 +4536,4 @@ async def websocket_endpoint(websocket: WebSocket):
         _release_voice_loop(websocket)
         unregister_client(websocket)
         disconnect_watcher.cancel()
+        bootstrap_task.cancel()
