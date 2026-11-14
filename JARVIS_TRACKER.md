@@ -577,6 +577,60 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### WP-4.8 automated pre-gate — the first live boot, and the half that needs no hands (2026-11-15)
+
+The backend was booted live for the first time since Phase 1 (watchdog, no HUD,
+no Ollama) at `57a16a1` and probed from outside. **These are measurements, not
+targets.** The four physical checks are still owed and nothing below stands in
+for them. The full suite was **not** re-run in this pass; the five harnesses the
+changes touch were (`test_watchdog_policy`, `test_launcher`, `test_boot_preflight`,
+`test_lockdown_exits`, `test_tracker_html`).
+
+| Check | Limit | Measured | Verdict |
+|---|---|---|---|
+| Boot to `/health` 200 | 90 s (launcher) | **37 s** | ok |
+| Daemons `running` | all | **11/11**, 0 restarts | pass |
+| `loop_lag_ms` (15 samples, 1 s apart) | < 50 | max **1.44**, median **0.97** | pass |
+| RSS | — | 302 MB at first answer, **311 MB** settled | recorded |
+| Bus | — | `dropped` 0, `handler_errors` 0 | recorded |
+| `/ws` first frame | `sys.hello` | `sys.hello`, 32 ms after connect | pass |
+| `hud.command` ping round-trip (60 pings) | < 20 ms | median **0.45 ms**, p95 0.69, max 0.96 | pass |
+| `screen.context` after a real focus change (6 flips) | < 2000 ms | **242 – 994 ms**; exe and title correct | pass |
+| `hud.command` stop | clean | reached the bus, socket alive, ping answered after | **idle only** |
+
+- **Stop was measured while he was silent.** Nothing can make him speak without
+  the microphone, so stop-to-silence latency is unmeasured and stays with the
+  physical barge-in check. `wp48_pregate.py` times it if he happens to be speaking.
+- The ~1 s on five of six focus flips is the daemon's idle tick, not a stall.
+- Re-run either probe against a live backend:
+  `venv\Scripts\python.exe tools\wp48_pregate.py` (all four; `--no-focus` skips
+  the one that takes keyboard focus) and `tools\sc_latency.py`. Both live in
+  `jarvis-backend/tools/`; neither prints a window title.
+
+**Changed in this pass:**
+- **Ollama is opt-in.** `start_jarvis.ps1 -WithOllama`, `watchdog.py --with-ollama`
+  or `JARVIS_ENSURE_OLLAMA=1`. The default starts nothing: on this 16 GB box an
+  unconditional Ollama cost gigabytes while reasoning runs on cloud models. This
+  supersedes "`tools/ensure_ollama.ps1` runs before every spawn" in the Phase 4
+  section below. **The cost:** without it the boot preflight reports Ollama
+  `NOT RUNNING`, and local llava vision and the local reasoning fallback do not work.
+- **The soft lock has a panic chord: Ctrl+Alt+Shift+U** closes the overlay at
+  once, with no code and no camera, and is printed on the lock screen. The lock is
+  a deterrent, not security, so a fixed chord gives nothing away.
+  `test_lockdown_exits.py`. Not pressed on a real overlay yet.
+- `.env` (not in git): `WATCHDOG_TOKEN` was present but **empty**, so every boot
+  minted a session token and printed it into the desk log; it now holds a stable
+  random value. `JARVIS_AUTO_LOCK=0` was already set.
+
+**Found by booting, not fixed:**
+- **The Google token is dead**: `[GOOGLE AUTH] Token refresh failed: invalid_grant`
+  three times at boot. Gmail and Calendar will fail until re-auth — see "Google
+  auth — read this before touching it" below.
+
+**Still owed, with him at the desk** (`.\start_jarvis.ps1 -Dev`): face login;
+voice wake from 3 m and barge-in over the speaker; the open-palm stop; the HUD
+reticle pinch.
+
 ### MCU sprint, Phase 4 pre-flight polish — before the first `start_jarvis.ps1` (2026-11-14)
 
 **150/150 harnesses, 5707 checks, 0 failed**; the frontend builds. Committed

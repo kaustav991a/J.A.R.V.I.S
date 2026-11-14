@@ -14,6 +14,7 @@ Pure decision logic — no subprocess, no server.
 import modules.utf8_stdout  # noqa: F401
 
 import inspect
+import re
 import sys
 import io
 import os
@@ -291,11 +292,26 @@ def test_ensure_ollama_before_spawn_and_nonblocking():
     main_src = inspect.getsource(watchdog.main)
     check(main_src.index("run_ensure_ollama()") < main_src.rindex("subprocess.Popen("),
           "main() runs ensure_ollama before each spawn")
+    check(re.search(r'if opts\["with_ollama"\]:\s*\n\s*run_ensure_ollama\(\)', main_src),
+          "main() runs ensure_ollama ONLY when opted in")
 
 
 def test_with_hud_flag():
-    check(watchdog.parse_args([])["with_hud"] is False, "--with-hud is off by default")
-    check(watchdog.parse_args(["--with-hud"])["with_hud"] is True, "--with-hud parses")
+    check(watchdog.parse_args([], env={})["with_hud"] is False, "--with-hud is off by default")
+    check(watchdog.parse_args(["--with-hud"], env={})["with_hud"] is True, "--with-hud parses")
+
+
+def test_with_ollama_is_opt_in():
+    check(watchdog.parse_args([], env={})["with_ollama"] is False,
+          "Ollama is NOT ensured by default")
+    check(watchdog.parse_args(["--with-ollama"], env={})["with_ollama"] is True,
+          "--with-ollama opts in")
+    check(watchdog.parse_args([], env={"JARVIS_ENSURE_OLLAMA": "1"})["with_ollama"] is True,
+          "JARVIS_ENSURE_OLLAMA=1 opts in")
+    check(watchdog.parse_args([], env={"JARVIS_ENSURE_OLLAMA": "0"})["with_ollama"] is False,
+          "JARVIS_ENSURE_OLLAMA=0 stays off")
+    check(watchdog.parse_args(["--with-hud"], env={})["with_ollama"] is False,
+          "--with-hud alone does not start Ollama")
 
 
 def test_health_route_source_pins():
@@ -322,7 +338,7 @@ TESTS = [test_first_rapid_cycle_backs_off_not_give_up, test_gives_up_after_max_c
          test_no_probe_during_warmup, test_two_failures_then_success_resets,
          test_three_consecutive_failures_restart, test_loop_lag_threshold,
          test_missing_lag_is_not_a_failure, test_restart_goes_through_respawn_policy,
-         test_ensure_ollama_before_spawn_and_nonblocking, test_with_hud_flag,
+         test_ensure_ollama_before_spawn_and_nonblocking, test_with_hud_flag, test_with_ollama_is_opt_in,
          test_health_route_source_pins]
 
 

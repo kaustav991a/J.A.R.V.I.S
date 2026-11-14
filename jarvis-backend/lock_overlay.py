@@ -14,7 +14,8 @@ voice command "lock the screen" still calls LockWorkStation.
 
 Exits when: parent kills it (unlock), stdin reaches EOF (parent died), or a
 JARVIS_UNLOCK_CODE typed blind + Enter matches (escape hatch if the camera
-dies while locked; unset = disabled).
+dies while locked; unset = disabled), or Ctrl+Alt+Shift+U is pressed (the
+panic button: always on, needs no code and no camera).
 """
 
 import os
@@ -91,6 +92,7 @@ def main() -> int:
         # Said plainly rather than omitted. An exit the owner believes he has and
         # does not is worse than a missing line.
         exits.append("unlock code: NOT SET (JARVIS_UNLOCK_CODE)")
+    exits.append("Ctrl+Alt+Shift+U               — panic button, always works")
     tk.Label(box, text="biometric watch active — ways out:",
              fg="#3a7f74", bg=BG, font=("Consolas", 10)).pack(pady=(8, 2))
     for line in exits:
@@ -112,7 +114,33 @@ def main() -> int:
             typed.append(ev.char)
         return "break"  # swallow everything
 
-    root.bind("<Key>", on_key)
+    # Panic button: Ctrl+Alt+Shift+U closes the overlay at once, code or no code.
+    # The camera can fail to see him (a dim room is enough) and the unlock code may
+    # be unset; a keyboard exit that depends on neither means the soft lock can
+    # never cost him the desk. It is a deterrent, not security (see the docstring),
+    # so a fixed chord gives nothing away. Bound three ways because Tk reports the
+    # letter's case by Caps Lock state, and on_key is the fallback for any layout
+    # where the event pattern does not match.
+    def panic(_ev=None):
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        return "break"
+
+    def is_panic(ev) -> bool:
+        st = int(getattr(ev, "state", 0) or 0)
+        return (str(getattr(ev, "keysym", "")).lower() == "u"
+                and bool(st & 0x1) and bool(st & 0x4) and bool(st & 0x20000))
+
+    def on_key_or_panic(ev):
+        if is_panic(ev):
+            return panic()
+        return on_key(ev)
+
+    root.bind("<Key>", on_key_or_panic)
+    for seq in ("<Control-Alt-Shift-U>", "<Control-Alt-Shift-u>"):
+        root.bind(seq, panic)
     root.bind("<Button>", lambda e: "break")
 
     tick = {"on": True}

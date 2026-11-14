@@ -23,15 +23,19 @@ watchdog — it just observes the exit and respawns.
 
 USAGE
 -----
-    python watchdog.py [--with-hud]
+    python watchdog.py [--with-hud] [--with-ollama]
 
     --with-hud   also supervise the HUD (Electron) process under the same
                  RespawnPolicy. Off by default; absent = exactly the old behaviour.
+    --with-ollama  run tools/ensure_ollama.ps1 (best-effort) before every spawn.
+                 Off by default (it costs GBs of RAM on a 16 GB box); the env var
+                 JARVIS_ENSURE_OLLAMA=1 does the same.
 
 WP-4.5 self-healing: once the child has been up 30 s the watchdog probes the
 server's /health every 5 s. 3 consecutive probe failures, or loop_lag_ms > 2000,
 terminate the child and respawn it under RespawnPolicy (give-up + owner alert
-unchanged). tools/ensure_ollama.ps1 runs (best-effort) before every spawn.
+unchanged). tools/ensure_ollama.ps1 runs (best-effort) before every spawn ONLY
+with --with-ollama / JARVIS_ENSURE_OLLAMA=1.
 
 Graceful shutdown (the only clean way to stop without a restart):
     curl -X POST "http://127.0.0.1:8009/shutdown?token=YOUR_TOKEN"
@@ -368,9 +372,15 @@ def run_ensure_ollama(runner=None, script_path: str | None = None,
         return False
 
 
-def parse_args(argv=None) -> dict:
+def parse_args(argv=None, env=None) -> dict:
+    """--with-ollama or JARVIS_ENSURE_OLLAMA=1 opts in to ensure_ollama.ps1.
+    Default is OFF: on a 16 GB box an unconditional Ollama start costs gigabytes
+    of RAM while the reasoning path runs on cloud models."""
     argv = list(sys.argv[1:] if argv is None else argv)
-    return {"with_hud": "--with-hud" in argv}
+    env = os.environ if env is None else env
+    flag = str(env.get("JARVIS_ENSURE_OLLAMA", "")).strip().lower()
+    return {"with_hud": "--with-hud" in argv,
+            "with_ollama": "--with-ollama" in argv or flag in ("1", "true", "yes", "on")}
 
 
 def _hud_command() -> list[str]:
@@ -490,7 +500,8 @@ def main(argv=None) -> None:
             log(f"Failed to launch HUD: {e}. HUD supervision disabled.")
 
     while not _shutdown_event.is_set() and not gave_up:
-        run_ensure_ollama()
+        if opts["with_ollama"]:
+            run_ensure_ollama()
         log(f"Launching FastAPI server (start #{restart_count + 1})…")
         try:
             proc = subprocess.Popen(

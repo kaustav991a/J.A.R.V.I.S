@@ -177,6 +177,26 @@ def test_an_absent_code_says_so_rather_than_going_quiet():
     check("JARVIS_UNLOCK_CODE" in src, "...and names the variable that sets it")
 
 
+def test_the_panic_chord_needs_no_code_and_no_camera():
+    """Ctrl+Alt+Shift+U closes the overlay whatever else is configured. A dim
+    room defeats the camera and the code may be unset; this exit needs neither."""
+    src = _read("lock_overlay.py")
+    check('"<Control-Alt-Shift-U>"' in src and '"<Control-Alt-Shift-u>"' in src,
+          "both cases of the chord are bound (Caps Lock changes the keysym)")
+    panic = src[src.index("def panic("):src.index("def is_panic(")]
+    check("root.destroy()" in panic, "the chord destroys the overlay")
+    check("accepted" not in panic and "getenv" not in panic,
+          "...without consulting any code or environment variable")
+    handler = src[src.index("def on_key_or_panic("):src.index('root.bind("<Key>"')]
+    check(handler.index("is_panic(ev)") < handler.index("on_key(ev)"),
+          "the generic key handler checks the chord BEFORE it swallows the key")
+    check('root.bind("<Key>", on_key_or_panic)' in src,
+          "...and that handler is the one bound")
+    check("Ctrl+Alt+Shift+U" in
+          src[src.index("exits = ["):src.index("tk.Label(box, text=\"biometric")],
+          "the chord is printed on the lock screen with the other exits")
+
+
 def test_a_code_always_exists_now():
     """It defaulted to DISABLED on a barrier whose only other exit was
     biometric: `lock_overlay` returns "break" for every key when no code is set,

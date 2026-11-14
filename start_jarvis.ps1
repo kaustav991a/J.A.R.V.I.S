@@ -3,11 +3,14 @@
 #   .\start_jarvis.ps1            watchdog + backend + built HUD
 #   .\start_jarvis.ps1 -Dev       watchdog + backend + Vite + electron:dev
 #   .\start_jarvis.ps1 -NoHud     watchdog + backend only
+#   -WithOllama                   also start Ollama (tools\ensure_ollama.ps1) and
+#                                 keep it ensured on every respawn. OFF by default:
+#                                 Ollama costs GBs of RAM and reasoning is cloud-first.
 #
 # Ctrl+C or closing the HUD asks the watchdog to shut down (authenticated),
 # waits for it, and only then falls back to killing the processes THIS script
 # started. Secrets are never printed.
-param([switch]$Dev, [switch]$NoHud)
+param([switch]$Dev, [switch]$NoHud, [switch]$WithOllama)
 
 $ErrorActionPreference = 'Stop'
 
@@ -85,10 +88,15 @@ function Stop-OwnTree([int]$ProcId) {
 }
 
 try {
-    # --- Ollama (best effort) -------------------------------------------------
+    # --- Ollama (opt-in, best effort) -----------------------------------------
     $ollamaScript = $null
-    foreach ($cand in @((Join-Path $Root 'tools\ensure_ollama.ps1'), (Join-Path $Backend 'tools\ensure_ollama.ps1'))) {
-        if (Test-Path -LiteralPath $cand) { $ollamaScript = $cand; break }
+    if ($WithOllama) {
+        foreach ($cand in @((Join-Path $Root 'tools\ensure_ollama.ps1'), (Join-Path $Backend 'tools\ensure_ollama.ps1'))) {
+            if (Test-Path -LiteralPath $cand) { $ollamaScript = $cand; break }
+        }
+        if (-not $ollamaScript) { Write-Warn 'ensure_ollama.ps1 not found; Ollama not started.' }
+    } else {
+        Write-Step 'Ollama skipped (pass -WithOllama to start it).'
     }
     if ($ollamaScript) {
         Write-Step 'Ensuring Ollama is up...'
@@ -108,7 +116,9 @@ try {
     $env:PYTHONUTF8 = '1'
     $env:WATCHDOG_TOKEN = $Token
     # cmd.exe does the redirection so stdout and stderr land in the one log.
-    $cmdLine = '/c ""' + $Python + '" watchdog.py >> "' + $LogFile + '" 2>&1"'
+    $wdArgs = ''
+    if ($WithOllama) { $wdArgs = ' --with-ollama' }
+    $cmdLine = '/c ""' + $Python + '" watchdog.py' + $wdArgs + ' >> "' + $LogFile + '" 2>&1"'
     Write-Step "Starting watchdog (log: $LogFile)"
     $Watchdog = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdLine `
         -WorkingDirectory $Backend -WindowStyle Hidden -PassThru

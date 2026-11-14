@@ -56,8 +56,15 @@ check("ps1 has no && or ||",
 check("ps1 has no ternary / null-coalescing",
       lambda: not any(re.search(r"\?\?|\?\.|\)\s*\?\s|\s\?\s+\S+\s+:\s", ln)
                       for ln in lines) and "-AsHashtable" not in ps1)
-check("ps1 declares -Dev and -NoHud",
-      lambda: re.search(r"param\(\s*\[switch\]\$Dev\s*,\s*\[switch\]\$NoHud\s*\)", ps1))
+check("ps1 declares -Dev, -NoHud and -WithOllama",
+      lambda: re.search(r"param\(\s*\[switch\]\$Dev\s*,\s*\[switch\]\$NoHud\s*,"
+                        r"\s*\[switch\]\$WithOllama\s*\)", ps1))
+check("ps1 only looks for ensure_ollama inside if ($WithOllama)",
+      lambda: ps1.index("if ($WithOllama) {") < ps1.index("ensure_ollama.ps1'")
+      and ps1.index("$ollamaScript = $null") < ps1.index("if ($WithOllama) {"))
+check("ps1 forwards --with-ollama to the watchdog only when opted in",
+      lambda: re.search(r"if \(\$WithOllama\) \{ \$wdArgs = ' --with-ollama' \}", ps1)
+      and "watchdog.py' + $wdArgs" in ps1)
 check("ps1 checks venv python and .env",
       lambda: "venv\\Scripts\\python.exe" in ps1 and "'.env'" in ps1
       and "Test-Path" in ps1)
