@@ -24,7 +24,11 @@ class Settings(BaseSettings):
     jarvis_stt_provisional_s: float = Field(0.7, ge=0.3)   # silence that starts speculative work
     jarvis_kws: bool = True
     jarvis_kws_wake: str = "wake up,hey jarvis,hello jarvis,jarvis"
-    jarvis_kws_stop: str = "jarvis stop,stop,quiet,enough,silence,cancel"
+    # Only the phrases that name him interrupt speech (barge_in D4). The bare words
+    # stay in the grammar as somewhere for the recogniser to put a near-miss.
+    jarvis_kws_stop: str = ("jarvis stop,jarvis cancel,jarvis enough,jarvis quiet,hey jarvis,"
+                            "stop,quiet,enough,silence,cancel")
+    jarvis_tts_prepad_ms: int = Field(150, ge=0, le=1000)  # wake a sleeping (Bluetooth) speaker before the first word; 0 = off
     jarvis_barge_in: bool = True
     jarvis_aec: bool = True
     jarvis_speculative: bool = False

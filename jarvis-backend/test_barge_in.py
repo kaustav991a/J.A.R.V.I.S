@@ -181,7 +181,19 @@ async def test_self_echo():
     check("still ignored within 1.5 s after that sentence", r.stops == [])
     r.clock.t += 2.0                                      # beyond the window
     await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
-    check("a real 'stop' after the window interrupts", r.stops == ["voice"] and len(r.interrupted) == 1)
+    check("a bare 'stop' after the window still does not interrupt (D4)",
+          r.stops == [] and r.interrupted == [])
+    await r.close()
+
+    r = Rig(has_ref=True)
+    await r.speak("You can say jarvis stop whenever you like.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis stop", "mode": "stop"})
+    check("a sentence containing 'jarvis stop' does not interrupt itself", r.stops == [])
+    await r.pub(Ev.SPEECH_SENTENCE, {"utterance_id": "u1", "text": "Anything else?", "index": 1})
+    r.clock.t += 3.0                                      # beyond the echo window
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis stop", "mode": "stop"})
+    check("a real 'jarvis stop' after the window interrupts",
+          r.stops == ["voice"] and len(r.interrupted) == 1)
     await r.close()
 
     r = Rig(has_ref=True)
@@ -207,11 +219,46 @@ async def test_reference_rule():
     check("no AEC reference: 'jarvis stop' accepted", r.stops == ["voice"] and len(r.interrupted) == 1)
     await r.close()
 
+    # 2026-11-15, the desk: Bluetooth speaker into an open headset mic, AEC flag on.
+    # "stop" fired 9.6 s into a briefing and "enough" inside "Yes, sir?" - his own voice.
     r = Rig(has_ref=True)
     await r.speak("The forecast is clear.")
-    await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
-    check("with AEC reference: single-word stop accepted", r.stops == ["voice"])
+    for bare in ("stop", "enough", "cancel", "quiet", "silence"):
+        await r.pub(Ev.VOICE_WAKE, {"phrase": bare, "mode": "stop"})
+    check("with an AEC reference a bare stop word is STILL rejected while he speaks",
+          r.stops == [] and r.interrupted == [], str(r.stops))
+    check("...and each one is counted as ignored", r.bi.ignored == 5, str(r.bi.ignored))
     await r.close()
+
+    for phrase in ("jarvis stop", "jarvis cancel", "jarvis enough", "jarvis quiet", "hey jarvis"):
+        r = Rig(has_ref=True)
+        await r.speak("The forecast is clear.")
+        await r.pub(Ev.VOICE_WAKE, {"phrase": phrase, "mode": "stop"})
+        check(f"'{phrase}' interrupts him", r.stops == ["voice"] and len(r.interrupted) == 1,
+              str(r.stops))
+        await r.close()
+
+    r = Rig(has_ref=True)
+    await r.speak("The forecast is clear.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis", "mode": "stop"})
+    check("'jarvis' on its own is not a stop", r.stops == [])
+    await r.pub(Ev.GESTURE_INTENT, {"intent": "stop"})
+    check("the open-palm gesture is still instant", r.stops == ["gesture"])
+    await r.close()
+
+    r = Rig(has_ref=False)
+    await r.speak("The forecast is clear.")
+    await r.pub(Ev.HUD_COMMAND, {"cmd": "stop"})
+    check("the HUD stop is still instant", r.stops == ["hud"])
+    await r.close()
+
+    from modules.config import Settings
+    stop_grammar = [p.strip() for p in Settings.model_fields["jarvis_kws_stop"].default.split(",")]
+    check("the stop grammar carries every addressed phrase",
+          all(p in stop_grammar for p in ("jarvis stop", "jarvis cancel", "jarvis enough",
+                                          "jarvis quiet", "hey jarvis")), str(stop_grammar))
+    check("...and keeps the bare words as somewhere for a near-miss to land",
+          all(p in stop_grammar for p in ("stop", "enough", "cancel", "quiet")))
 
 
 async def test_grammar_swap():

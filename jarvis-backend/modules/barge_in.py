@@ -13,8 +13,18 @@ D1  SPEECH_INTERRUPTED is NOT published here. `speaker.stop_audio()` marks the
 D2  Only a spoken stop word can be his own echo. Gesture and HUD triggers skip the
     self-echo guard.
 D3  Self-echo guard: a stop phrase that appears in a recent sentence is ignored while
-    the clock is within +/-ECHO_WINDOW_S of that sentence's playback window. Without
-    an AEC reference only the two-word form ("jarvis stop") is accepted.
+    the clock is within +/-ECHO_WINDOW_S of that sentence's playback window.
+D4  While he is speaking, a SPOKEN stop must name him: "jarvis stop", "jarvis cancel",
+    "jarvis enough", "jarvis quiet", or "hey jarvis". A bare "stop" / "enough" is
+    ignored. This used to depend on whether an AEC reference was configured, and
+    `jarvis_aec` being on was taken as proof that echo was being cancelled. On the
+    desk (2026-11-15) it was not: he plays through a Bluetooth speaker into an open
+    headset microphone, and the spotter matched "stop" 9.6 s into a briefing and
+    "enough" inside "Yes, sir?" — both out of his own voice. A small grammar forces
+    every sound onto one of its few words, so a one-syllable match is not evidence.
+    The bare words stay IN the grammar on purpose: they give the recogniser somewhere
+    to put a near-miss other than "jarvis stop". The open-palm gesture and the HUD
+    stop are unaffected and instant.
 """
 from __future__ import annotations
 
@@ -36,6 +46,11 @@ _REASONS = {"voice", "gesture", "hud"}
 
 def _norm(text: str) -> str:
     return " " + re.sub(r"\W+", " ", (text or "").lower()).strip() + " "
+
+
+def _is_addressed(words: list) -> bool:
+    """True for a stop phrase that names him: "jarvis <word>" or "hey jarvis"."""
+    return len(words) >= 2 and (words[0] == "jarvis" or words[:2] == ["hey", "jarvis"])
 
 
 class BargeIn:
@@ -139,13 +154,11 @@ class BargeIn:
         if not self._active:
             return True                      # trigger() will no-op it
         words = _norm(phrase).split()
-        try:
-            has_ref = bool(self._has_ref())
-        except Exception:  # noqa: BLE001
-            has_ref = False
-        if not has_ref and not (len(words) >= 2 and words[0] == "jarvis"):
+        if not _is_addressed(words):
+            # D4: a bare stop word never interrupts him, AEC reference or not.
             self.ignored += 1
-            _log.info("stop word rejected: no AEC reference, need 'jarvis stop'", phrase=phrase)
+            _log.info("bare stop word ignored while he is speaking; say 'jarvis stop'",
+                      phrase=phrase)
             return False
         needle = " " + " ".join(words) + " "
         now = self._clock()

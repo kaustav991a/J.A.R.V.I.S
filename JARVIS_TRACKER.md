@@ -577,6 +577,49 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### Barge-in was hearing his own voice — a spoken stop must now name him (2026-11-15)
+
+**The desk's audio, as he described it:** output is an external **FINGERS
+Bluetooth speaker** (Windows lists it as `Headphones (2- FINGERS StereoCu…)` —
+it is not a headset), input is a wired **Frontech headset** microphone. So his
+voice leaves a loudspeaker and goes straight back into an open mic. That answers
+the open question in the section below: nobody said "stop" 9.6 s into the
+briefing, nor "enough" inside "Yes, sir?". The keyword spotter matched them out
+of JARVIS's own speech.
+
+- **`modules/barge_in.py`, decision D4:** while he is speaking, a spoken stop
+  interrupts only if it names him — `jarvis stop`, `jarvis cancel`,
+  `jarvis enough`, `jarvis quiet`, `hey jarvis`. A bare `stop` / `enough` /
+  `cancel` / `quiet` / `silence` is ignored and counted. This used to hinge on
+  `jarvis_aec` being on, which was read as proof that echo was being cancelled.
+  It was on, and it was not. The open-palm gesture and the HUD stop are
+  unchanged and instant.
+- The stop grammar (`jarvis_kws_stop`) gained the addressed phrases and **kept
+  the bare words** — a five-phrase grammar forces every sound onto one of five
+  phrases, so they stay as somewhere for a near-miss to land.
+- **`speaker.py` pre-pad:** after 2 s of silence, 150 ms of a 30 Hz tone at about
+  −58 dBFS plays before the first word, so a Bluetooth speaker that has powered
+  its amplifier down does not swallow it. `JARVIS_TTS_PREPAD_MS=0` turns it off.
+  It costs 150 ms on the first sentence after an idle gap, nothing otherwise.
+- `.env`: **`JARVIS_CLOUD_ORDER=groq,gemini,openrouter,nvidia`** (his call),
+  while Gemini answers 503. Resolved chain confirmed: groq first.
+
+`test_barge_in.py` 61/61; 35 harnesses touching the changed modules pass;
+`tools/audio_check.py` PASS on the FINGERS speaker at 80 % volume.
+
+**Not verified, and it matters:**
+- **Whether "jarvis stop" is actually heard over his own voice has not been
+  tried.** The rule that rejects false stops is tested; the phrase that is
+  supposed to get through, spoken by him at a talking speaker, is not. If it
+  does not, the gesture and the HUD stop are the only interrupts.
+- Whether the pre-pad saves the first word: only an ear at the desk can tell,
+  and a 30 Hz tone may be below what that speaker reproduces at all.
+- The transcript-level stop in `main.py` (`_barge_words`) still accepts a bare
+  "stop" from the STT path while he speaks. It did not fire in either log, so it
+  was left alone.
+- The briefing's wait with Groq first is expected to be about a second; it has
+  not been timed since the change.
+
 ### His first live desk run: silent, no HUD, "Booting" for a minute — what the log said (2026-11-15)
 
 Run `desk-20261115-022232.log`. Five complaints; the log gave one cause each.

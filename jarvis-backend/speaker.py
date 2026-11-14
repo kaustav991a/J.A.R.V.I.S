@@ -246,12 +246,50 @@ class _Utterance:
 class _PygameOutput:
     """The real speaker owner: speech on the music stream, effects on mixer channels."""
 
+    # A Bluetooth speaker powers its amplifier down after a few seconds of
+    # silence and takes 100-200 ms to come back, which swallows the first word
+    # of a sentence. After an idle gap, a quiet sub-audible tone is played for
+    # `jarvis_tts_prepad_ms` first. Pure digital silence would not do it: the
+    # mixer already sends that, and it is exactly what puts the speaker to sleep.
+    _PREPAD_IDLE_S = 2.0
+
+    def __init__(self) -> None:
+        self._last_audio = 0.0          # time.monotonic() when speech last played
+
+    def _prepad(self) -> None:
+        try:
+            from modules.config import get_settings
+            ms = int(get_settings().jarvis_tts_prepad_ms)
+        except Exception:  # noqa: BLE001
+            ms = 150
+        if ms <= 0 or not pygame.mixer.get_init():
+            return
+        if time.monotonic() - self._last_audio < self._PREPAD_IDLE_S:
+            return                      # he was just talking: the speaker is awake
+        try:
+            import numpy as np
+            freq, size, channels = pygame.mixer.get_init()
+            if abs(size) != 16:
+                return
+            n = int(freq * ms / 1000)
+            tone = (np.sin(2 * np.pi * 30.0 * np.arange(n) / freq) * 40).astype(np.int16)   # ~-58 dBFS, 30 Hz
+            buf = np.repeat(tone[:, None], channels, axis=1).tobytes()
+            pygame.mixer.find_channel(True).play(pygame.mixer.Sound(buffer=buf))
+            time.sleep(ms / 1000.0)
+        except Exception as e:  # noqa: BLE001 -- a failed pre-pad must never cost the sentence
+            _slog.warn("speaker pre-pad failed", err=f"{type(e).__name__}: {e}")
+
     def start(self, clip: _Clip) -> None:
+        self._prepad()
         pygame.mixer.music.load(io.BytesIO(clip.mp3), getattr(clip, "fmt", "mp3"))
         pygame.mixer.music.play()
+        self._last_audio = time.monotonic()
 
     def busy(self) -> bool:
-        return bool(pygame.mixer.music.get_busy())
+        playing = bool(pygame.mixer.music.get_busy())
+        if playing:
+            self._last_audio = time.monotonic()
+        return playing
 
     def stop(self) -> None:
         if pygame.mixer.get_init():
