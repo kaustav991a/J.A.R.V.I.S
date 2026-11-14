@@ -276,6 +276,28 @@ PROBE_MAX_FAILURES = 3        # consecutive failures that trigger a restart
 PROBE_LAG_LIMIT_MS = 2000.0   # strictly greater than this counts as a lag strike
 PROBE_LAG_STRIKES = 2         # consecutive over-limit probes that trigger a restart
 ENSURE_OLLAMA_TIMEOUT_S = 40.0
+# Limits `ollama serve` is started with: one 4-bit model, 4096 context, quantised
+# KV cache — sized so it stays inside the RX 7600's 8 GB and never spills into
+# system RAM. Mirrors $OllamaEnv in tools/ensure_ollama.ps1 (test_watchdog_policy
+# fails if they drift). A value already in the environment wins.
+OLLAMA_ENV = {
+    "OLLAMA_KEEP_ALIVE": "2m",
+    "OLLAMA_MAX_LOADED_MODELS": "1",
+    "OLLAMA_NUM_PARALLEL": "1",
+    "OLLAMA_CONTEXT_LENGTH": "4096",
+    "OLLAMA_FLASH_ATTENTION": "1",
+    "OLLAMA_KV_CACHE_TYPE": "q8_0",
+}
+CREATE_NO_WINDOW = 0x08000000   # subprocess.CREATE_NO_WINDOW; literal so it imports anywhere
+
+
+def ollama_env(base=None) -> dict:
+    """The environment for the ensure_ollama child: `base` plus OLLAMA_ENV defaults."""
+    env = dict(os.environ if base is None else base)
+    for key, value in OLLAMA_ENV.items():
+        if not str(env.get(key, "")).strip():
+            env[key] = value
+    return env
 
 
 class HealthDecider:
@@ -360,8 +382,12 @@ def run_ensure_ollama(runner=None, script_path: str | None = None,
         if script_path is None and not os.path.isfile(path):
             log(f"ensure_ollama: {path} not found — skipping.")
             return False
-        r = runner(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path],
-                   timeout=timeout, capture_output=True)
+        # Headless end to end: no console for powershell (CREATE_NO_WINDOW), and
+        # the script starts `ollama serve` with -WindowStyle Hidden.
+        r = runner(["powershell", "-NoProfile", "-WindowStyle", "Hidden",
+                    "-ExecutionPolicy", "Bypass", "-File", path],
+                   timeout=timeout, capture_output=True, env=ollama_env(),
+                   creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
         code = getattr(r, "returncode", 0)
         if code != 0:
             log(f"ensure_ollama exited {code} — continuing to spawn anyway.")

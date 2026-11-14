@@ -159,7 +159,7 @@ _LOCAL_PROVIDERS = {"ollama"}
 _CATALOGUE_URLS = {
     "groq": "https://api.groq.com/openai/v1/models",
     "openrouter": "https://openrouter.ai/api/v1/models",
-    "ollama": "http://localhost:11434/api/tags",
+    "ollama": "http://127.0.0.1:11434/api/tags",
     "gemini": "https://generativelanguage.googleapis.com/v1beta/models",
     "nvidia": "https://integrate.api.nvidia.com/v1/models",
 }

@@ -161,7 +161,7 @@ def _call_ollama_vision(img_b64: str, prompt: str = _SCREEN_PROMPT) -> str:
     """
     import requests
 
-    url = "http://localhost:11434/api/generate"
+    url = "http://127.0.0.1:11434/api/generate"
     payload = {
         "model": OLLAMA_VISION_MODEL,
         "prompt": prompt,

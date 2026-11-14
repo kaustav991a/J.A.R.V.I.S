@@ -296,6 +296,48 @@ def test_ensure_ollama_before_spawn_and_nonblocking():
           "main() runs ensure_ollama ONLY when opted in")
 
 
+def test_ollama_is_started_headless_and_inside_the_vram_budget():
+    calls = []
+
+    class _R:
+        returncode = 0
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        watchdog.run_ensure_ollama(runner=lambda cmd, **kw: calls.append((cmd, kw)) or _R(),
+                                   script_path="x/ensure_ollama.ps1")
+    cmd, kw = calls[0]
+    check("-WindowStyle" in cmd and cmd[cmd.index("-WindowStyle") + 1] == "Hidden",
+          "powershell is asked for a hidden window")
+    check(kw.get("creationflags") == (watchdog.CREATE_NO_WINDOW if os.name == "nt" else 0),
+          "the child is created with CREATE_NO_WINDOW on Windows")
+    check(watchdog.CREATE_NO_WINDOW == 0x08000000, "CREATE_NO_WINDOW is the Win32 value")
+    env = kw.get("env") or {}
+    check(all(env.get(k) for k in watchdog.OLLAMA_ENV), "every OLLAMA_* limit reaches the child")
+
+    want = {"OLLAMA_KEEP_ALIVE": "2m", "OLLAMA_MAX_LOADED_MODELS": "1",
+            "OLLAMA_NUM_PARALLEL": "1", "OLLAMA_CONTEXT_LENGTH": "4096",
+            "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}
+    check(watchdog.OLLAMA_ENV == want, "the limits are the six agreed values")
+    check(watchdog.ollama_env({}) == want, "an empty environment gets all six defaults")
+    check(watchdog.ollama_env({"OLLAMA_KEEP_ALIVE": "10m"})["OLLAMA_KEEP_ALIVE"] == "10m",
+          "a value already set by the user wins")
+    check(watchdog.ollama_env({"PATH": "p"})["PATH"] == "p", "the rest of the environment is kept")
+
+    ps1 = open(os.path.join(os.path.dirname(os.path.abspath(watchdog.__file__)), "..",
+                            "tools", "ensure_ollama.ps1"), encoding="utf-8").read()
+    block = ps1[ps1.index("$OllamaEnv = [ordered]@{"):]
+    block = block[:block.index("}")]
+    in_ps1 = dict(re.findall(r"(OLLAMA_\w+)\s*=\s*'([^']*)'", block))
+    check(in_ps1 == watchdog.OLLAMA_ENV,
+          f"ensure_ollama.ps1 and watchdog.OLLAMA_ENV carry the same table, ps1 has {in_ps1}")
+    check(re.search(r"Start-Process -FilePath \$exe -ArgumentList 'serve' -WindowStyle Hidden", ps1),
+          "the script starts `ollama serve` with a hidden window")
+    starts = [ln for ln in ps1.splitlines() if ln.lstrip().startswith("Start-Process")]
+    check(len(starts) == 1 and "ollama app" not in starts[0],
+          "that is the only process it starts — never the tray app")
+
+
 def test_with_hud_flag():
     check(watchdog.parse_args([], env={})["with_hud"] is False, "--with-hud is off by default")
     check(watchdog.parse_args(["--with-hud"], env={})["with_hud"] is True, "--with-hud parses")
@@ -339,6 +381,7 @@ TESTS = [test_first_rapid_cycle_backs_off_not_give_up, test_gives_up_after_max_c
          test_three_consecutive_failures_restart, test_loop_lag_threshold,
          test_missing_lag_is_not_a_failure, test_restart_goes_through_respawn_policy,
          test_ensure_ollama_before_spawn_and_nonblocking, test_with_hud_flag, test_with_ollama_is_opt_in,
+         test_ollama_is_started_headless_and_inside_the_vram_budget,
          test_health_route_source_pins]
 
 

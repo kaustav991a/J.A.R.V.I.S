@@ -2,8 +2,19 @@
   ensure_ollama.ps1 -- make sure the local model server is actually listening.
 
   Run by hand:   powershell -ExecutionPolicy Bypass -File tools\ensure_ollama.ps1
-  Run at logon:  registered as the scheduled task "JARVIS ensure ollama"
-                 (see tools\install_ollama_task.ps1)
+  On demand:     .\start_jarvis.ps1 -WithOllama   /   watchdog.py --with-ollama
+  At logon:      NOT by default any more (2026-11-15). Ollama is opt-in on this
+                 16 GB box; tools\install_ollama_task.ps1 still exists for anyone
+                 who wants the logon task back.
+
+  VRAM LIMITS
+  -----------
+  The server is started with the limits in $OllamaEnv below, so one 4-bit model
+  fits inside the RX 7600's 8 GB and nothing spills into system RAM. They are
+  applied only where the variable is not already set, so a User-level value
+  wins. watchdog.py OLLAMA_ENV carries the same table (test_watchdog_policy.py
+  fails if the two drift). They only take effect on a server THIS script
+  starts: one that is already listening keeps whatever it was started with.
 
   WHY THIS EXISTS
   ---------------
@@ -56,7 +67,24 @@ if (-not (Test-Path $exe)) {
     exit 2
 }
 
-Write-Output "[ensure_ollama] not listening -- starting: $exe serve"
+# One model, 4096 context, quantised KV cache: sized for 8 GB of VRAM.
+$OllamaEnv = [ordered]@{
+    OLLAMA_KEEP_ALIVE        = '2m'
+    OLLAMA_MAX_LOADED_MODELS = '1'
+    OLLAMA_NUM_PARALLEL      = '1'
+    OLLAMA_CONTEXT_LENGTH    = '4096'
+    OLLAMA_FLASH_ATTENTION   = '1'
+    OLLAMA_KV_CACHE_TYPE     = 'q8_0'
+}
+foreach ($k in $OllamaEnv.Keys) {
+    if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($k))) {
+        [Environment]::SetEnvironmentVariable($k, $OllamaEnv[$k], 'Process')
+    }
+}
+
+# `serve`, never `ollama app.exe`: the tray app is the thing that used to appear
+# at logon. -WindowStyle Hidden: no console window, ever.
+Write-Output "[ensure_ollama] not listening -- starting headless: $exe serve"
 Start-Process -FilePath $exe -ArgumentList 'serve' -WindowStyle Hidden | Out-Null
 
 # Wait for READY, not merely for the process to exist: a started process that is

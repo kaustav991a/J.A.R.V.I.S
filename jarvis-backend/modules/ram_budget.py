@@ -90,7 +90,7 @@ _cache: dict = {"tags": (0.0, None), "ps": (0.0, None)}
 
 
 def _base_url() -> str:
-    return (os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
+    return (os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
             .rsplit("/api/", 1)[0])
 
 

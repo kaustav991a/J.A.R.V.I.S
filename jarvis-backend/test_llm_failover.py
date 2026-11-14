@@ -11,6 +11,7 @@ failing ollama to the next provider. `requests` is faked; no real HTTP.
 """
 
 import json as _json
+import time
 import types
 
 from modules import llm_router
@@ -203,17 +204,236 @@ def test_duplicates_are_collapsed_order_preserved():
 def test_cloud_first_puts_the_chain_ahead_of_local():
     """cloud_first is this box's configured mode (17GB, CPU-only), so the chain
     must lead and ollama must be the tail, not the head."""
-    saved_mode = llm_router.LLM_MODE
+    saved_mode = llm_router.BRAIN_MODE
     restore = _with_env(JARVIS_CLOUD_ORDER="gemini,groq")
-    llm_router.LLM_MODE = "cloud_first"
+    llm_router.BRAIN_MODE = "cloud"
     try:
         order = llm_router._route_order("standard", None)
         check(order[0] == "gemini", f"cloud_first must lead with gemini, got {order}")
         check(order[-1] == "ollama" or "ollama" not in order,
               f"ollama must be the last resort, got {order}")
     finally:
-        llm_router.LLM_MODE = saved_mode
+        llm_router.BRAIN_MODE = saved_mode
         restore()
+    from modules import brain_mode
+    check(brain_mode.resolve_mode("", "cloud_first") == "cloud",
+          "the legacy JARVIS_LLM_MODE=cloud_first still means cloud")
+    check(brain_mode.resolve_mode("hybrid", "cloud_first") == "hybrid",
+          "an explicit JARVIS_BRAIN_MODE beats the legacy variable")
+    check(brain_mode.resolve_mode("hybird", "cloud_first") == "cloud"
+          and brain_mode.resolve_mode("nonsense", None) == "hybrid",
+          "a typo is treated as unset, never as a mode nobody chose")
+
+
+# ── JARVIS_BRAIN_MODE: hybrid routing (modules/brain_mode.py) ────────────────
+_LIGHT = [{"role": "system", "content": "You are JARVIS."},
+          {"role": "user", "content": "set the volume to 30 percent"}]
+
+
+def _hybrid(state="warm", mode="hybrid", num_ctx=8192, cold_wait=False):
+    """Pin the router to a mode and a fake local state. Returns (restore, warmed)."""
+    saved = (llm_router.BRAIN_MODE, llm_router._local_state, llm_router._warm_local,
+             llm_router.LOCAL_NUM_CTX, llm_router.LOCAL_COLD_WAIT,
+             llm_router._ollama_down_until)
+    env = _with_env(JARVIS_CLOUD_ORDER="gemini,groq", GEMINI_API_KEY="k")
+    warmed = []
+    llm_router.BRAIN_MODE = mode
+    llm_router._local_state = lambda model=None: state
+    llm_router._warm_local = lambda model=None: warmed.append(model) or True
+    llm_router.LOCAL_NUM_CTX = num_ctx
+    llm_router.LOCAL_COLD_WAIT = cold_wait
+    llm_router._ollama_down_until = 0.0
+
+    def restore():
+        (llm_router.BRAIN_MODE, llm_router._local_state, llm_router._warm_local,
+         llm_router.LOCAL_NUM_CTX, llm_router.LOCAL_COLD_WAIT,
+         llm_router._ollama_down_until) = saved
+        env()
+    return restore, warmed
+
+
+def _user(text):
+    return [_LIGHT[0], {"role": "user", "content": text}]
+
+
+def test_hybrid_sends_a_light_turn_local_first():
+    restore, warmed = _hybrid("warm")
+    try:
+        order = llm_router._route_order("standard", None, _LIGHT, 600)
+        check(order[0] == "ollama", f"a light turn leads with ollama, got {order}")
+        check(order[1:] == ["gemini", "groq"], f"the cloud chain is still the fallback, got {order}")
+        check(not warmed, "a warm model is not re-warmed")
+        for text in ("what's the time in tokyo", "pause the music", "turn the tv off",
+                     "start a 10 minute timer", "how are you today", "open notepad"):
+            o = llm_router._route_order("standard", None, _user(text), 600)
+            check(o[0] == "ollama", f"{text!r} is a light turn, got {o}")
+    finally:
+        restore()
+
+
+def test_hybrid_escalates_heavy_requests_to_the_cloud():
+    restore, _w = _hybrid("warm")
+    try:
+        for text, kind in (
+                ("debug this traceback from my python script", "code"),
+                ("write a function that parses the csv", "code"),
+                ("what is this error on my screen", "screen"),
+                ("research the best 4k monitors and compare them", "research"),
+                ("explain in detail how transformers work step by step", "reasoning"),
+                ("write me an essay about the roman empire", "reasoning"),
+                ("word " * 80, "long")):
+            o = llm_router._route_order("standard", None, _user(text), 600)
+            check(o[0] == "gemini" and o[-1] == "ollama",
+                  f"a {kind} request leads with the cloud, got {o} for {text[:40]!r}")
+        o = llm_router._route_order("heavy", None, _LIGHT, 600)
+        check(o[0] == "gemini", f"complexity='heavy' still forces the cloud, got {o}")
+    finally:
+        restore()
+
+
+def test_hybrid_never_sends_a_prompt_that_does_not_fit_locally():
+    """Ollama drops the START of an oversized prompt — the persona and the action
+    catalogue — without an error. That turn must go to the cloud instead."""
+    big = [{"role": "system", "content": "x" * 18000}, _LIGHT[1]]     # the measured brain payload
+    restore, _w = _hybrid("warm", num_ctx=4096)
+    try:
+        o = llm_router._route_order("standard", None, big, 600)
+        check(o[0] == "gemini", f"an 18k-char prompt does not fit 4096 and goes cloud, got {o}")
+    finally:
+        restore()
+    restore, _w = _hybrid("warm", num_ctx=8192)
+    try:
+        o = llm_router._route_order("standard", None, big, 600)
+        check(o[0] == "ollama", f"the same prompt fits 8192 and stays local, got {o}")
+    finally:
+        restore()
+
+
+def test_hybrid_falls_back_to_the_cloud_when_ollama_is_offline():
+    restore, warmed = _hybrid("down")
+    try:
+        o = llm_router._route_order("standard", None, _LIGHT, 600)
+        check(o[0] == "gemini", f"ollama down: the cloud leads, got {o}")
+        check(not warmed, "a server that is down is not asked to warm a model")
+    finally:
+        restore()
+    # ...and end to end: the turn is ANSWERED, by the cloud, without touching ollama.
+    restore, _w = _hybrid("down")
+    saved = (llm_router._call_ollama, llm_router._call_gemini)
+    called = []
+    llm_router._call_ollama = lambda *a, **k: called.append("ollama") or "local"
+    llm_router._call_gemini = lambda *a, **k: called.append("gemini") or "from the cloud"
+    try:
+        out = llm_router.universal_llm_call(_LIGHT, max_tokens=600)
+        check(out == "from the cloud" and called == ["gemini"],
+              f"offline fallback answers from the cloud only, got {out!r} via {called}")
+    finally:
+        llm_router._call_ollama, llm_router._call_gemini = saved
+        restore()
+
+
+def test_hybrid_uses_the_cloud_while_the_local_model_is_cold_and_warms_it():
+    """A cold load was measured at 16-22 s. That turn goes to the cloud and the
+    model is loaded in the background, so the next one is local."""
+    restore, warmed = _hybrid("cold")
+    try:
+        o = llm_router._route_order("standard", None, _LIGHT, 600)
+        check(o[0] == "gemini", f"cold model: this turn leads with the cloud, got {o}")
+        check(len(warmed) == 1, "and one background warm-up is started")
+        llm_router._route_order("heavy", None, _LIGHT, 600)
+        llm_router._route_order("standard", None, _user("debug this python script"), 600)
+        check(len(warmed) == 1, "a turn that was going to the cloud anyway warms nothing")
+    finally:
+        restore()
+    restore, warmed = _hybrid("cold", cold_wait=True)
+    try:
+        o = llm_router._route_order("standard", None, _LIGHT, 600)
+        check(o[0] == "ollama" and not warmed,
+              f"JARVIS_LOCAL_COLD_WAIT=1 waits for the local model instead, got {o}")
+    finally:
+        restore()
+
+
+def test_local_mode_never_names_a_cloud_provider():
+    restore, _w = _hybrid("down", mode="local")
+    try:
+        for cx in ("standard", "heavy"):
+            o = llm_router._route_order(cx, None, _user("debug this python traceback"), 600)
+            check(o == ["ollama"], f"local mode is ollama only ({cx}), got {o}")
+    finally:
+        restore()
+
+
+def test_cloud_mode_ignores_the_local_state():
+    restore, warmed = _hybrid("warm", mode="cloud")
+    try:
+        o = llm_router._route_order("standard", None, _LIGHT, 600)
+        check(o[0] == "gemini" and o[-1] == "ollama" and not warmed,
+              f"cloud mode leads with the cloud for a light turn, got {o}")
+    finally:
+        restore()
+
+
+def test_the_local_probe_reads_api_ps():
+    saved = (llm_router.requests, llm_router._ollama_down_until, llm_router.LOCAL_MODEL)
+    llm_router._ollama_down_until = 0.0
+    llm_router.LOCAL_MODEL = "llama3.2:3b"
+
+    class _R:
+        def __init__(self, models):
+            self._m = models
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"models": [{"name": n} for n in self._m]}
+
+    class ConnectionError(Exception):       # same NAME as requests' own
+        pass
+
+    def fake(get):
+        llm_router._local_probe.update(at=0.0, model=None)
+        llm_router.requests = types.SimpleNamespace(get=get)
+        return llm_router._local_state()
+
+    urls = []
+    try:
+        check(fake(lambda url, timeout: urls.append(url) or _R(["llama3.2:3b"])) == "warm",
+              "the model listed by /api/ps is warm")
+        check(urls and urls[0].endswith("/api/ps"), f"the probe asks /api/ps, got {urls}")
+        check(fake(lambda url, timeout: _R(["llava:latest"])) == "cold",
+              "a server holding a different model is cold for this one")
+        check(fake(lambda url, timeout: _R([])) == "cold", "a server holding nothing is cold")
+
+        def refuse(url, timeout):
+            raise ConnectionError("refused")
+        check(fake(refuse) == "down", "a refused connection is down")
+
+        def odd(url, timeout):
+            raise ValueError("not json")
+        check(fake(odd) == "unknown", "anything else is unknown, not down")
+        llm_router._ollama_down_until = time.monotonic() + 60
+        check(fake(lambda url, timeout: _R(["llama3.2:3b"])) == "down",
+              "an open local breaker reads as down without probing")
+    finally:
+        llm_router.requests, llm_router._ollama_down_until, llm_router.LOCAL_MODEL = saved
+        llm_router._local_probe.update(at=0.0, model=None)
+
+
+def test_every_local_request_pins_the_context_and_the_keep_alive():
+    saved = (llm_router.requests, llm_router.LOCAL_NUM_CTX, llm_router.LOCAL_KEEP_ALIVE)
+    sent = []
+    llm_router.LOCAL_NUM_CTX, llm_router.LOCAL_KEEP_ALIVE = 8192, "2m"
+    llm_router.requests = types.SimpleNamespace(
+        post=lambda url, json=None, timeout=None, **k: sent.append(json) or FakeResp(content="ok"))
+    try:
+        llm_router._call_ollama(_LIGHT, 0.0, 50, False, False, None, 5)
+        check(sent and sent[0]["options"].get("num_ctx") == 8192,
+              "num_ctx is sent, so the server default cannot truncate a prompt that was judged to fit")
+        check(sent[0].get("keep_alive") == "2m", "keep_alive is sent, so VRAM is released when idle")
+    finally:
+        llm_router.requests, llm_router.LOCAL_NUM_CTX, llm_router.LOCAL_KEEP_ALIVE = saved
 
 
 def test_a_llava_model_is_still_local_only():
@@ -232,7 +452,16 @@ TESTS = [test_empty_200_nonstream_raises, test_whitespace_200_nonstream_raises,
          test_a_typo_cannot_silence_the_cloud,
          test_duplicates_are_collapsed_order_preserved,
          test_cloud_first_puts_the_chain_ahead_of_local,
-         test_a_llava_model_is_still_local_only]
+         test_a_llava_model_is_still_local_only,
+         test_hybrid_sends_a_light_turn_local_first,
+         test_hybrid_escalates_heavy_requests_to_the_cloud,
+         test_hybrid_never_sends_a_prompt_that_does_not_fit_locally,
+         test_hybrid_falls_back_to_the_cloud_when_ollama_is_offline,
+         test_hybrid_uses_the_cloud_while_the_local_model_is_cold_and_warms_it,
+         test_local_mode_never_names_a_cloud_provider,
+         test_cloud_mode_ignores_the_local_state,
+         test_the_local_probe_reads_api_ps,
+         test_every_local_request_pins_the_context_and_the_keep_alive]
 
 
 def main():

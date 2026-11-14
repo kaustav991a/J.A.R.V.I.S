@@ -577,6 +577,80 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### Local-first hybrid brain on the RX 7600 — measured, not yet run through the real brain (2026-11-15)
+
+**This box is not CPU-only.** Ollama 0.33.1 runs every installed model at
+`100% GPU` on the RX 7600 (8 GB). Older notes that say "17 GB CPU-only" are
+wrong about the GPU. 33 harnesses that touch the changed modules pass; the full
+suite was **not** re-run. **No real spoken or typed turn has gone through
+`brain.py` in hybrid mode yet** — the live check below used brain-sized prompts
+against the router, with the cloud legs stubbed so nothing was billed.
+
+**Nothing starts Ollama at logon any more.** Removed: the Startup shortcut
+`Ollama.lnk` (it launched the tray app, `ollama app.exe`) and the scheduled task
+`JARVIS ensure ollama` (a logon PowerShell — the console flash). Ollama runs only
+with `start_jarvis.ps1 -WithOllama` / `watchdog.py --with-ollama` /
+`JARVIS_ENSURE_OLLAMA=1`, headless (`ollama serve`, hidden window,
+`CREATE_NO_WINDOW`). An Ollama update may put the Startup shortcut back.
+
+**VRAM limits** — User environment variables, and the same six in
+`tools/ensure_ollama.ps1` and `watchdog.OLLAMA_ENV` (a harness fails if they
+drift): `OLLAMA_KEEP_ALIVE=2m`, `OLLAMA_MAX_LOADED_MODELS=1`,
+`OLLAMA_NUM_PARALLEL=1`, `OLLAMA_CONTEXT_LENGTH=4096`, `OLLAMA_FLASH_ATTENTION=1`,
+`OLLAMA_KV_CACHE_TYPE=q8_0`.
+
+| Installed model (all 4-bit) | VRAM @4096 | VRAM @8192 | tok/s | one-action JSON turn | cold load |
+|---|---|---|---|---|---|
+| **`llama3.2:3b`** — configured | 2.3 GB | 2.7 GB | 85 | 0.3 s | 16–22 s |
+| `llama3:8b` | 4.8 GB | 5.2 GB | 51 | 0.55 s | 28–33 s |
+| `qwen2.5-coder:latest` | 4.6 GB | — | 47 | 1.1 s | 24 s |
+| `llava:latest` (vision) | not measured | | | | |
+
+All three text models gave the right action on 4/4 one-step commands. The 3B is
+chosen because the 8B's cold load is longer than `JARVIS_LOCAL_TIMEOUT` (30 s):
+its first turn after every idle unload would trip the local breaker. No pull needed.
+
+**`JARVIS_BRAIN_MODE` = `cloud` | `hybrid` | `local`** (`modules/brain_mode.py`,
+`modules/config.py`; `.env` now says `hybrid`). It supersedes `JARVIS_LLM_MODE`.
+- Tier 0 `fast_path.py`: unchanged, no model.
+- Tier 1 local: a light turn, **only** while the model is loaded and the prompt fits.
+- Tier 2 cloud cascade: code/debugging, screen or error analysis, research, long
+  reasoning, `complexity="heavy"`, a prompt that does not fit, Ollama down or cold.
+- `local`: Ollama only; nothing is sent to a cloud, and a turn fails if it cannot answer.
+
+**Three things that decide how local it really is — read these:**
+- **The brain prompt does not fit 4096.** Logged payloads are 13–24k chars
+  (~3.7–6.6k tokens). Ollama does not refuse an oversized prompt, it drops the
+  START — the persona and the action catalogue. So the router sends a prompt
+  that does not fit to the cloud, and at 4096 that is every main brain turn.
+  `.env` therefore sets **`JARVIS_LOCAL_NUM_CTX=8192`** for JARVIS's own requests
+  (2.7 GB, 100% GPU, measured); the server default stays 4096 as asked. **His to
+  overturn:** set it to 4096 and hybrid becomes cloud for everything but the
+  small helper prompts.
+- **`OLLAMA_KEEP_ALIVE=2m` means a 16–22 s reload after two idle minutes.** The
+  router does not make him wait for it: that turn goes to the cloud and the model
+  is loaded in the background, so the next one is local. Cost: one cloud call per
+  idle gap. `JARVIS_LOCAL_COLD_WAIT=1` waits instead.
+- **`localhost` cost 2.04 s per request** on this machine (IPv6 first, Ollama
+  listens on IPv4); `127.0.0.1` is 2 ms. Every Ollama URL default is now
+  `127.0.0.1` — router, local vision, RAM budget, boot preflight.
+
+**Live, router level** (real Ollama, 17.7k-char prompt): cold turn → cloud + warm-up,
+model warm 16 s later; then 2.5 s, 0.32 s, 0.41 s local with correct JSON; a
+"debug this traceback" turn → cloud.
+
+**Not done, not hidden:**
+- The agent tool loop (`universal_tool_call`) is still cloud-only, by the standing
+  decision recorded in `llm_router.py`. One-step actions go local through the
+  brain's JSON path, not through it.
+- **Benglish.** Gemini was made primary on 2026-08-15 because it handles romanised
+  Bengali better than a small llama. Hybrid now gives light turns to a 3B model and
+  nothing detects the language. Unmeasured; likely worse. `JARVIS_BRAIN_MODE=cloud`
+  restores the old behaviour.
+- The tier keywords are a first guess with no live traffic behind them.
+- Local vision still needs Ollama running; llava and the text model swap in VRAM
+  (`MAX_LOADED_MODELS=1`), so a vision turn evicts the text model.
+
 ### WP-4.8 automated pre-gate — the first live boot, and the half that needs no hands (2026-11-15)
 
 The backend was booted live for the first time since Phase 1 (watchdog, no HUD,

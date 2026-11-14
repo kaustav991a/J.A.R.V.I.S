@@ -10,6 +10,10 @@ only escalates to the cloud (Groq / Anthropic via the heavy path) when:
   B) the caller flags the task as `complexity="heavy"` (complex coding, Figma→HTML,
      architecture design) where an 8B local model will struggle.
 
+2026-11-15: which half leads is now JARVIS_BRAIN_MODE = cloud | hybrid | local
+(modules/brain_mode.py). In hybrid a light turn goes local only while the model
+is loaded and the prompt fits LOCAL_NUM_CTX; everything else leads with the cloud.
+
 The Vision Cortex passes `model="llava:latest"` (or sets OLLAMA_VISION_MODEL) and is
 pinned to local-only — visual data never leaves the machine.
 
@@ -21,12 +25,19 @@ or a generator of string chunks (stream=True). Two new optional kwargs were adde
 import os
 import json
 import time
+import threading
 import requests
+from modules import brain_mode as _brain_mode
 from modules.groq_key_manager import groq_model, run_with_key_rotation
 
 # --- Configuration (all env-overridable) ------------------------------------
-OLLAMA_URL        = os.getenv("OLLAMA_URL", "http://localhost:11434/api/chat")
-LOCAL_MODEL       = os.getenv("OLLAMA_MODEL", "llama3:8b")          # primary reasoning
+OLLAMA_URL        = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
+# llama3.2:3b, measured on the RX 7600 on 2026-11-15 against the other installed
+# 4-bit models: 85 tok/s and 2.3 GB at 100% GPU (2.7 GB at an 8192 context), a
+# one-action JSON turn in ~0.3 s. llama3:8b: 51 tok/s, 4.8 GB, and a 28-33 s cold
+# load — longer than LOCAL_TIMEOUT, so its first turn after every idle unload
+# would trip the local breaker. qwen2.5-coder: 47 tok/s, ~1.1 s a turn.
+LOCAL_MODEL       = os.getenv("OLLAMA_MODEL", "llama3.2:3b")        # primary local reasoning
 VISION_MODEL      = os.getenv("OLLAMA_VISION_MODEL", "llava:latest")  # vision cortex
 GROQ_MODEL        = groq_model()
 # Agentic core: tool turns need a strong tool-use model. The 8B instant model
@@ -66,6 +77,38 @@ LLM_MODE          = os.getenv("JARVIS_LLM_MODE", "local_first").strip().lower()
 # After the local route fails, skip it for this many seconds so we don't pay the
 # timeout on every subsequent call while Ollama is down/slow/cold.
 LOCAL_COOLDOWN    = float(os.getenv("JARVIS_LOCAL_COOLDOWN", "120"))
+
+
+def _brain_settings():
+    """(mode, num_ctx, cold_wait) from modules.config, falling back to the raw
+    environment if pydantic-settings is not importable in this process."""
+    explicit = os.getenv("JARVIS_BRAIN_MODE", "")
+    num_ctx, cold_wait = os.getenv("JARVIS_LOCAL_NUM_CTX", "4096"), os.getenv("JARVIS_LOCAL_COLD_WAIT", "")
+    try:
+        from modules.config import get_settings
+        s = get_settings()
+        if "jarvis_brain_mode" in s.model_fields_set:
+            explicit = s.jarvis_brain_mode
+        num_ctx, cold_wait = s.jarvis_local_num_ctx, s.jarvis_local_cold_wait
+    except Exception:  # noqa: BLE001 -- the router must import without it
+        pass
+    try:
+        num_ctx = max(1024, int(num_ctx))
+    except (TypeError, ValueError):
+        num_ctx = 4096
+    if isinstance(cold_wait, str):
+        cold_wait = cold_wait.strip().lower() in ("1", "true", "yes", "on")
+    return _brain_mode.resolve_mode(explicit, LLM_MODE), num_ctx, bool(cold_wait)
+
+
+# "cloud" | "hybrid" | "local" — see modules/brain_mode.py. JARVIS_BRAIN_MODE wins;
+# without it the legacy JARVIS_LLM_MODE=cloud_first still means "cloud".
+BRAIN_MODE, LOCAL_NUM_CTX, LOCAL_COLD_WAIT = _brain_settings()
+# Sent with every local request so the model unloads from VRAM when idle even if
+# the server was started by something that did not set OLLAMA_KEEP_ALIVE.
+LOCAL_KEEP_ALIVE  = os.getenv("OLLAMA_KEEP_ALIVE", "2m")
+LOCAL_PROBE_TIMEOUT = 0.6     # seconds; /api/ps answers in single-digit ms when up
+LOCAL_PROBE_TTL     = 5.0     # seconds a probe result is reused
 
 
 # ===========================================================================
@@ -290,9 +333,72 @@ def _cloud_chain() -> list[str]:
     return out or list(_KNOWN_CLOUD)
 
 
-def _route_order(complexity: str, model: str | None) -> list[str]:
+_local_probe = {"at": 0.0, "state": "unknown", "model": None}
+_warming = threading.Event()
+
+
+def _local_state(model: str | None = None) -> str:
+    """"warm" | "cold" | "down" | "unknown" for the local text model.
+
+    One GET /api/ps, reused for LOCAL_PROBE_TTL seconds. "cold" = the server
+    answers but the model is not in VRAM (measured: 16-22 s to load on this box).
+    Anything that is not a plain connection failure is "unknown", which the
+    caller treats as warm — the breaker catches a wrong guess.
+    """
+    if _ollama_breaker_open():
+        return "down"
+    target = (model or LOCAL_MODEL).lower()
+    now = time.monotonic()
+    if _local_probe["model"] == target and now - _local_probe["at"] < LOCAL_PROBE_TTL:
+        return _local_probe["state"]
+    try:
+        r = requests.get(OLLAMA_URL.replace("/api/chat", "/api/ps"), timeout=LOCAL_PROBE_TIMEOUT)
+        r.raise_for_status()
+        loaded = {str(m.get("name", "")).lower() for m in (r.json().get("models") or [])}
+        state = "warm" if target in loaded else "cold"
+    except Exception as e:  # noqa: BLE001
+        refused = any(s in type(e).__name__ for s in ("Connect", "Timeout"))
+        state = "down" if refused else "unknown"
+    _local_probe.update(at=now, state=state, model=target)
+    return state
+
+
+def _warm_local(model: str | None = None) -> bool:
+    """Load the local model in the background so the NEXT light turn is local.
+    One load at a time; never raises. Returns True when a load was started."""
+    if _warming.is_set():
+        return False
+    _warming.set()
+    target = model or LOCAL_MODEL
+
+    def _load():
+        try:
+            requests.post(OLLAMA_URL.replace("/api/chat", "/api/generate"),
+                          json={"model": target, "keep_alive": LOCAL_KEEP_ALIVE,
+                                "options": {"num_ctx": LOCAL_NUM_CTX}},
+                          timeout=120)
+            print(f"[ROUTER] local model {target} is loaded.", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[ROUTER] local warm-up failed ({type(e).__name__}: {e}).", flush=True)
+        finally:
+            _local_probe["at"] = 0.0          # re-probe on the next turn
+            _warming.clear()
+
+    threading.Thread(target=_load, name="ollama-warm", daemon=True).start()
+    return True
+
+
+def _route_order(complexity: str, model: str | None, messages: list | None = None,
+                 max_tokens: int = 0) -> list[str]:
     """
     Returns the ordered list of providers to attempt.
+
+    JARVIS_BRAIN_MODE (modules/brain_mode.py) decides which half leads:
+    - cloud:  the cloud chain, local as the last resort.
+    - hybrid: local for a light turn while the model is loaded; the cloud chain
+      for code, screen/error analysis, research, long reasoning, a prompt that
+      does not fit LOCAL_NUM_CTX, and whenever Ollama is down or cold.
+    - local:  ollama only, whatever the breaker says. Nothing goes to a cloud.
 
     Phase 5 (2026-07-11, Kaustav-approved — reverses the earlier Groq-only
     request now that the Gemini/OpenRouter keys are in hand): full free-tier
@@ -308,10 +414,22 @@ def _route_order(complexity: str, model: str | None) -> list[str]:
     """
     if model and "llava" in model.lower():
         return ["ollama"]
-    if complexity == "heavy" or LLM_MODE == "cloud_first":
+    if BRAIN_MODE == "local":
+        return ["ollama"]
+    state = "warm"
+    if BRAIN_MODE == "hybrid" and complexity != "heavy":
+        state = _local_state(model)
+    tier, why = _brain_mode.decide(
+        BRAIN_MODE, messages, complexity=complexity, max_tokens=max_tokens,
+        num_ctx=LOCAL_NUM_CTX, local_state=state, cold_wait=LOCAL_COLD_WAIT)
+    if BRAIN_MODE == "hybrid":
+        if state == "cold" and tier == "cloud" and "not loaded" in why:
+            _warm_local(model)
+        print(f"[ROUTER] hybrid -> {tier} ({why}).", flush=True)
+    if tier == "cloud":
         order = [*_cloud_chain(), "ollama"]
     else:
-        order = ["ollama", *_cloud_chain()]  # local-first default
+        order = ["ollama", *_cloud_chain()]
 
     if not _gemini_configured():
         order = [p for p in order if p != "gemini"]
@@ -342,7 +460,7 @@ def universal_llm_call(
     Falls through to the next provider on any failure; returns a graceful sentinel if
     every provider fails so callers never crash.
     """
-    providers = _route_order(complexity, model)
+    providers = _route_order(complexity, model, messages, max_tokens)
 
     # Skip cloud providers whose breaker is open — but NEVER return an empty
     # chain. If every provider is tripped, the least-bad move is to try the first
@@ -435,7 +553,11 @@ def _call_ollama(messages, temperature, max_tokens, stream, json_mode, model, ti
     payload = {
         "model": model or LOCAL_MODEL,
         "messages": msgs,
-        "options": {"temperature": temperature, "num_predict": max_tokens},
+        # num_ctx is sent on EVERY local request, and always the same value: a
+        # request with a different context makes Ollama reload the model.
+        "options": {"temperature": temperature, "num_predict": max_tokens,
+                    "num_ctx": LOCAL_NUM_CTX},
+        "keep_alive": LOCAL_KEEP_ALIVE,
         "stream": stream,
     }
     if json_mode:

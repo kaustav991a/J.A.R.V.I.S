@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     # hands
     jarvis_tv_ip: str = ""                                 # no default: an absent TV is absent
     jarvis_city: str = ""
+    # brain — see modules/brain_mode.py
+    jarvis_brain_mode: str = "hybrid"                      # "cloud" | "hybrid" | "local"
+    jarvis_local_num_ctx: int = Field(4096, ge=1024)       # context JARVIS asks Ollama for; a bigger prompt goes to the cloud
+    jarvis_local_cold_wait: bool = False                   # True = wait for a cold local model instead of using the cloud that turn
     # governor
     jarvis_cpu_high: float = 85.0
     jarvis_loop_lag_high_ms: float = 100.0
