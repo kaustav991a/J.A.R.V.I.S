@@ -1,5 +1,6 @@
 import modules.utf8_stdout  # noqa: F401
 
+import json
 import re
 import shutil
 import subprocess
@@ -70,7 +71,41 @@ check("ps1 checks venv python and .env",
       and "Test-Path" in ps1)
 check("ps1 references watchdog.py, desk- log, /health, 90 s",
       lambda: "watchdog.py" in ps1 and "desk-" in ps1 and "/health" in ps1
-      and "AddSeconds(90)" in ps1)
+      and "Wait-Url $HealthUrl 90" in ps1)
+
+# 2026-11-15: `npm run electron:dev` exited at once (electron was not a dependency
+# at all), and the launcher was waiting on the cmd wrapper, so it read that as
+# "the HUD was closed" and shut JARVIS down seconds after booting it.
+PKG = ROOT / "jarvis-frontend" / "package.json"
+pkg = json.loads(read(PKG))
+check("package.json declares electron and electron-builder",
+      lambda: "electron" in pkg.get("devDependencies", {})
+      and "electron-builder" in pkg.get("devDependencies", {}))
+check("...and every electron:* script has the tool it runs",
+      lambda: all(("electron-builder" in pkg["devDependencies"]) if "electron-builder" in v
+                  else ("electron" in pkg["devDependencies"])
+                  for k, v in pkg.get("scripts", {}).items() if k.startswith("electron:")))
+check("ps1 starts the Electron binary, never an npm wrapper, as the HUD",
+      lambda: "node_modules\\electron\\dist\\electron.exe" in ps1
+      and "npm run electron:dev" not in "\n".join(lines))
+check("ps1 captures HUD stderr and shows it on an early exit",
+      lambda: "RedirectStandardError" in ps1 and "Show-HudStderr" in ps1
+      and re.search(r"\$HudMinLifeS\s*=\s*5\b", ps1)
+      and re.search(r"if \(\$life -lt \$HudMinLifeS\)", ps1))
+check("ps1 falls back to the browser and waits for Ctrl+C instead of shutting down",
+      lambda: re.search(r"if \(-not \$hudExe -or \$hudCrashed\)\s*\{[^}]*\{\s*"
+                        r"Open-BrowserHud \$fallbackUrl\s*Wait-ForCtrlC", ps1))
+check("ps1 waits for Vite to answer rather than sleeping a fixed time",
+      lambda: "Wait-Url $ViteUrl" in ps1 and "Start-Sleep -Seconds 4" not in ps1)
+fin = ps1[ps1.index("} finally {"):]
+check("shutdown stops the helpers, then asks the watchdog, then force-stops only it",
+      lambda: fin.index("foreach ($h in $Helpers)") < fin.index("/shutdown?token=")
+      < fin.index("$Watchdog.WaitForExit(30000)") < fin.index("Stop-OwnTree $Watchdog.Id"))
+check("the watchdog is never in the helper list, so it is never killed before it is asked",
+      lambda: "Add-Helper $Watchdog" not in ps1)
+check("an Ollama this run started is stopped on exit, by pid",
+      lambda: "$StartedOllama = $true" in ps1
+      and re.search(r"if \(\$StartedOllama\)\s*\{\s*\$opid = Get-ListenerPid \$OllamaPort", fin))
 check("ps1 sets PYTHONUTF8", lambda: "PYTHONUTF8" in ps1)
 check("ps1 uses authenticated /shutdown", lambda: "/shutdown?token=" in ps1)
 check("ps1 has try/finally cleanup",

@@ -577,6 +577,51 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### The launcher shut JARVIS down seconds after booting it — fixed, run live (2026-11-15)
+
+His first `.\start_jarvis.ps1 -Dev -WithOllama` printed "JARVIS is running" and
+"Shutting down..." back to back. Two defects, one on top of the other:
+
+- **Electron was never a dependency.** `49e64a5` (2026-08-16) added the
+  `electron:*` scripts to `package.json` without `electron` or `electron-builder`,
+  so `npm run electron:dev` died with `'electron' is not recognized`. Both are now
+  devDependencies (`electron` 36.9.5 — the version the existing packaged HUD was
+  built with).
+- **The launcher waited on the `cmd /c npm ...` wrapper**, read its exit as "the
+  HUD was closed", and took the system down. It now starts
+  `node_modules\electron\dist\electron.exe` itself and waits on that process.
+
+Also changed in `start_jarvis.ps1`: Vite is waited for, not slept on; HUD stderr
+goes to `logs\hud-<stamp>.err.log` and is printed if the HUD exits in under 5 s;
+a missing or crashed Electron opens the HUD in the browser and waits for Ctrl+C
+instead of shutting down; shutdown stops the helpers by name ("Stopping Vite dev
+server."), then asks the watchdog and reports "Watchdog exited cleanly."; an
+Ollama that this run started is stopped on exit.
+
+**"Process 20024 still alive; stopping its tree" was Vite, not the watchdog.**
+That run's log shows the watchdog down 1 s after it was asked. The old message
+named no process, so it read as a watchdog failure.
+
+**Run live:** `-Dev` booted, Electron stayed up (main + 4 windows, title
+`J.A.R.V.I.S`) for 45 s with `/health` 200; closing it gave `HUD closed` →
+`Stopping Vite dev server` → `Watchdog exited cleanly` → offline in 2 s, nothing
+left behind. **Not run:** the under-5-s crash path, the browser fallback, the
+production (built HUD) path, and Ctrl+C from a real console.
+
+**Three things found on the way, none fixed:**
+- **`npm install` does not finish installing Electron on Node 24.** Its unzip
+  step dies silently after the first file and leaves `dist\` holding only
+  `locales`. Done by hand here: `tar -xf` the cached
+  `%LOCALAPPDATA%\electron\Cache\...\electron-v36.9.5-win32-x64.zip` into
+  `node_modules\electron\dist`, then write `electron.exe` into
+  `node_modules\electron\path.txt`. A fresh `npm install` will need that again.
+- **The packaged HUD in `release\win-unpacked` is from 2026-06-28** — older than
+  `49e64a5`, which changed how the packaged HUD loads. Plain
+  `.\start_jarvis.ps1` (no `-Dev`) launches that stale build. Rebuild with
+  `npm run electron:dir` before trusting the production path.
+- **Shutdown prints `[MEMORY] No session digest for KAUSTAV` 611 times in one
+  second.** Harmless to the exit, but it is a loop that should run once.
+
 ### Local-first hybrid brain on the RX 7600 — measured, not yet run through the real brain (2026-11-15)
 
 **This box is not CPU-only.** Ollama 0.33.1 runs every installed model at

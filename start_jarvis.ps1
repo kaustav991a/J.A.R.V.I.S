@@ -1,15 +1,21 @@
 # start_jarvis.ps1 - one-command launcher for J.A.R.V.I.S. (Windows PowerShell 5.1)
 #
 #   .\start_jarvis.ps1            watchdog + backend + built HUD
-#   .\start_jarvis.ps1 -Dev       watchdog + backend + Vite + electron:dev
+#   .\start_jarvis.ps1 -Dev       watchdog + backend + Vite + Electron (dev)
 #   .\start_jarvis.ps1 -NoHud     watchdog + backend only
 #   -WithOllama                   also start Ollama (tools\ensure_ollama.ps1) and
 #                                 keep it ensured on every respawn. OFF by default:
 #                                 Ollama costs GBs of RAM and reasoning is cloud-first.
+#                                 An Ollama THIS run started is stopped on exit.
 #
 # Ctrl+C or closing the HUD asks the watchdog to shut down (authenticated),
 # waits for it, and only then falls back to killing the processes THIS script
 # started. Secrets are never printed.
+#
+# The HUD is the real Electron process, never an npm/cmd wrapper: a wrapper's
+# exit says nothing about the window. If Electron is missing, or dies inside
+# its first 5 seconds, its stderr is shown, the HUD opens in the browser
+# instead, and JARVIS keeps running until Ctrl+C.
 param([switch]$Dev, [switch]$NoHud, [switch]$WithOllama)
 
 $ErrorActionPreference = 'Stop'
@@ -61,6 +67,9 @@ $Port        = Get-Setting 'JARVIS_PORT' '8000'
 $ControlPort = Get-Setting 'WATCHDOG_CONTROL_PORT' '8009'
 if ($HostName -eq '0.0.0.0') { $HostName = '127.0.0.1' }
 $HealthUrl   = "http://${HostName}:${Port}/health"
+$ViteUrl     = 'http://localhost:5173/'
+$OllamaPort  = 11434
+$HudMinLifeS = 5          # a HUD that exits sooner than this crashed; it was not closed
 
 # The shutdown token: use the configured one, else mint a session token and
 # hand it to the child so this script can still talk it down.
@@ -69,22 +78,87 @@ if ([string]::IsNullOrEmpty($Token)) {
     $Token = [Guid]::NewGuid().ToString('N')
 }
 
-$Started = New-Object System.Collections.ArrayList   # PIDs started by THIS script
+$Helpers  = New-Object System.Collections.ArrayList   # @{Id; Name} started by THIS script, besides the watchdog
 $Watchdog = $null
-$Hud = $null
+$Hud      = $null
+$HudErr   = $null
+$StartedOllama = $false
 
-function Test-Health {
+function Test-Url([string]$Url, [int]$TimeoutSec) {
     try {
-        $r = Invoke-WebRequest -UseBasicParsing -Uri $HealthUrl -TimeoutSec 3
+        $r = Invoke-WebRequest -UseBasicParsing -Uri $Url -TimeoutSec $TimeoutSec
         return ($r.StatusCode -eq 200)
     } catch {
         return $false
     }
 }
 
+function Test-Health { return (Test-Url $HealthUrl 3) }
+
+function Wait-Url([string]$Url, [int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        if ($Watchdog -and $Watchdog.HasExited) { return $false }
+        if (Test-Url $Url 2) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Get-ListenerPid([int]$LocalPort) {
+    try {
+        $c = Get-NetTCPConnection -State Listen -LocalPort $LocalPort -ErrorAction Stop | Select-Object -First 1
+        if ($c) { return [int]$c.OwningProcess }
+    } catch { }
+    return 0
+}
+
 function Stop-OwnTree([int]$ProcId) {
     # Kill one process tree we started. Never by name.
-    try { & taskkill.exe /PID $ProcId /T /F | Out-Null } catch { }
+    try { & taskkill.exe /PID $ProcId /T /F 2>$null | Out-Null } catch { }
+}
+
+function Add-Helper($Process, [string]$Name) {
+    [void]$Helpers.Add(@{ Id = $Process.Id; Name = $Name })
+}
+
+# Start the real HUD executable (electron.exe or the packaged HUD) with its
+# stderr captured, so a crash on startup can be shown instead of guessed at.
+function Start-HudProcess([string]$Exe, [string]$Arguments, [string]$Stamp) {
+    $script:HudErr = Join-Path $LogDir "hud-$Stamp.err.log"
+    $hudOut = Join-Path $LogDir "hud-$Stamp.out.log"
+    $p = @{
+        FilePath               = $Exe
+        WorkingDirectory       = $Frontend
+        PassThru               = $true
+        RedirectStandardError  = $script:HudErr
+        RedirectStandardOutput = $hudOut
+    }
+    if (-not [string]::IsNullOrEmpty($Arguments)) { $p['ArgumentList'] = $Arguments }
+    return (Start-Process @p)
+}
+
+function Show-HudStderr {
+    if ($HudErr -and (Test-Path -LiteralPath $HudErr)) {
+        $tail = @(Get-Content -LiteralPath $HudErr -Tail 25 -ErrorAction SilentlyContinue)
+        if ($tail.Count -gt 0) {
+            Write-Warn "HUD stderr ($HudErr):"
+            foreach ($line in $tail) { Write-Host "    $line" -ForegroundColor DarkYellow }
+            return
+        }
+    }
+    Write-Warn 'HUD wrote nothing to stderr.'
+}
+
+function Open-BrowserHud([string]$Url) {
+    Write-Step "Opening the HUD in the browser instead: $Url"
+    try { Start-Process $Url | Out-Null } catch { Write-Warn "Could not open a browser: $($_.Exception.Message)" }
+}
+
+function Wait-ForCtrlC {
+    Write-Step 'JARVIS is running (no HUD window to wait on). Press Ctrl+C to stop.'
+    while (-not $Watchdog.HasExited) { Start-Sleep -Seconds 1 }
+    Write-Warn 'The watchdog exited on its own.'
 }
 
 try {
@@ -99,12 +173,16 @@ try {
         Write-Step 'Ollama skipped (pass -WithOllama to start it).'
     }
     if ($ollamaScript) {
+        $ollamaWasUp = ((Get-ListenerPid $OllamaPort) -ne 0)
         Write-Step 'Ensuring Ollama is up...'
         try {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ollamaScript
             if ($LASTEXITCODE -ne 0) { Write-Warn "ensure_ollama exited with code $LASTEXITCODE; continuing." }
         } catch {
             Write-Warn "ensure_ollama failed: $($_.Exception.Message); continuing."
+        }
+        if (-not $ollamaWasUp) {
+            if ((Get-ListenerPid $OllamaPort) -ne 0) { $StartedOllama = $true }
         }
     }
 
@@ -122,17 +200,9 @@ try {
     Write-Step "Starting watchdog (log: $LogFile)"
     $Watchdog = Start-Process -FilePath 'cmd.exe' -ArgumentList $cmdLine `
         -WorkingDirectory $Backend -WindowStyle Hidden -PassThru
-    [void]$Started.Add($Watchdog.Id)
 
     Write-Step "Waiting for $HealthUrl (up to 90 s)..."
-    $deadline = (Get-Date).AddSeconds(90)
-    $up = $false
-    while ((Get-Date) -lt $deadline) {
-        if ($Watchdog.HasExited) { break }
-        if (Test-Health) { $up = $true; break }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $up) {
+    if (-not (Wait-Url $HealthUrl 90)) {
         Write-Host "[JARVIS] ERROR: backend did not answer /health within 90 s. See $LogFile" -ForegroundColor Red
         exit 2
     }
@@ -140,20 +210,34 @@ try {
 
     # --- HUD ------------------------------------------------------------------
     if ($NoHud) {
-        Write-Step 'HUD skipped (-NoHud). Press Ctrl+C to stop JARVIS.'
-        while (-not $Watchdog.HasExited) { Start-Sleep -Seconds 1 }
+        Write-Step 'HUD skipped (-NoHud).'
+        Wait-ForCtrlC
     } else {
-        $npm = (Get-Command npm.cmd -ErrorAction Stop).Source
+        $hudExe = $null
+        $hudArgs = ''
+        $fallbackUrl = "http://${HostName}:${Port}/hud/"
+
         if ($Dev) {
-            Write-Step 'Starting Vite dev server...'
-            $vite = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c npm run dev' `
-                -WorkingDirectory $Frontend -WindowStyle Hidden -PassThru
-            [void]$Started.Add($vite.Id)
-            Start-Sleep -Seconds 4
-            Write-Step 'Starting HUD: npm run electron:dev'
-            $Hud = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c npm run electron:dev' `
-                -WorkingDirectory $Frontend -WindowStyle Hidden -PassThru
-            [void]$Started.Add($Hud.Id)
+            $fallbackUrl = $ViteUrl
+            if (Test-Url $ViteUrl 2) {
+                Write-Step 'Vite dev server is already running.'
+            } else {
+                Write-Step 'Starting Vite dev server...'
+                $vite = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c npm run dev' `
+                    -WorkingDirectory $Frontend -WindowStyle Hidden -PassThru
+                Add-Helper $vite 'Vite dev server'
+                if (-not (Wait-Url $ViteUrl 45)) { Write-Warn "Vite did not answer on $ViteUrl within 45 s." }
+            }
+            # The binary itself, not `npm run electron:dev`: that is a cmd -> npm ->
+            # electron chain whose first link is all Start-Process can hand back.
+            $electron = Join-Path $Frontend 'node_modules\electron\dist\electron.exe'
+            if (Test-Path -LiteralPath $electron) {
+                $hudExe = $electron
+                $hudArgs = '.'
+            } else {
+                Write-Warn "Electron is not installed ($electron)."
+                Write-Warn 'Fix: cd jarvis-frontend; npm install   (see JARVIS_TRACKER.md if the binary is still missing)'
+            }
         } else {
             # There is no "run the packaged app" script; electron:dir (vite build +
             # electron-builder --win --dir) is the closest, and lands in
@@ -163,46 +247,77 @@ try {
                 Write-Step 'Built HUD not found; building it (npm run electron:dir)...'
                 $build = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c npm run electron:dir' `
                     -WorkingDirectory $Frontend -WindowStyle Hidden -PassThru
-                [void]$Started.Add($build.Id)
+                Add-Helper $build 'HUD build'
                 $build.WaitForExit()
-                if ($build.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
-                    Write-Warn 'HUD build failed; backend keeps running. Use -Dev or -NoHud.'
-                    $exe = $null
-                }
+                if ($build.ExitCode -ne 0) { Write-Warn "HUD build failed (exit $($build.ExitCode))." }
             }
-            if ($exe) {
-                Write-Step 'Starting built HUD.'
-                $Hud = Start-Process -FilePath $exe -WorkingDirectory $Frontend -PassThru
-                [void]$Started.Add($Hud.Id)
+            if (Test-Path -LiteralPath $exe) { $hudExe = $exe } else { Write-Warn 'No built HUD is available.' }
+        }
+
+        $hudCrashed = $false
+        if ($hudExe) {
+            Write-Step "Starting HUD: $hudExe $hudArgs"
+            $hudStart = Get-Date
+            $Hud = Start-HudProcess $hudExe $hudArgs $stamp
+            Add-Helper $Hud 'HUD'
+            Write-Step 'JARVIS is running. Close the HUD or press Ctrl+C to stop.'
+            while (-not $Hud.HasExited -and -not $Watchdog.HasExited) { Start-Sleep -Milliseconds 500 }
+            if ($Hud.HasExited) {
+                $life = ((Get-Date) - $hudStart).TotalSeconds
+                if ($life -lt $HudMinLifeS) {
+                    $hudCrashed = $true
+                    Write-Warn ("HUD exited after {0:N1} s (exit code {1}). That is a crash, not a close." -f $life, $Hud.ExitCode)
+                    Show-HudStderr
+                } else {
+                    Write-Step 'HUD closed.'
+                }
+            } else {
+                Write-Warn 'The watchdog exited on its own.'
             }
         }
-        if ($Hud) {
-            Write-Step 'JARVIS is running. Close the HUD or press Ctrl+C to stop.'
-            while (-not $Hud.HasExited -and -not $Watchdog.HasExited) { Start-Sleep -Seconds 1 }
-        } else {
-            while (-not $Watchdog.HasExited) { Start-Sleep -Seconds 1 }
+        if (-not $hudExe -or $hudCrashed) {
+            if (-not $Watchdog.HasExited) {
+                Open-BrowserHud $fallbackUrl
+                Wait-ForCtrlC
+            }
         }
     }
 } finally {
     Write-Step 'Shutting down...'
+    # 1. The helpers first (HUD, Vite): they are ours, they hold no state, and
+    #    stopping them is the plan, not a fallback.
+    foreach ($h in $Helpers) {
+        $p = Get-Process -Id $h.Id -ErrorAction SilentlyContinue
+        if ($p -and -not $p.HasExited) {
+            Write-Step "Stopping $($h.Name)."
+            Stop-OwnTree $h.Id
+        }
+    }
+    # 2. The watchdog: asked, authenticated, and given time to take the server down.
     if ($Watchdog -and -not $Watchdog.HasExited) {
         try {
             $url = "http://127.0.0.1:${ControlPort}/shutdown?token=" + [Uri]::EscapeDataString($Token)
             Invoke-WebRequest -UseBasicParsing -Uri $url -Method Post -TimeoutSec 5 | Out-Null
-            Write-Step 'Shutdown requested; waiting for the watchdog to exit...'
+            Write-Step 'Shutdown requested; waiting for the watchdog to exit (up to 30 s)...'
         } catch {
             Write-Warn 'Shutdown endpoint did not accept the request.'
         }
-        [void]$Watchdog.WaitForExit(30000)
+        if ($Watchdog.WaitForExit(30000)) {
+            Write-Step 'Watchdog exited cleanly.'
+        } else {
+            Write-Warn "Watchdog (process $($Watchdog.Id)) did not exit in 30 s; stopping its tree."
+            Stop-OwnTree $Watchdog.Id
+        }
     }
-    # Bounded fallback: only the process trees this script started.
-    foreach ($id in $Started) {
-        $p = Get-Process -Id $id -ErrorAction SilentlyContinue
-        if ($p -and -not $p.HasExited) {
-            Write-Warn "Process $id still alive; stopping its tree."
-            Stop-OwnTree $id
+    # 3. Ollama, only if this run is what started it.
+    if ($StartedOllama) {
+        $opid = Get-ListenerPid $OllamaPort
+        if ($opid -ne 0) {
+            Write-Step 'Stopping the Ollama this run started.'
+            Stop-OwnTree $opid
         }
     }
     $Token = $null
     Remove-Item Env:\WATCHDOG_TOKEN -ErrorAction SilentlyContinue
+    Write-Step 'JARVIS is offline.'
 }
