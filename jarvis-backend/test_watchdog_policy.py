@@ -11,6 +11,10 @@ rapid window resets the strike count (transient crash, not a startup fault).
 Pure decision logic — no subprocess, no server.
 """
 
+import modules.utf8_stdout  # noqa: F401
+
+import inspect
+import sys
 import io
 import os
 import shutil
@@ -170,13 +174,156 @@ def test_the_owner_alert_does_not_blame_a_token_it_never_looked_for():
     check("in a .env that WAS" in _WD_SRC,
           "and the genuinely-absent case is worded distinctly from the unreadable one")
 
+# ── WP-4.5 self-healing ─────────────────────────────────────────────────────
+def _drive(decider, seq, uptime=60.0):
+    """Feed (ok, lag) probes through the decider exactly as main() would."""
+    out = []
+    for ok, lag in seq:
+        out.append(decider.observe(ok, lag) if decider.due(uptime) else "skipped")
+    return out
+
+
+def test_no_probe_during_warmup():
+    d = watchdog.HealthDecider()
+    check(not d.due(0.0) and not d.due(29.9), "no probing during the 30s warm-up")
+    check(d.due(30.0), "probing starts once the child has been up 30s")
+    check(_drive(d, [(False, None)] * 5, uptime=10.0) == ["skipped"] * 5,
+          "warm-up failures are never observed")
+    check(d.failures == 0, "warm-up leaves the failure counter at zero")
+
+
+def test_two_failures_then_success_resets():
+    d = watchdog.HealthDecider()
+    r = _drive(d, [(False, None), (False, None), (True, 5.0)])
+    check(r == ["fail", "fail", "ok"], f"2 failures then success -> no restart ({r})")
+    check(d.failures == 0, "success resets the counter")
+    r = _drive(d, [(False, None), (False, None)])
+    check(r == ["fail", "fail"], "the counter restarted from zero after the reset")
+
+
+def test_three_consecutive_failures_restart():
+    d = watchdog.HealthDecider()
+    r = _drive(d, [(False, None)] * 3)
+    check(r == ["fail", "fail", "restart"], f"3rd consecutive failure restarts ({r})")
+    check("3" in d.reason, "the reason names the failure count")
+
+
+def test_loop_lag_threshold():
+    d = watchdog.HealthDecider()
+    # One over-limit reading is a spike (a model load, the first face scan's
+    # import); a wedged loop is still over the limit on the next probe.
+    check(d.observe(True, 2001) == "lag", "one loop_lag_ms 2001 reading -> a strike, not a restart")
+    check(d.observe(True, 2001) == "restart", "second consecutive 2001 reading -> restart")
+    check("lag" in d.reason, "lag restart carries a lag reason")
+    d = watchdog.HealthDecider()
+    r = [d.observe(True, 5000), d.observe(True, 10), d.observe(True, 5000)]
+    check(r == ["lag", "ok", "lag"], f"a healthy probe between spikes resets the strike ({r})")
+    d = watchdog.HealthDecider()
+    r = [d.observe(True, 5000), d.observe(False, None), d.observe(True, 5000)]
+    check(r == ["lag", "fail", "lag"], f"a failed probe between spikes resets the strike too ({r})")
+    src = open(watchdog.__file__, encoding="utf-8").read()
+    check('"0.0.0.0"' in src and "_probe_host" in src,
+          "a wildcard bind address is probed on loopback")
+    d = watchdog.HealthDecider()
+    check(d.observe(True, 2000) == "ok", "loop_lag_ms 2000 -> not a restart")
+    check(d.observe(True, 2000.0) == "ok", "float 2000.0 -> not a restart")
+
+
+def test_missing_lag_is_not_a_failure():
+    d = watchdog.HealthDecider()
+    check(d.observe(True, None) == "ok", "None loop_lag_ms is not a failure")
+    check(d.observe(True) == "ok", "absent loop_lag_ms is not a failure")
+    check(d.observe(True, "n/a") == "ok", "non-numeric loop_lag_ms is not a failure")
+    check(d.failures == 0, "no failure counted for missing lag")
+
+
+def test_restart_goes_through_respawn_policy():
+    p = RespawnPolicy(max_rapid=2, rapid_window=60, max_giveup=2)
+    d = watchdog.HealthDecider()
+    now = 0.0
+    results = []
+    alerts = []
+    for _ in range(4):                 # 4 health-forced restarts in quick succession
+        d.observe(True, 5000)          # first over-limit probe: a strike
+        if d.observe(True, 5000) == "restart":   # second consecutive: restart
+            now += 1.0
+            r = p.record_death(uptime=35.0, now=now)
+            results.append(r)
+            if r["give_up"]:
+                alerts.append(1)
+    check(results[1]["rapid_backoff"] and not results[1]["give_up"],
+          "health restarts hit the same rapid-backoff as crashes")
+    check([r["give_up"] for r in results] == [False, False, False, True],
+          "give-up still gives up under health-driven restarts")
+    check(len(alerts) == 1, "and alerts exactly once")
+
+
+def test_ensure_ollama_before_spawn_and_nonblocking():
+    calls = []
+
+    class _R:
+        returncode = 0
+
+    def ok_runner(cmd, **kw):
+        calls.append((cmd, kw))
+        return _R()
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        r1 = watchdog.run_ensure_ollama(runner=ok_runner, script_path="x/ensure_ollama.ps1")
+    check(r1 is True and len(calls) == 1, "ensure_ollama runner invoked")
+    check("ensure_ollama.ps1" in calls[0][0][-1], "it targets tools/ensure_ollama.ps1")
+    check(calls[0][1].get("timeout"), "its run is time-bounded")
+
+    def boom(cmd, **kw):
+        raise OSError("no powershell")
+
+    def bad(cmd, **kw):
+        class _B:
+            returncode = 1
+        return _B()
+
+    with redirect_stdout(buf):
+        check(watchdog.run_ensure_ollama(runner=boom, script_path="x.ps1") is False,
+              "a raising ensure_ollama returns False instead of raising")
+        check(watchdog.run_ensure_ollama(runner=bad, script_path="x.ps1") is False,
+              "a non-zero ensure_ollama returns False instead of raising")
+    main_src = inspect.getsource(watchdog.main)
+    check(main_src.index("run_ensure_ollama()") < main_src.rindex("subprocess.Popen("),
+          "main() runs ensure_ollama before each spawn")
+
+
+def test_with_hud_flag():
+    check(watchdog.parse_args([])["with_hud"] is False, "--with-hud is off by default")
+    check(watchdog.parse_args(["--with-hud"])["with_hud"] is True, "--with-hud parses")
+
+
+def test_health_route_source_pins():
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py"),
+               encoding="utf-8").read()
+    i = src.index("def health():")
+    j = src.index("@app.", i)
+    body = src[i:j]
+    for key in ("status", "hud", "loop_lag_ms", "daemons", "voice_state", "bus", "commit"):
+        check(f'"{key}"' in body, f"/health still/now carries {key!r}")
+    check("subprocess" not in body and "git " not in body and "_sp." not in body,
+          "no subprocess/git call inside the /health handler body")
+    check("_COMMIT_CACHE" in body, "the commit is read from a startup-resolved cache")
+    check("try:" in body and "except Exception" in body, "new fields degrade, not raise")
+
+
 
 TESTS = [test_first_rapid_cycle_backs_off_not_give_up, test_gives_up_after_max_cycles,
          test_healthy_run_resets_strikes, test_spaced_crashes_never_give_up,
          test_notify_owner_down_unconfigured_is_safe,
          test_a_missing_dotenv_is_not_silently_swallowed,
          test_the_boot_banner_says_config_was_not_loaded,
-         test_the_owner_alert_does_not_blame_a_token_it_never_looked_for]
+         test_the_owner_alert_does_not_blame_a_token_it_never_looked_for,
+         test_no_probe_during_warmup, test_two_failures_then_success_resets,
+         test_three_consecutive_failures_restart, test_loop_lag_threshold,
+         test_missing_lag_is_not_a_failure, test_restart_goes_through_respawn_policy,
+         test_ensure_ollama_before_spawn_and_nonblocking, test_with_hud_flag,
+         test_health_route_source_pins]
 
 
 def main():
@@ -184,7 +331,12 @@ def main():
     print("watchdog RespawnPolicy harness")
     print("=" * 60)
     for t in TESTS:
-        t()
+        try:
+            t()
+        except Exception as e:  # noqa: BLE001 - one FAILED check, never a crash
+            import traceback
+            check(False, f"{t.__name__} raised {type(e).__name__}: {e}")
+            traceback.print_exc(file=sys.stdout)
     print("-" * 60)
     print(f"{_passed} passed, {_failed} failed")
     return 0 if _failed == 0 else 1

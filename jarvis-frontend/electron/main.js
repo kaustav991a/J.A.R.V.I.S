@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, screen, shell } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -60,6 +60,75 @@ async function waitForBackend({ attempts = 60, delayMs = 500 } = {}) {
     await new Promise((r) => setTimeout(r, delayMs));
   }
   return false;
+}
+
+/**
+ * Keep retrying /health with exponential backoff (capped at 5 s) for as long as
+ * the splash is open. The first bounded stretch is ~60 s, after which it keeps
+ * going quietly in the background. Resolves false only if the splash is closed.
+ */
+async function waitForBackendBackoff() {
+  let delayMs = 500;
+  for (;;) {
+    if (!splashWindow || splashWindow.isDestroyed()) return false;
+    try {
+      const res = await fetch(`${API_ORIGIN}/health`, { method: 'GET' });
+      if (res.ok) return true;
+    } catch {
+      // still offline
+    }
+    await new Promise((r) => setTimeout(r, delayMs));
+    delayMs = Math.min(Math.round(delayMs * 1.5), 5000);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 0. THE SPLASH — "core offline" placeholder while the backend boots
+// ═══════════════════════════════════════════════════════════════════════════
+const SPLASH_HTML = `<!doctype html><html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;height:100%;background:#05080d;color:#7fdcff;
+    font-family:Consolas,'Courier New',monospace;overflow:hidden;
+    -webkit-app-region:drag;user-select:none}
+  .box{height:100%;box-sizing:border-box;border:1px solid #12384a;display:flex;
+    flex-direction:column;align-items:center;justify-content:center;gap:10px}
+  .t{letter-spacing:.35em;font-size:15px}
+  .s{font-size:11px;color:#4a7a8c;letter-spacing:.15em}
+  .d{width:8px;height:8px;border-radius:50%;background:#ff6b4a;
+    animation:p 1.2s ease-in-out infinite}
+  @keyframes p{0%,100%{opacity:.25}50%{opacity:1}}
+</style></head><body><div class="box"><div class="d"></div>
+<div class="t">J.A.R.V.I.S.</div><div class="s">CORE OFFLINE - WAITING FOR BACKEND</div>
+</div></body></html>`;
+
+let splashWindow = null;
+
+function createSplashWindow() {
+  splashWindow = new BrowserWindow({
+    width: 360,
+    height: 140,
+    frame: false,
+    resizable: false,
+    backgroundColor: '#05080d',
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+    icon: ICON,
+    show: false,
+  });
+  splashWindow.once('ready-to-show', () => splashWindow?.show());
+  splashWindow.loadURL(
+    `data:text/html;charset=utf-8,${encodeURIComponent(SPLASH_HTML)}`,
+  );
+  splashWindow.on('closed', () => { splashWindow = null; });
+}
+
+function closeSplash() {
+  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.close();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -245,23 +314,22 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     // A packaged build is served BY the backend, so there is nothing to show
-    // until it answers. Waiting is not a nicety here — a window opened early is
-    // a blank frameless rectangle the user cannot close.
-    if (!isDev) {
-      const up = await waitForBackend();
-      if (!up) {
-        dialog.showErrorBox(
-          'J.A.R.V.I.S. backend not running',
-          `No response from ${API_ORIGIN} after 30 seconds.\n\n` +
-          'Start the backend first (start_jarvis.ps1 does both), then launch ' +
-          'this again.',
-        );
-        app.quit();
-        return;
-      }
+    // until it answers. A window opened early is a blank frameless rectangle
+    // the user cannot close, so a small "core offline" splash stands in until
+    // /health answers. The splash is closable; closing it quits the app.
+    // Dev is unchanged: the page comes from Vite, not from the backend, so a
+    // frontend-only session (mock WebSocket) must open without waiting for one.
+    if (isDev || await waitForBackend({ attempts: 6, delayMs: 300 })) {
+      createNotchWindow();
+      createSidecarWindow();
+      return;
     }
+    createSplashWindow();
+    const up = await waitForBackendBackoff();
+    if (!up) return;                      // splash was closed by the user
     createNotchWindow();
-    createSidecarWindow();
+    createSidecarWindow();                // real windows first, so closing the
+    closeSplash();                        // splash never trips window-all-closed
   });
 
   app.on('window-all-closed', () => {

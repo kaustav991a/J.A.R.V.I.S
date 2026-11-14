@@ -27,6 +27,7 @@ _log = get_logger("ORCH")
 Verdict = Literal["PREEMPT", "SPEAK", "DEFER", "SHOW", "DROP"]
 
 BUSY_USER = frozenset({VoiceState.LISTENING, VoiceState.THINKING, VoiceState.EXECUTING})
+PRE_SESSION = frozenset({VoiceState.OFFLINE, VoiceState.AUTH, VoiceState.BOOTING})
 DEFAULT_COOLDOWN_S = 300.0
 DEFER_TTL_S = {Priority.TASK: 60.0, Priority.PROACTIVE: 30.0}
 
@@ -45,6 +46,10 @@ def decide(evt: JarvisEvent, voice_state: VoiceState, floor_holder: Optional[Flo
         return "DROP"
     busy = voice_state in BUSY_USER
     if voice_state == VoiceState.LOCKDOWN and pri >= Priority.TASK:
+        return "SHOW"
+    # WP-4.1: before the owner is through the door (no session / auth / boot) a
+    # greeting or task chatter is HUD-only; SAFETY/USER/CONFIRM are unaffected.
+    if voice_state in PRE_SESSION and pri >= Priority.TASK:
         return "SHOW"
     speaking = voice_state == VoiceState.SPEAKING or floor_holder is not None
     if pri == Priority.SAFETY:

@@ -59,6 +59,38 @@ class OverwatchDaemon:
         self.active_user_fn = active_user_fn
         self.is_running = False
         self._cooldown_registry: dict = {}
+        self._bus = None
+
+    # ── WP-4.1: stimulus hand-off ──────────────────────────────────────────
+    def attach(self, bus) -> bool:
+        """Route spoken alerts through the Orchestrator. Safe with no bus."""
+        self._bus = bus
+        return bus is not None
+
+    def _resolve_bus(self):
+        if self._bus is None:
+            try:
+                from modules.event_bus import get_bus
+                self._bus = get_bus()
+            except Exception:  # noqa: BLE001 -- no bus: legacy speak_callback path
+                return None
+        return self._bus
+
+    async def _say(self, key: str, text: str) -> bool:
+        """Publish `text` as a PROACTIVE STIMULUS. False when no bus exists, in
+        which case the caller speaks through speak_callback as before."""
+        bus = self._resolve_bus()
+        if bus is None:
+            return False
+        from modules.contracts import (AlertPayload, Ev, Priority, Source,
+                                       StimulusPayload, make_event)
+        stim = StimulusPayload(
+            kind="threshold" if key != "midnight_nudge" else "reminder", say=text,
+            cooldown_s=float(_COOLDOWN_SECS.get(key, 600)),
+            hud=AlertPayload(level="warn", title=text[:80], message=text))
+        bus.publish(make_event(Ev.STIMULUS, Source.SYSTEM, stim, priority=Priority.PROACTIVE,
+                               ttl_s=30.0, dedup_key=f"overwatch:{key}"))
+        return True
 
     # ── Public entrypoint ──────────────────────────────────────────────────
     async def start(self):
@@ -107,7 +139,8 @@ class OverwatchDaemon:
         from brain import synthesize_info_gen
 
         # Never interrupt an active TTS stream.
-        if getattr(_speaker, "is_system_speaking", False):
+        # (With a bus the Orchestrator defers instead; this guard is the legacy path.)
+        if self._resolve_bus() is None and getattr(_speaker, "is_system_speaking", False):
             print(
                 f"[OVERWATCH] Suppressed '{key}' — system already speaking.",
                 flush=True,
@@ -163,9 +196,12 @@ class OverwatchDaemon:
                     "is_proactive": True,
                     "source": "overwatch",
                 })
-                await self.speak_callback(sentence)
+                if self._resolve_bus() is None:
+                    await self.speak_callback(sentence)
 
-            t.join(timeout=5.0)
+            await asyncio.to_thread(t.join, 5.0)
+            if spoken_parts and self._resolve_bus() is not None:
+                await self._say(key, " ".join(spoken_parts).strip())
 
         except Exception as exc:
             print(f"[OVERWATCH] Synthesis failed — using fallback: {exc}", flush=True)
@@ -176,7 +212,8 @@ class OverwatchDaemon:
                 "is_proactive": True,
                 "source": "overwatch",
             })
-            await self.speak_callback(fallback)
+            if not await self._say(key, fallback):
+                await self.speak_callback(fallback)
 
         # 3. Restore standby state on HUD
         await asyncio.sleep(4)
@@ -211,7 +248,7 @@ class OverwatchDaemon:
             try:
                 # interval=1 gives a 1-second blocking average — far more
                 # accurate than a snapshot (cpu_percent(interval=0)).
-                cpu = psutil.cpu_percent(interval=1)
+                cpu = await asyncio.to_thread(psutil.cpu_percent, 1)
                 if cpu > 90:
                     brief = (
                         f"SYSTEM HEALTH ALERT: CPU utilisation is currently at {cpu:.0f}%. "

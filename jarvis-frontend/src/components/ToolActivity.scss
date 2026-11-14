@@ -1,0 +1,77 @@
+// WP-4.3 tool activity cards — top-right stack, click-through.
+$ta-ok: #3dffa0;
+$ta-warn: #ffb020;
+$ta-crit: #ff4d5e;
+$ta-run: #00e5ff;
+
+.tool-activity {
+  position: fixed;
+  right: 16px;
+  top: 72px;
+  z-index: 56;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 220px;
+  pointer-events: none;
+}
+
+.tool-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid rgba(0, 229, 255, 0.35);
+  border-left-width: 3px;
+  border-radius: 4px;
+  background: rgba(0, 16, 26, 0.7);
+  color: #7fdfff;
+  font: 600 10px/1.25 "Orbitron", "Rajdhani", monospace;
+  letter-spacing: 0.06em;
+  animation: tool-card-in 0.2s ease-out both;
+
+  &__tick {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    font-size: 11px;
+  }
+  &__body { display: flex; flex-direction: column; min-width: 0; }
+  &__name { text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  &__state { font-size: 8px; opacity: 0.8; }
+  &__err { font-size: 8px; color: $ta-crit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  &.is-running { border-color: rgba(0, 229, 255, 0.5); .tool-card__tick { color: $ta-run; animation: tool-card-pulse 1s ease-in-out infinite; } }
+  // verified: SOLID tick
+  &.is-verified { border-color: $ta-ok; color: $ta-ok; .tool-card__tick { background: $ta-ok; color: #00160d; } }
+  // ok but unverified: OUTLINE tick
+  &.is-unverified { border-color: rgba(61, 255, 160, 0.55); color: $ta-ok; .tool-card__tick { background: transparent; } }
+  &.is-denied { border-color: $ta-warn; color: $ta-warn; }
+  &.is-error { border-color: $ta-crit; color: $ta-crit; }
+
+  // resolved cards fade out over the last second of their 6 s life
+  &.is-verified, &.is-unverified, &.is-denied, &.is-error {
+    animation: tool-card-in 0.2s ease-out both, tool-card-out 1s ease-in 5s forwards;
+  }
+}
+
+@keyframes tool-card-in { from { opacity: 0; transform: translateX(12px); } to { opacity: 1; transform: none; } }
+@keyframes tool-card-out { to { opacity: 0; } }
+@keyframes tool-card-pulse { 50% { opacity: 0.45; } }
+
+// Static colours only: no slide-in, no pulse, no fade animation (the card is
+// still removed from the DOM when its 6 s elapse).
+@media (prefers-reduced-motion: reduce) {
+  .tool-card,
+  .tool-card.is-running .tool-card__tick,
+  .tool-card.is-verified,
+  .tool-card.is-unverified,
+  .tool-card.is-denied,
+  .tool-card.is-error {
+    animation: none;
+  }
+}

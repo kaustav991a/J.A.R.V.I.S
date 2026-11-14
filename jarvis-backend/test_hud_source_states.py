@@ -128,6 +128,59 @@ def test_a_shrinking_window_cannot_strand_a_panel():
           "a larger screen is the other way a panel arrives off-screen")
 
 
+def test_camera_widget_is_event_driven_not_polled():
+    """WP-4.4. Detections come from the bus (vision.detections) via the store."""
+    src = _read("components/CameraFeedWidget.jsx")
+    check(bool(src), "CameraFeedWidget.jsx exists")
+    check("/api/vision/state" not in src,
+          "CameraFeedWidget no longer references /api/vision/state")
+    check(not re.search(r"setInterval\([^)]*poll", src, re.I)
+          and "fetch(" not in src,
+          "CameraFeedWidget does not poll (no fetch, no polling setInterval)")
+    check("vision.detections" in src or "s.vision.detections" in src,
+          "CameraFeedWidget reads the store's vision.detections")
+    check("lost_camera" in src and "OFFLINE" in src,
+          "CameraFeedWidget has an offline state (stale or lost_camera)")
+
+
+def test_alert_toasts_exist_and_are_mounted():
+    src = _read("components/AlertToasts.jsx")
+    check(bool(src), "AlertToasts.jsx exists")
+    app = _read("App.jsx")
+    check(re.search(r'import AlertToasts from "\./components/AlertToasts"', app) is not None,
+          "App.jsx imports AlertToasts")
+    check("<AlertToasts" in app, "App.jsx mounts <AlertToasts />")
+    check("MAX_VISIBLE = 3" in src and "slice(-MAX_VISIBLE)" in src,
+          "AlertToasts caps the visible stack at 3")
+    check('"critical"' in src, "AlertToasts handles critical (persists until dismissed)")
+    check("jarvis:gesture-dismiss" in src and "data-gesture-target" in src,
+          "AlertToasts is dismissable by gesture and by click target")
+
+
+def test_wp43_living_hud_sources():
+    """WP-4.3: the visualiser takes levels from the bus (no browser mic), and the
+    gauges / tool-activity components exist, are mounted, and honour reduced motion."""
+    vis = _read("components/Visualizer.jsx")
+    check(bool(vis), "Visualizer.jsx exists")
+    check("getUserMedia" not in vis, "Visualizer opens no browser microphone")
+    check("AudioContext" not in vis, "Visualizer builds no AudioContext")
+    check("interrupted" in vis and "executing" in vis,
+          "Visualizer has interrupted and executing visuals")
+    check("subscribeLevels" in vis and "getLevels" in vis,
+          "Visualizer reads levels through the store's level slice")
+    check("prefers-reduced-motion" in vis, "Visualizer honours reduced motion")
+    app = _read("App.jsx")
+    for comp in ("TelemetryGauges", "ToolActivity"):
+        check(bool(_read(f"components/{comp}.jsx")), f"{comp}.jsx exists")
+        check(bool(_read(f"components/{comp}.scss")), f"{comp}.scss exists")
+        check(f'import {comp} from "./components/{comp}"' in app,
+              f"App.jsx imports {comp}")
+        check(f"<{comp} />" in app, f"App.jsx mounts <{comp} />")
+        check("prefers-reduced-motion" in _read(f"components/{comp}.scss")
+              or "prefers-reduced-motion" in _read(f"components/{comp}.jsx"),
+              f"{comp} honours reduced motion")
+
+
 if __name__ == "__main__":
     tests = sorted(((n, f) for n, f in globals().items()
                     if n.startswith("test_") and callable(f)),

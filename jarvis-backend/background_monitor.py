@@ -6,17 +6,79 @@ import datetime
 import random
 import sensors
 from ambient_vision import shared_optical_cache
+from modules.config import get_settings
+from modules.contracts import (AlertPayload, Ev, Priority, Source, StimulusPayload,
+                               VoiceState, make_event)
+from modules.jlog import get_logger
+
+_plog = get_logger("PROACTIVE")
+
+OWNER_NAME = "KAUSTAV"
+#: Fixed persona lines (WP-4.1): a greeting never costs an LLM call.
+GREETING_LINES = ("Welcome back, Sir.", "Good to see you again, Sir.",
+                  "Welcome back, Sir. Everything is in order.")
+GREETING_TTL_S = 20.0
+CRITICAL_SUSTAIN_S = 30.0
+#: sys.telemetry carries `status` (NOMINAL/ELEVATED/CRITICAL/OFFLINE) plus raw
+#: cpu_percent / ram_percent. Nothing sets `status` today, so the raw fields are
+#: judged against these levels as well.
+CPU_CRITICAL_PCT = 95.0
+RAM_CRITICAL_PCT = 95.0
+THRESHOLD_COOLDOWN_S = 600.0
+
+
+def _default_top_process(kind: str):
+    """(name, percent) of the heaviest process by cpu or ram, or None. Blocking."""
+    try:
+        import psutil
+        best = None
+        for p in psutil.process_iter(["name", "cpu_percent", "memory_percent"]):
+            info = p.info
+            val = info.get("memory_percent" if kind == "ram" else "cpu_percent") or 0.0
+            if info.get("name") and (best is None or val > best[1]):
+                best = (info["name"], float(val))
+        return best
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _default_queue_results(owner=OWNER_NAME):
+    """Finished, not-yet-reported worker tasks. Blocking sqlite."""
+    from modules import task_queue
+    return task_queue.get_unreported_finished(owner)
+
 
 class ProactiveAgent:
     """
     The autonomous background intelligence engine.
     Instead of random chatter, monitors real environmental factors
     and speaks up only when there's something genuinely useful to say.
+
+    WP-4.1: the agent no longer speaks on the converted paths. Each rule returns
+    a StimulusPayload and it is published as Ev.STIMULUS; the Orchestrator
+    decides whether and when it is spoken. `speak_callback` is only used when no
+    bus is attached (and by the morning-briefing RoutineEngine, unconverted).
     """
-    def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None):
+    def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None,
+                 *, owner=OWNER_NAME, clock=time.monotonic, settings_fn=None,
+                 queue_results_fn=None, top_process_fn=None, rng=None):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
         self.is_system_online_callback = is_system_online_callback
+        self.owner = str(owner).upper()
+        self._clock = clock
+        self._settings_fn = settings_fn or get_settings
+        self._queue_results_fn = queue_results_fn or (lambda: _default_queue_results(self.owner))
+        self._top_process_fn = top_process_fn or _default_top_process
+        self._rng = rng or random.Random()
+        # event wiring (attach())
+        self._bus = None
+        self._orch = None
+        self._unsubs = []
+        self._tracked_state = VoiceState.STANDBY
+        self._last_greet_t = None
+        self._crit_since = None
+        self._crit_fired = False
         self.is_running = False
         self.is_focus_mode_active = False
         self.session_start_time = time.time()
@@ -81,8 +143,193 @@ class ProactiveAgent:
             return False
         return self._unknown_streak >= self.stranger_confirm_cycles
 
+    # ── WP-4.1: event wiring ──────────────────────────────────────────────
+    def attach(self, bus, orchestrator=None) -> bool:
+        """Subscribe the rules to the bus. Safe with no bus (returns False) and
+        idempotent. `orchestrator` supplies the voice state; without it the state
+        is tracked from VOICE_STATE events. Call on the loop thread."""
+        if bus is None:
+            return False
+        if self._bus is not None:
+            return True
+        self._bus, self._orch = bus, orchestrator
+        for ev, handler, name in (
+                (Ev.VISION_PRESENCE, self._on_presence, "proactive.presence"),
+                (Ev.SYS_TELEMETRY, self._on_telemetry, "proactive.telemetry"),
+                (Ev.TOOL_RESULT, self._on_tool_result, "proactive.tool_result"),
+                (Ev.VOICE_STATE, self._on_voice_state, "proactive.voice_state")):
+            try:
+                self._unsubs.append(bus.subscribe(ev, handler, name=name))
+            except Exception as exc:  # noqa: BLE001
+                _plog.error("proactive subscribe failed", name=name, error=repr(exc))
+        return True
+
+    def detach(self) -> None:
+        for unsub in self._unsubs:
+            try:
+                unsub()
+            except Exception:  # noqa: BLE001
+                pass
+        self._unsubs.clear()
+        self._bus = self._orch = None
+
+    def _auto_attach(self) -> None:
+        if self._bus is not None:
+            return
+        try:
+            from modules.event_bus import get_bus
+            self.attach(get_bus())
+        except Exception:  # noqa: BLE001 -- no bus (legacy boot / tests): speak_callback path
+            pass
+
+    def voice_state(self):
+        if self._orch is not None:
+            try:
+                return self._orch.voice_state()
+            except Exception:  # noqa: BLE001
+                pass
+        return self._tracked_state
+
+    async def _on_voice_state(self, evt):
+        try:
+            self._tracked_state = VoiceState(evt.payload.get("state"))
+        except ValueError:
+            pass
+
+    def _publish(self, evt) -> bool:
+        if self._bus is None:
+            return False
+        try:
+            self._bus.publish(evt)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _plog.error("stimulus publish failed", error=repr(exc))
+            return False
+
+    def _emit(self, stim, priority, ttl_s=None, dedup_key=None) -> bool:
+        return self._publish(make_event(Ev.STIMULUS, Source.SYSTEM, stim,
+                                        priority=priority, ttl_s=ttl_s, dedup_key=dedup_key))
+
+    async def _say(self, message, *, kind, priority=Priority.PROACTIVE, ttl_s=None,
+                   dedup_key=None, cooldown_s=300.0, level="info"):
+        """Hand a line to the Orchestrator. Falls back to speak_callback only when
+        no bus is attached (legacy boot)."""
+        if self._bus is None:
+            await self.speak_callback(message)
+            return
+        stim = StimulusPayload(kind=kind, say=message, cooldown_s=cooldown_s,
+                               hud=AlertPayload(level=level, title=message[:80], message=message))
+        self._emit(stim, priority, ttl_s, dedup_key)
+
+    # rules: each returns a StimulusPayload or None
+    async def _rule_greeting(self, p):
+        if p.get("event") != "arrived":
+            return None
+        ident = p.get("identity")
+        if not ident or str(ident).upper() != self.owner:
+            return None
+        cfg = self._settings_fn()
+        if float(p.get("away_s") or 0.0) < cfg.jarvis_greet_after_s:
+            return None
+        if self.voice_state() != VoiceState.STANDBY:
+            return None
+        now = self._clock()
+        if self._last_greet_t is not None and (now - self._last_greet_t) < cfg.jarvis_greet_cooldown_s:
+            return None
+        text = self._rng.choice(GREETING_LINES)
+        try:
+            items = await asyncio.to_thread(self._queue_results_fn)
+        except Exception:  # noqa: BLE001
+            items = []
+        done = [i for i in (items or []) if not isinstance(i, dict) or i.get("status", "done") == "done"]
+        if done:
+            first = done[0].get("title") if isinstance(done[0], dict) else None
+            if len(done) == 1 and first:
+                text += f" While you were away, '{first}' completed."
+            else:
+                text += f" While you were away, {len(done)} queued tasks completed."
+        self._last_greet_t = now
+        return StimulusPayload(kind="greeting", say=text, cooldown_s=cfg.jarvis_greet_cooldown_s)
+
+    def _rule_critical(self, tele):
+        """CPU/RAM critical sustained CRITICAL_SUSTAIN_S -> one alert; re-arms after recovery."""
+        cpu = float(tele.get("cpu_percent") or 0.0)
+        ram = float(tele.get("ram_percent") or 0.0)
+        crit = (tele.get("status") == "CRITICAL" or cpu >= CPU_CRITICAL_PCT
+                or ram >= RAM_CRITICAL_PCT)
+        now = self._clock()
+        if not crit:
+            self._crit_since, self._crit_fired = None, False
+            return None
+        if self._crit_since is None:
+            self._crit_since = now
+        if self._crit_fired or (now - self._crit_since) < CRITICAL_SUSTAIN_S:
+            return None
+        self._crit_fired = True
+        return "ram" if (ram >= RAM_CRITICAL_PCT and ram >= cpu) else "cpu", cpu, ram
+
+    @staticmethod
+    def _rule_task_done(p):
+        if p.get("ok") is False:
+            return None
+        if not (p.get("kind") == "task_done" or p.get("status") == "task_done" or p.get("worker")):
+            return None
+        title = str(p.get("title") or p.get("tool") or "your task").strip()
+        return StimulusPayload(kind="task_done", say=f"I've completed the task you queued, Sir: {title}.",
+                               cooldown_s=60.0)
+
+    # handlers
+    async def _on_presence(self, evt):
+        p = evt.payload
+        ident = p.get("identity")
+        if ident and str(ident).upper() in self._KNOWN_PEOPLE:
+            # F-19: a known sighting stamps the grace and resets the unknown streak.
+            self._unknown_streak = 0
+            self._last_known_person_t = time.time()
+        if p.get("event") != "arrived":
+            return
+        if self.voice_state() == VoiceState.OFFLINE:
+            # Wake the HUD only. Nothing unlocks and no auth state changes.
+            self._publish(make_event(Ev.HUD_STATE, Source.SYSTEM, {"hud_phase": "attentive"},
+                                     priority=Priority.AMBIENT))
+            return
+        stim = await self._rule_greeting(p)
+        if stim is not None:
+            self._emit(stim, Priority.PROACTIVE, GREETING_TTL_S, "greeting:" + self.owner)
+
+    async def _on_telemetry(self, evt):
+        hit = self._rule_critical(evt.payload)
+        if hit is None:
+            return
+        kind, cpu, ram = hit
+        top = None
+        try:
+            top = await asyncio.to_thread(self._top_process_fn, kind)
+        except Exception:  # noqa: BLE001
+            top = None
+        what = (f"CPU at {cpu:.0f}%" if kind == "cpu" else f"memory at {ram:.0f}%")
+        who = f" The heaviest process is {top[0]}." if top else ""
+        msg = f"Sir, {what} has been critical for {int(CRITICAL_SUSTAIN_S)} seconds.{who}"
+        stim = StimulusPayload(kind="threshold", say=msg, cooldown_s=THRESHOLD_COOLDOWN_S,
+                               hud=AlertPayload(level="critical", title=msg[:80], message=msg))
+        self._emit(stim, Priority.PROACTIVE, 30.0, f"threshold:{kind}")
+        # The spoken line is rate-limited by the Orchestrator's cooldown; the phone
+        # push is not, and a load hovering at the line re-arms every time it dips.
+        # Same cooldown here, so one busy afternoon is one push, not twenty.
+        _now = time.time()
+        if _now - getattr(self, "_threshold_phone_t", 0.0) >= THRESHOLD_COOLDOWN_S:
+            self._threshold_phone_t = _now
+            await self._alert_phone(msg)
+
+    async def _on_tool_result(self, evt):
+        stim = self._rule_task_done(evt.payload)
+        if stim is not None:
+            tid = evt.payload.get("task_id") or evt.payload.get("trace_id") or evt.id
+            self._emit(stim, Priority.TASK, 60.0, f"task_done:{tid}")
+
     async def start(self):
         self.is_running = True
+        self._auto_attach()
         print("[PROACTIVE AGENT] Background intelligence activated. Waiting for system baseline...", flush=True)
         
         # Give the system 15 seconds to boot and settle
@@ -163,7 +410,11 @@ class ProactiveAgent:
                            "the machine or changed any network setting.")
                 await self.broadcast_callback({"status": "security_override", "message": "INTRUDER DETECTED. LOCKDOWN DISPLAY ENGAGED.", "is_proactive": True})
                 if online:
-                    await self.speak_callback(message)
+                    # SAFETY priority: never suppressed by a greeting cooldown
+                    # (own dedup key), and the Orchestrator preempts for it.
+                    await self._say(message, kind="intruder", priority=Priority.SAFETY,
+                                    ttl_s=30.0, dedup_key="intruder", cooldown_s=60.0,
+                                    level="critical")
                 await self._alert_phone("🚨 " + message)
                 self.intruder_alerted = True
                 return
@@ -179,19 +430,22 @@ class ProactiveAgent:
 
                 if telemetry["cpu_percent"] > 90:
                     message = f"Sir, I'm detecting sustained CPU utilisation at {telemetry['cpu_percent']}%. You may have a runaway process. Shall I investigate?"
-                    await self._trigger_event(message, critical=True, speak=online)
+                    await self._trigger_event(message, critical=True, speak=online,
+                                              dedup_key="threshold:cpu")
                     self.last_health_alert_time = now
                     return
 
                 if telemetry["ram_percent"] > 85:
                     message = f"A word of caution, sir. System memory is at {telemetry['ram_percent']}% — {telemetry['ram_used_gb']}GB of {telemetry['ram_total_gb']}GB consumed. You may want to close some applications."
-                    await self._trigger_event(message, critical=True, speak=online)
+                    await self._trigger_event(message, critical=True, speak=online,
+                                              dedup_key="threshold:ram")
                     self.last_health_alert_time = now
                     return
 
                 if telemetry["disk_percent"] > 90:
                     message = f"Sir, disk utilisation has exceeded 90%. Only {telemetry['disk_free_gb']}GB remaining. I'd recommend some housekeeping."
-                    await self._trigger_event(message, critical=True, speak=online)
+                    await self._trigger_event(message, critical=True, speak=online,
+                                              dedup_key="threshold:disk")
                     self.last_health_alert_time = now
                     return
             except Exception as e:
@@ -262,7 +516,7 @@ class ProactiveAgent:
                 # User left the frame — lock the UI temporarily
                 message = f"I notice you've stepped away, sir. Securing the interface until your return."
                 await self.broadcast_callback({"status": "security_locked", "message": "USER ABSENT. UI LOCKED.", "is_proactive": True})
-                await self.speak_callback(message)
+                await self._say(message, kind="absence", dedup_key="absence", ttl_s=30.0)
                 self.absence_notified = True
                 self.was_absent = True
                 return
@@ -283,7 +537,9 @@ class ProactiveAgent:
                         return
                     
                     await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.", "is_proactive": True})
-                    await self.speak_callback(message)
+                    await self._say(message, kind="greeting", dedup_key="greeting:" + person,
+                                    ttl_s=GREETING_TTL_S,
+                                    cooldown_s=self._settings_fn().jarvis_greet_cooldown_s)
                     self.absence_notified = False
                     self.was_absent = False
                     return
@@ -314,6 +570,12 @@ class ProactiveAgent:
 
             # Only greet once every 15 minutes (900s)
             if now - last_greeted > 900:
+                if self._bus is not None and person in self._KNOWN_PEOPLE:
+                    # WP-4.1: with the bus attached the arrival rule owns every
+                    # known-person greeting (cooldown + away threshold); this
+                    # poll would say "welcome back" to a man who never left.
+                    self.last_greeting_time[person] = now
+                    return
                 if person == "KAUSTAV":
                     await self._trigger_event("Welcome back, sir. I've been monitoring the systems in your absence.")
                 elif person == "MOUSUMI":
@@ -428,14 +690,17 @@ class ProactiveAgent:
         except Exception as e:
             print(f"[PROACTIVE AGENT] Phone alert failed: {e}", flush=True)
 
-    async def _trigger_event(self, message, *, critical=False, speak=True):
+    async def _trigger_event(self, message, *, critical=False, speak=True, dedup_key=None):
         """Broadcasts a proactive message to the frontend and speaks it.
         critical=True additionally pushes it to the owner's phone (Phase 4.1);
         speak=False suppresses desk TTS (standby)."""
         print(f"\n[PROACTIVE AGENT] {message[:80]}...", flush=True)
         await self.broadcast_callback({"status": "speaking", "message": message, "is_proactive": True})
         if speak:
-            await self.speak_callback(message)
+            await self._say(message, kind="threshold" if critical else "proactive",
+                            dedup_key=dedup_key, ttl_s=30.0,
+                            cooldown_s=600.0 if critical else 300.0,
+                            level="warn" if critical else "info")
         if critical:
             await self._alert_phone(message)
         # Give the UI time to revert to standby

@@ -1,0 +1,365 @@
+// HUD state store (WP-4.2).
+//
+// One external store fed by the bus (`jarvisBus.on("", dispatchEvent)`), read with
+// `useHudStore(selector)` (useSyncExternalStore). Two kinds of state:
+//
+//  * the React snapshot: low-rate, immutable, produced by the PURE `reducer`
+//    keyed by the wire `ev` (voice.state, gesture.*, tool.*, agent.*, sys.* ...).
+//  * high-rate slices (`cursor`, `levels`): plain refs OUTSIDE the snapshot with
+//    their own subscribers. Writing them never re-renders React; each notifies
+//    at most once per animation frame, so a moving cursor costs no commits.
+//
+// The snapshot notify is rAF-coalesced as well, so React sees <= 60 updates/s.
+
+import { useSyncExternalStore } from "react";
+
+export const MAX_ALERTS = 50;
+export const MAX_TOOLS = 50;
+export const MAX_SYSLOG = 50;
+export const MAX_AGENT_STEPS = 40;
+
+/** Frames that update a ref slice and never enter the reducer snapshot. */
+const HIGH_RATE = new Set(["gesture.cursor", "voice.level", "speech.level"]);
+
+/** Snapshot keys the bus replays on sys.hello (state only, never chat/results). */
+const HELLO_STATE_EVS = [
+  "voice.state", "gesture.state", "sys.telemetry", "screen.context", "vision.presence",
+];
+
+export function initialState() {
+  return {
+    seq: 0,                 // id counter (kept in state so the reducer stays pure)
+    link: { hello: false, schema: null },
+    voice: {
+      state: "OFFLINE", prev: null, user: null, reason: "", status: null,
+      partial: "", final: "", latency: null,
+    },
+    speech: { speaking: false, utteranceId: null, text: "", interrupted: false },
+    gesture: null,          // last gesture.state payload (+ legacy shape) or null
+    intent: null,           // last gesture.intent
+    vision: {
+      presence: null, detections: [], auth: null, stranger: null,
+      frame: { w: 0, h: 0, camera: null }, detectionsAt: 0,   // set by vision.detections
+    },
+    screen: null,           // last screen.context
+    telemetry: null,        // last sys.telemetry payload
+    daemons: {},            // name -> last sys.daemon payload
+    alerts: [],             // bounded, newest last
+    tools: [],              // bounded tool activity, newest last
+    syslog: [],             // bounded, real sys.* / tool.* lines only
+    agent: { steps: [], confirm: null },
+  };
+}
+
+function cap(list, max) {
+  return list.length > max ? list.slice(list.length - max) : list;
+}
+
+function pushLog(state, ts, level, source, text) {
+  const id = state.seq + 1;
+  return {
+    seq: id,
+    syslog: cap([...state.syslog, { id, ts, level, source, text }], MAX_SYSLOG),
+  };
+}
+
+function toolKey(frame, p) {
+  return p.call_id || p.id || p.trace_id || frame.corr || null;
+}
+
+function toolName(p) {
+  return p.tool || p.name || "tool";
+}
+
+function toolStatus(p) {
+  if (p.denied) return "denied";
+  if (p.ok === false || p.error) return "error";
+  return p.verified ? "verified" : "unverified";
+}
+
+/**
+ * Pure reducer. `frame` is a bus frame ({ev, p, ts, corr, ...}) or a local action
+ * (ev starting "hud.local."). Returns the SAME object when nothing changed.
+ * `now` is injected so the function is deterministic under test.
+ */
+export function reducer(state, frame, now = Date.now()) {
+  if (!frame || typeof frame.ev !== "string" || HIGH_RATE.has(frame.ev)) return state;
+  const ev = frame.ev;
+  const p = (frame.p && typeof frame.p === "object") ? frame.p : {};
+  const ts = typeof frame.ts === "number" ? frame.ts * 1000 : now;
+
+  switch (ev) {
+    case "sys.hello": {
+      let next = { ...state, link: { hello: true, schema: frame.v ?? null } };
+      const snap = (p.snapshot && typeof p.snapshot === "object") ? p.snapshot : {};
+      for (const key of HELLO_STATE_EVS) {
+        const f = snap[key];
+        if (f && typeof f === "object") next = reducer(next, { ...f, ev: key }, now);
+      }
+      return next;
+    }
+
+    case "voice.state":
+      return {
+        ...state,
+        voice: {
+          ...state.voice,
+          state: p.state || state.voice.state,
+          prev: p.prev ?? state.voice.state,
+          user: p.user ?? null,
+          reason: p.reason || "",
+          status: (p.legacy && p.legacy.status) || frame.status || null,
+          // a fresh turn starts with a clean partial transcript
+          partial: p.state === "LISTENING" ? "" : state.voice.partial,
+        },
+      };
+    case "voice.partial":
+      return { ...state, voice: { ...state.voice, partial: p.text || "" } };
+    case "voice.final":
+      return { ...state, voice: { ...state.voice, final: p.text || "", partial: "" } };
+    case "voice.latency":
+      return { ...state, voice: { ...state.voice, latency: p } };
+    case "voice.wake":
+      return state;
+
+    case "speech.start":
+      return {
+        ...state,
+        speech: { speaking: true, utteranceId: p.utterance_id ?? null, text: p.text || "", interrupted: false },
+      };
+    case "speech.sentence":
+      return { ...state, speech: { ...state.speech, speaking: true, text: p.text || state.speech.text } };
+    case "speech.end":
+      return { ...state, speech: { ...state.speech, speaking: false } };
+    case "speech.interrupted":
+      return { ...state, speech: { ...state.speech, speaking: false, interrupted: true } };
+
+    case "gesture.state":
+      return { ...state, gesture: { ...p, type: "gesture_state", _rxAt: now } };
+    case "gesture.intent":
+      return { ...state, intent: { ...p, _rxAt: now } };
+
+    case "vision.presence":
+      // `event` is arrived|left|identified|unknown|lost_camera (VisionPresencePayload)
+      return { ...state, vision: { ...state.vision, presence: { ...p, _rxAt: now } } };
+    case "vision.detections":
+      // boxes are NORMALISED [x, y, w, h] in 0..1; frame_w/h is the analysed frame size
+      return {
+        ...state,
+        vision: {
+          ...state.vision,
+          detections: Array.isArray(p.detections) ? p.detections : [],
+          frame: { w: Number(p.frame_w) || 0, h: Number(p.frame_h) || 0, camera: p.camera ?? null },
+          detectionsAt: now,
+        },
+      };
+    case "vision.auth":
+      return { ...state, vision: { ...state.vision, auth: p } };
+    case "vision.stranger":
+      return { ...state, vision: { ...state.vision, stranger: { ...p, _rxAt: now } } };
+    case "screen.context":
+      return { ...state, screen: p };
+
+    case "tool.start": {
+      const id = state.seq + 1;
+      const entry = {
+        // real emitter (EngineController.execute) sends `arguments`, not `args`
+        id, key: toolKey(frame, p), tool: toolName(p), args: p.arguments ?? p.args ?? null,
+        status: "running", startedAt: now, endedAt: null,
+        verified: false, output: "", evidence: [], error: null, durationMs: null,
+      };
+      const log = pushLog({ ...state, seq: id }, ts, "info", "tool", `TOOL ${entry.tool.toUpperCase()} STARTED`);
+      return { ...state, ...log, tools: cap([...state.tools, entry], MAX_TOOLS) };
+    }
+    case "tool.result": {
+      const key = toolKey(frame, p);
+      const name = toolName(p);
+      let idx = -1;
+      for (let i = state.tools.length - 1; i >= 0; i--) {
+        const t = state.tools[i];
+        if (t.status !== "running") continue;
+        if ((key && t.key === key) || (!key && t.tool === name) || (key && !t.key && t.tool === name)) {
+          idx = i;
+          break;
+        }
+      }
+      const status = toolStatus(p);
+      const tools = state.tools.slice();
+      const done = {
+        status, endedAt: now, verified: !!p.verified, output: p.output || "",
+        evidence: Array.isArray(p.evidence) ? p.evidence : [],
+        error: p.error || null, durationMs: p.duration_ms ?? null,
+      };
+      if (idx >= 0) {
+        tools[idx] = { ...tools[idx], ...done };
+      } else {
+        // a result with no matching start (missed frame): still show it
+        const id = state.seq + 1;
+        tools.push({ id, key, tool: name, args: null, startedAt: now, ...done });
+        state = { ...state, seq: id };
+      }
+      const level = status === "error" ? "error" : status === "denied" ? "warn" : "info";
+      const log = pushLog(state, ts, level, "tool", `TOOL ${name.toUpperCase()} ${status.toUpperCase()}`);
+      return { ...state, ...log, tools: cap(tools, MAX_TOOLS) };
+    }
+
+    case "agent.step": {
+      const prev = state.agent.steps;
+      const fresh = prev.length && prev[0].goal !== p.goal ? [] : prev;
+      const steps = cap([...fresh, { ...p, type: "agent_step" }], MAX_AGENT_STEPS);
+      const closes = p.event === "answer" || p.event === "cap" || p.event === "provider_failed";
+      return { ...state, agent: { steps, confirm: closes ? null : state.agent.confirm } };
+    }
+    case "agent.parked": {
+      const prev = state.agent.steps;
+      const steps = cap([...prev, { ...p, type: "agent_parked", event: "parked", goal: prev[0]?.goal }], MAX_AGENT_STEPS);
+      return { ...state, agent: { steps, confirm: null } };
+    }
+    case "agent.confirm":
+      // the same event reports the resolution, so a resolved prompt clears
+      return { ...state, agent: { ...state.agent, confirm: p.resolved ? null : { ...p, type: "agent_confirm" } } };
+
+    case "sys.telemetry":
+      return { ...state, telemetry: p };
+    case "sys.daemon": {
+      const name = p.name || p.daemon || "daemon";
+      const log = pushLog(state, ts, "info", "daemon",
+        `DAEMON ${String(name).toUpperCase()} ${String(p.state || p.status || "UPDATE").toUpperCase()}`);
+      return { ...state, ...log, daemons: { ...state.daemons, [name]: p } };
+    }
+    case "sys.alert":
+    case "brain.stimulus": {
+      // sys.alert = AlertPayload. brain.stimulus = StimulusPayload whose HUD part is
+      // `hud` (an AlertPayload); a stimulus with no `hud` has nothing to show. The
+      // orchestrator also re-emits a SHOWn stimulus as sys.alert with the same corr,
+      // so a stimulus alert is dropped when that corr is already on screen.
+      const a = ev === "sys.alert" ? p : (p.hud && typeof p.hud === "object" ? p.hud : null);
+      if (!a) return state;
+      const corr = frame.corr ?? null;
+      if (ev === "brain.stimulus" && corr && state.alerts.some((x) => x.corr === corr)) return state;
+      const level = a.level === "warn" || a.level === "critical" ? a.level : "info";
+      const id = state.seq + 1;
+      const alert = {
+        id, ts, corr, level, title: a.title || "", message: a.message || "",
+        speak: !!a.speak, dismissAfterS: typeof a.dismiss_after_s === "number" ? a.dismiss_after_s : null,
+      };
+      const lvl = alert.level === "critical" ? "error" : alert.level === "warn" ? "warn" : "info";
+      const log = pushLog({ ...state, seq: id }, ts, lvl, "alert",
+        `${alert.title}${alert.message ? ` // ${alert.message}` : ""}`.trim());
+      return { ...state, ...log, alerts: cap([...state.alerts, alert], MAX_ALERTS) };
+    }
+
+    // ---- local actions (not wire events) ----
+    case "hud.local.dismiss_alert":
+      return state.alerts.some((a) => a.id === p.id)
+        ? { ...state, alerts: state.alerts.filter((a) => a.id !== p.id) }
+        : state;
+    case "hud.local.gesture_expire": {
+      const maxAge = typeof p.maxAgeMs === "number" ? p.maxAgeMs : 6000;
+      const g = state.gesture;
+      return g && g._rxAt && now - g._rxAt > maxAge ? { ...state, gesture: null } : state;
+    }
+    case "hud.local.clear_gesture":
+      return state.gesture ? { ...state, gesture: null } : state;
+    case "hud.local.clear_agent_confirm":
+      return state.agent.confirm ? { ...state, agent: { ...state.agent, confirm: null } } : state;
+    case "hud.local.disconnected":
+      return {
+        ...state,
+        link: { hello: false, schema: null },
+        gesture: null,
+        voice: { ...state.voice, state: "OFFLINE", status: "offline" },
+        speech: { ...state.speech, speaking: false },
+      };
+    default:
+      return state;
+  }
+}
+
+// ---- scheduling -------------------------------------------------------------
+
+const raf = (fn) => (typeof requestAnimationFrame === "function"
+  ? requestAnimationFrame(fn)
+  : setTimeout(fn, 16));
+
+/** A listener set that notifies at most once per animation frame. */
+function makeChannel() {
+  const listeners = new Set();
+  let pending = false;
+  return {
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    },
+    notify() {
+      if (pending) return;
+      pending = true;
+      raf(() => {
+        pending = false;
+        for (const fn of Array.from(listeners)) {
+          try { fn(); } catch (e) { console.warn("[hudStore] listener error", e); }
+        }
+      });
+    },
+  };
+}
+
+const snapshotChannel = makeChannel();
+const cursorChannel = makeChannel();
+const levelsChannel = makeChannel();
+
+let snapshot = initialState();
+let cursor = null;                       // last gesture.cursor payload
+let levels = { voice: null, speech: null };
+
+// ---- public API -------------------------------------------------------------
+
+export const subscribe = snapshotChannel.subscribe;
+export const getSnapshot = () => snapshot;
+
+export const subscribeCursor = cursorChannel.subscribe;
+export const getCursor = () => cursor;
+
+export const subscribeLevels = levelsChannel.subscribe;
+export const getLevels = () => levels;
+
+/** Feed one bus frame (or a local `hud.local.*` action) into the store. */
+export function dispatchEvent(frame, now = Date.now()) {
+  if (!frame || typeof frame.ev !== "string") return;
+  const p = frame.p && typeof frame.p === "object" ? frame.p : null;
+  if (frame.ev === "gesture.cursor") {
+    cursor = p;
+    cursorChannel.notify();
+    return;
+  }
+  if (frame.ev === "voice.level") {
+    levels = { ...levels, voice: p };
+    levelsChannel.notify();
+    return;
+  }
+  if (frame.ev === "speech.level") {
+    levels = { ...levels, speech: p };
+    levelsChannel.notify();
+    return;
+  }
+  const next = reducer(snapshot, frame, now);
+  if (next !== snapshot) {
+    snapshot = next;
+    snapshotChannel.notify();
+  }
+}
+
+/** Selector hook. The selector must return a stable reference (pick a field). */
+export function useHudStore(selector = (s) => s) {
+  return useSyncExternalStore(subscribe, () => selector(snapshot), () => selector(snapshot));
+}
+
+/** Test/dev helper: back to the empty state. */
+export function resetHudStore() {
+  snapshot = initialState();
+  cursor = null;
+  levels = { voice: null, speech: null };
+  snapshotChannel.notify();
+  cursorChannel.notify();
+  levelsChannel.notify();
+}

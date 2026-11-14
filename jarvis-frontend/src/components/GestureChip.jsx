@@ -1,5 +1,6 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
+import { useHudStore } from "../hudStore";
 import { Hand, Lock, Ban, Cpu, ScanFace, AlertTriangle } from "lucide-react";
 import "./GestureChip.scss";
 
@@ -38,8 +39,42 @@ function derive(g) {
            hint: "armed — hold index finger up 1s to start" };
 }
 
+const PULSE_MS = 1400;
+
+// Brief pulse naming the last gesture.intent (and, failing that, the pose just
+// struck). Driven by the store; clears itself, so it can never latch.
+function usePulse(gesture) {
+  const intent = useHudStore((st) => st.intent);
+  const pose = gesture && gesture.pose && gesture.pose !== "none" ? gesture.pose : null;
+  const [pulse, setPulse] = useState(null);
+  const [seenIntentAt, setSeenIntentAt] = useState(intent ? intent._rxAt : 0);
+  const [seenPose, setSeenPose] = useState(pose);
+  const [poseCount, setPoseCount] = useState(0);
+
+  // Derive-during-render (React's documented alternative to set-state-in-effect).
+  if (intent && intent._rxAt !== seenIntentAt) {
+    setSeenIntentAt(intent._rxAt);
+    setPulse({ kind: "intent", text: String(intent.intent || "").replace(/_/g, " ").toUpperCase(), n: intent._rxAt });
+  } else if (pose !== seenPose) {
+    setSeenPose(pose);
+    if (pose) {
+      setPoseCount(poseCount + 1);
+      setPulse({ kind: "pose", text: pose.replace(/_/g, " ").toUpperCase(), n: poseCount + 1 });
+    }
+  }
+
+  useEffect(() => {
+    if (!pulse) return undefined;
+    const t = setTimeout(() => setPulse(null), PULSE_MS);
+    return () => clearTimeout(t);
+  }, [pulse]);
+
+  return pulse;
+}
+
 export default function GestureChip({ gesture, onClick }) {
   const s = derive(gesture);
+  const pulse = usePulse(gesture);
   const progress = Math.max(
     gesture?.start_progress || 0,
     gesture?.stop_progress || 0
@@ -74,6 +109,15 @@ export default function GestureChip({ gesture, onClick }) {
             >
               <ScanFace size={12} strokeWidth={1.8} />
               {owner ? "✓" : "—"}
+            </span>
+          )}
+          {pulse && (
+            <span
+              key={`${pulse.kind}-${pulse.n}`}
+              className={`gesture-chip__pulse is-${pulse.kind}`}
+              role="status"
+            >
+              {pulse.text}
             </span>
           )}
           {progress > 0 && (

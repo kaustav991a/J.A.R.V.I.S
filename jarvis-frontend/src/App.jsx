@@ -27,12 +27,16 @@ import DataOverlay from "./components/DataOverlay";
 import ChatPanel from "./components/ChatPanel";
 import GestureGuide from "./components/GestureGuide";
 import GestureChip from "./components/GestureChip";
+import AlertToasts from "./components/AlertToasts";
 import GestureCursor from "./components/GestureCursor";
 import AgentTrace from "./components/AgentTrace";
 import MicIndicator from "./components/MicIndicator";
 import TaskHud from "./components/TaskHud";
+import TelemetryGauges from "./components/TelemetryGauges";
+import ToolActivity from "./components/ToolActivity";
 import { API_BASE, WS_BASE, API_HOST } from "./api";
 import { jarvisBus } from "./bus";
+import { dispatchEvent, getSnapshot, useHudStore } from "./hudStore";
 import "./App.scss";
 
 // Background-worker lifecycle events broadcast by the Overnight Worker / Autopilot.
@@ -235,15 +239,18 @@ function App() {
   // --- AUTONOMY QUEUE (Task HUD) — polls /api/tasks; auto-opens on worker activity ---
   const [isTaskHudOpen, setIsTaskHudOpen] = useState(false);
   const [isGestureGuideOpen, setIsGestureGuideOpen] = useState(false);
-  const [gestureState, setGestureState] = useState(null);
-  // Agentic core (phase 4): the live ReAct trace and its open confirm prompt.
-  const [agentSteps, setAgentSteps] = useState([]);
-  const [agentConfirm, setAgentConfirm] = useState(null);
+  // WP-4.2: voice state, gesture state, agent trace and alerts live in the HUD
+  // store (src/hudStore.js), fed by every typed `ev` frame from the bus.
+  const gestureState = useHudStore((s) => s.gesture);
+  const agentSteps = useHudStore((s) => s.agent.steps);
+  const agentConfirm = useHudStore((s) => s.agent.confirm);
+  const voiceState = useHudStore((s) => s.voice.state);
   const [taskRefresh, setTaskRefresh] = useState(0);
 
   const socket = useRef(null);
   const commandInputRef = useRef(null);
   const wsWantOpen = useRef(true);        // false once the effect unmounts
+  const lastLogId = useRef(0);            // newest store syslog id already shown
 
   // --- Keep ref in sync with state ---
   useEffect(() => {
@@ -278,29 +285,6 @@ function App() {
       localStorage.setItem("jarvis_last_boot", now.toString());
     }, 1000);
   }, []);
-
-  // --- IDLE CHATTER PROTOCOL ---
-  useEffect(() => {
-    if (status !== "online" || logSpeaker !== "SYSTEM") return;
-
-    const idleMessages = [
-      "Running background diagnostics on local subnet...",
-      "Optimizing memory cache...",
-      "Monitoring local atmospheric data in West Bengal...",
-      "Awaiting verbal input...",
-      "Checking local port configurations...",
-    ];
-
-    const chatterTimer = setInterval(() => {
-      if (Math.random() > 0.7) {
-        const randomMsg =
-          idleMessages[Math.floor(Math.random() * idleMessages.length)];
-        setLogTextRaw(`[IDLE] ${randomMsg}`);
-      }
-    }, 15000);
-
-    return () => clearInterval(chatterTimer);
-  }, [status, logSpeaker]);
 
   // --- WEBSOCKET LOGIC (auto-reconnecting) ---
   useEffect(() => {
@@ -337,40 +321,23 @@ function App() {
       // --- G3: live gesture/presence state (HUD chip + Gesture Guide practice mode) ---
       // Stamp receive-time so a staleness watcher can hide the chip if the daemon
       // goes silent (daemon sends a ~2s heartbeat, so real silence == daemon dead).
+      // Typed frames (`ev`) were already reduced into the store by the bus
+      // subscription below; a legacy frame with no `ev` is translated into it.
       if (data.type === "gesture_state") {
-        setGestureState({ ...data, _rxAt: Date.now() });
+        if (typeof data.ev !== "string") dispatchEvent({ ev: "gesture.state", p: data });
         return;
       }
 
       // --- Agentic core (phase 4): live ReAct trace + approve/deny prompt ---
       // Both frames also carry status/message, so returning here is what stops
       // the trace from ALSO spamming the system log line by line.
-      if (data.type === "agent_step") {
-        setAgentSteps((prev) => {
-          // A new goal starts a fresh trace rather than appending forever.
-          const fresh = prev.length && prev[0].goal !== data.goal ? [] : prev;
-          return [...fresh, data].slice(-40);
-        });
-        if (data.event === "answer" || data.event === "cap"
-            || data.event === "provider_failed") {
-          setAgentConfirm(null);
+      if (data.type === "agent_step" || data.type === "agent_parked"
+          || data.type === "agent_confirm") {
+        if (typeof data.ev !== "string") {
+          const ev = data.type === "agent_step" ? "agent.step"
+            : data.type === "agent_parked" ? "agent.parked" : "agent.confirm";
+          dispatchEvent({ ev, p: data });
         }
-        return;
-      }
-      if (data.type === "agent_parked") {
-        // Phase 5: nobody was at the desk, so the action was queued for his
-        // phone instead. Nothing to click — it goes in the trace so the desk can
-        // see WHY the run stopped, and any open prompt is stale now.
-        setAgentSteps((prev) => [
-          ...prev, { ...data, event: "parked", goal: prev[0]?.goal },
-        ].slice(-40));
-        setAgentConfirm(null);
-        return;
-      }
-      if (data.type === "agent_confirm") {
-        // The same frame type reports the resolution, so a resolved prompt
-        // clears rather than lingering with dead buttons.
-        setAgentConfirm(data.resolved ? null : data);
         return;
       }
 
@@ -657,10 +624,24 @@ function App() {
       setIsCameraOpen(false);
       setIsMapOpen(false);
       setOverlayData(null);
-      setGestureState(null);   // clear the gesture chip so it can't latch after a drop
+      dispatchEvent({ ev: "hud.local.disconnected" });   // clear the gesture chip so it can't latch after a drop
       // the bus keeps retrying until the backend comes back
     };
 
+    // WP-4.2: every typed frame goes into the store; real sys.* / tool.* events
+    // become the system-log line (nothing is fabricated at idle).
+    const offStore = jarvisBus.on("", (frame) => {
+      dispatchEvent(frame);
+      if (frame.ev.startsWith("sys.") || frame.ev.startsWith("tool.")) {
+        const log = getSnapshot().syslog;
+        const last = log[log.length - 1];
+        if (last && last.id > lastLogId.current) {
+          lastLogId.current = last.id;
+          setLogSpeaker("SYSTEM");
+          setLogTextRaw(last.text);
+        }
+      }
+    });
     const offRaw = jarvisBus.onRaw(legacyOnMessage);
     jarvisBus.connect(`${WS_BASE}/ws`, {
       onopen: legacyOnOpen,
@@ -672,6 +653,7 @@ function App() {
     return () => {
       wsWantOpen.current = false;
       offRaw();
+      offStore();
       jarvisBus.close();
     };
   }, []);
@@ -681,9 +663,7 @@ function App() {
   useEffect(() => {
     const GESTURE_STALE_MS = 6000;
     const t = setInterval(() => {
-      setGestureState((prev) =>
-        prev && prev._rxAt && Date.now() - prev._rxAt > GESTURE_STALE_MS ? null : prev
-      );
+      dispatchEvent({ ev: "hud.local.gesture_expire", p: { maxAgeMs: GESTURE_STALE_MS } });
     }, 2000);
     return () => clearInterval(t);
   }, []);
@@ -810,6 +790,7 @@ function App() {
       <div
         className={`dashboard-container hud-phase-${hudPhase} ${status === "offline" ? "power-down" : ""
           }`}
+        data-voice-state={voiceState}
       >
         <div className="dashboard-container__grid" aria-hidden />
         <div className="dashboard-container__main">
@@ -1130,8 +1111,17 @@ function App() {
       <AgentTrace
         steps={agentSteps}
         confirm={agentConfirm}
-        onAnswered={() => setAgentConfirm(null)}
+        onAnswered={() => dispatchEvent({ ev: "hud.local.clear_agent_confirm" })}
       />
+
+      {/* WP-4.3/4.4 mount points (store slices: telemetry/daemons, tools, alerts):
+          <TelemetryGauges />  reads useHudStore(s => s.telemetry / s.daemons)
+          <ToolActivity />     reads useHudStore(s => s.tools)
+          <AlertToasts />      reads useHudStore(s => s.alerts)
+          Only the alert count is surfaced until those components exist. */}
+      <TelemetryGauges />
+      <ToolActivity />
+      <AlertToasts />
 
       {backendUnreachable && (
         <div className="backend-offline-banner" role="status">

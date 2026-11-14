@@ -1,8 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import "./CameraFeedWidget.scss";
 import { API_BASE } from "../api";
+import { useHudStore } from "../hudStore";
 
-const POLL_MS = 800; // detection overlay refresh (the ambient daemon itself updates ~6s)
+// WP-4.4: detections and presence arrive as bus events (`vision.detections`,
+// `vision.presence`) through the HUD store — there is no polling of the backend.
+// The widget is "offline" when the newest of those events is older than this, or
+// when a `lost_camera` presence event arrived after the last detections.
+const OFFLINE_AFTER_MS = 20_000;
+const CLOCK_TICK_MS = 2_000; // re-evaluates staleness only; touches no network
 
 // The backend caps a single MJPEG response at 120s so a forgotten <img> can't hold
 // a reader forever. When it ends, the browser just freezes on the last frame with
@@ -10,6 +16,9 @@ const POLL_MS = 800; // detection overlay refresh (the ambient daemon itself upd
 const STREAM_RESTART_MS = 100_000;
 const STREAM_RETRY_MS = 4_000;
 const STREAM_FPS = 12;
+const STREAM_PATH = "/api/camera/stream";
+const FALLBACK_FRAME = { w: 640, h: 480 };
+const NO_DETECTIONS = [];
 
 // Box colour by what JARVIS sees: intruder/unknown = red, known person = gold, object = cyan.
 function colorFor(det) {
@@ -35,7 +44,7 @@ function labelFor(det) {
 // daemon white-screened the HUD. That is finding 8's shape (a corrupt saved
 // widget position did exactly this) arriving down the live wire instead of out
 // of localStorage. Anything unusable is skipped; the rest of the frame still
-// draws.
+// draws. The box is normalised [x, y, w, h] (0..1) on the wire.
 function usableBox(det) {
   const b = det && det.box;
   if (!Array.isArray(b) || b.length !== 4) return null;
@@ -44,71 +53,54 @@ function usableBox(det) {
 }
 
 export default function CameraFeedWidget() {
-  const [state, setState] = useState(null);
+  const detections = useHudStore((s) => s.vision.detections) || NO_DETECTIONS;
+  const frame = useHudStore((s) => s.vision.frame);
+  const detectionsAt = useHudStore((s) => s.vision.detectionsAt);
+  const presence = useHudStore((s) => s.vision.presence);
+
+  const [now, setNow] = useState(() => Date.now());
   const [streamError, setStreamError] = useState(false);
   const [nonce, setNonce] = useState(0);
-  const timerRef = useRef(null);
   const retryRef = useRef(null);
 
   useEffect(() => {
-    let alive = true;
-    const poll = async () => {
-      try {
-        const res = await fetch(`${API_BASE}/api/vision/state`);
-        const data = await res.json();
-        if (alive) setState(data);
-      } catch {
-        if (alive) setState((s) => (s ? { ...s, camera_active: false } : s));
-      }
-    };
-    poll();
-    timerRef.current = setInterval(poll, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(timerRef.current);
-    };
+    const t = setInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
+    return () => clearInterval(t);
   }, []);
-
-  const streamAvailable = state?.stream_available === true;
-  const streamPath = state?.stream_path || "/api/camera/stream";
 
   // Re-request the stream before the server's own cap expires, so the panel
   // never sits on a silently-frozen last frame.
   useEffect(() => {
-    if (!streamAvailable) return undefined;
     const t = setInterval(() => setNonce((n) => n + 1), STREAM_RESTART_MS);
     return () => clearInterval(t);
-  }, [streamAvailable]);
-
-  // A publisher that comes back (daemon restart, face scan starting) should get
-  // picked up without the user reopening the widget.
-  useEffect(() => {
-    if (streamAvailable) {
-      setStreamError(false);
-      setNonce((n) => n + 1);
-    }
-  }, [streamAvailable]);
+  }, []);
 
   useEffect(() => () => clearTimeout(retryRef.current), []);
 
   const onStreamError = () => {
     setStreamError(true);
     clearTimeout(retryRef.current);
-    retryRef.current = setTimeout(() => setNonce((n) => n + 1), STREAM_RETRY_MS);
+    retryRef.current = setTimeout(() => {
+      setStreamError(false);
+      setNonce((n) => n + 1);
+    }, STREAM_RETRY_MS);
   };
 
-  const streamUrl = `${API_BASE}${streamPath}?fps=${STREAM_FPS}&n=${nonce}`;
-  const fw = state?.frame_w || 0;
-  const fh = state?.frame_h || 0;
-  const detections = state?.detections || [];
-  const objects = state?.objects_in_view || [];
-  const emotion = state?.dominant_emotion || "neutral";
-  const intruder = state?.intruder_detected;
-  const cameraOffline = state?.camera_active === false;
-  // "No live feed" is not the same as "no camera": JARVIS can still be analysing
-  // through whoever owns the capture while nothing is published for us to watch.
-  const showStream = streamAvailable && !streamError;
-  const offline = cameraOffline || !showStream;
+  const streamUrl = `${API_BASE}${STREAM_PATH}?fps=${STREAM_FPS}&n=${nonce}`;
+  const fw = frame && frame.w > 0 ? frame.w : FALLBACK_FRAME.w;
+  const fh = frame && frame.h > 0 ? frame.h : FALLBACK_FRAME.h;
+
+  const presenceAt = presence && presence._rxAt ? presence._rxAt : 0;
+  const lastEventAt = Math.max(detectionsAt || 0, presenceAt);
+  const lostCamera = !!presence && presence.event === "lost_camera" && presenceAt >= (detectionsAt || 0);
+  const stale = lastEventAt === 0 || now - lastEventAt > OFFLINE_AFTER_MS;
+  const cameraOffline = lostCamera || stale;
+  const intruder = !cameraOffline && !!presence && presence.event === "unknown";
+  const showStream = !streamError && !cameraOffline;
+  const offline = cameraOffline;
+
+  const persons = detections.filter((d) => d && d.label === "person").length;
+  const objects = detections.length - persons;
 
   return (
     <div className="camera-feed-ui holographic-ui">
@@ -124,8 +116,9 @@ export default function CameraFeedWidget() {
         )}
 
         {/* Detection overlay — viewBox matches the analysed frame so boxes scale
-            with the video (both use contain / meet, so they letterbox identically). */}
-        {fw > 0 && fh > 0 && !offline && (
+            with the video (both use contain / meet, so they letterbox identically).
+            Wire boxes are normalised, so they are scaled by the frame size here. */}
+        {!offline && (
           <svg
             className="cam-overlay"
             viewBox={`0 0 ${fw} ${fh}`}
@@ -134,10 +127,14 @@ export default function CameraFeedWidget() {
             {detections.map((det, i) => {
               const box = usableBox(det);
               if (!box) return null;          // skip it, never crash the panel
-              const [x1, y1, x2, y2] = box;
+              const [bx, by, bw, bh] = box;
+              const x1 = bx * fw;
+              const y1 = by * fh;
+              const w = bw * fw;
+              const h = bh * fh;
+              const x2 = x1 + w;
+              const y2 = y1 + h;
               const c = colorFor(det);
-              const w = x2 - x1;
-              const h = y2 - y1;
               const bracket = Math.min(w, h) * 0.22;
               return (
                 <g key={i} className="cam-det">
@@ -165,13 +162,13 @@ export default function CameraFeedWidget() {
         <div className="cam-scanline" />
 
         {offline && (
-          <div className="cam-signal-lost">
+          <div className="cam-signal-lost" role="status">
             <span className="cam-lost-glyph">⚠</span>
-            <span>{cameraOffline ? "OPTICAL FEED OFFLINE" : "OPTICAL FEED IDLE"}</span>
+            <span>CAMERA OFFLINE</span>
             <span className="cam-lost-sub">
-              {cameraOffline
-                ? "camera unreachable — check the phone camera app"
-                : "no camera owner is publishing — feed resumes when one does"}
+              {lostCamera
+                ? "camera lost — check the camera or phone camera app"
+                : "no vision events for 20 s — feed resumes when the camera reports again"}
             </span>
           </div>
         )}
@@ -182,15 +179,14 @@ export default function CameraFeedWidget() {
           </div>
         )}
 
-        {intruder && !offline && (
+        {intruder && (
           <div className="cam-intruder-banner">⚠ UNIDENTIFIED PRESENCE</div>
         )}
       </div>
 
       <div className="cam-status-bar">
-        <span>OBJECTS: <b>{objects.length}</b></span>
-        <span>TRACKING: <b>{detections.filter((d) => d.label === "person").length}</b></span>
-        <span>EMOTION: <b>{emotion}</b></span>
+        <span>OBJECTS: <b>{objects}</b></span>
+        <span>TRACKING: <b>{persons}</b></span>
         <span className={offline ? "cam-stat-off" : "cam-stat-on"}>
           {offline ? "● OFFLINE" : "● ONLINE"}
         </span>

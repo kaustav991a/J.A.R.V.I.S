@@ -1,15 +1,46 @@
 import React, { useEffect, useRef, memo } from "react";
 import * as THREE from "three";
+import { useHudStore, subscribeLevels, getLevels } from "../hudStore";
+
+// WP-4.3: the visualiser no longer opens the browser microphone. The backend
+// owns the mic and publishes `voice.level` (LISTENING) and `speech.level`
+// (SPEAKING); both arrive through the hud store's high-rate level slice, which
+// never re-renders React.
+const LEVEL_STALE_MS = 400;     // a level frame older than this reads as silence
+const COLORS = {
+  normal: 0x00ffcc,
+  executing: 0x4da3ff,
+  interrupted: 0xff8a1f,
+};
+
+const prefersReducedMotion = () =>
+  typeof window !== "undefined" &&
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** Frame-rate independent lerp factor: `k30` is the old per-frame factor at 30 fps. */
+const dtFactor = (k30, dt) => 1 - Math.pow(1 - k30, Math.max(dt, 0) * 30);
+
+/** Collapse a level payload to one 0..1 amplitude (rms blended with band energy). */
+function levelAmp(p) {
+  if (!p || typeof p !== "object") return 0;
+  const rms = Number.isFinite(p.rms) ? p.rms : 0;
+  const bands = Array.isArray(p.bands) ? p.bands.filter(Number.isFinite) : [];
+  if (!bands.length) return Math.min(1, Math.max(0, rms));
+  const mean = bands.reduce((a, b) => a + b, 0) / bands.length;
+  return Math.min(1, Math.max(0, 0.6 * rms + 0.4 * mean));
+}
 
 function Visualizer({ status }) {
   const mountRef = useRef(null);
   const statusRef = useRef(status);
-
-  // Web Audio API Refs for your microphone
-  const audioContextRef = useRef(null);
-  const analyserRef = useRef(null);
-  const dataArrayRef = useRef(null);
-  const micVolumeRef = useRef(0);
+  // Authoritative voice state from the typed bus (falls back to the legacy
+  // `status` prop when the bus has said nothing).
+  const voiceState = useHudStore((s) => s.voice.state);
+  const voiceStateRef = useRef(voiceState);
+  const modeRef = useRef("idle");
+  const staticRenderRef = useRef(null);
+  const interruptedAtRef = useRef(0);
 
   const targets = useRef({
     timeScale: 0.8,
@@ -18,59 +49,33 @@ function Visualizer({ status }) {
     rotationSpeedY: 0.005,
   });
 
+  // Effective visual mode: one of idle | listening | speaking | executing |
+  // interrupted | offline (everything else maps through `status` below).
   useEffect(() => {
-    statusRef.current = status;
-    let stream = null;
-    // Review batch 11, 2026-08-16. `getUserMedia` is ASYNC and `status` flips
-    // constantly (listening -> processing_llm -> speaking -> listening). When
-    // the status changed before the promise resolved, the cleanup below ran
-    // with `stream` still null — so it stopped NOTHING — and the promise then
-    // assigned the stream and built an AudioContext that outlived its own
-    // effect. Two leaks per race: the microphone track stays live (the browser
-    // keeps showing the mic-in-use indicator) and an AudioContext is orphaned.
-    //
-    // Chrome caps AudioContexts at about six per page, after which the
-    // constructor THROWS — so on a HUD that runs for hours the visualiser
-    // quietly stops reacting to his voice. Degradation across a session with
-    // nothing in the log, which is F-08's family.
-    let cancelled = false;
-
-    if (status === "listening" || status === "waking") {
-      navigator.mediaDevices
-        .getUserMedia({ audio: true })
-        .then((mediaStream) => {
-          if (cancelled) {
-            // We lost the race: this effect is already torn down. Hand the
-            // microphone straight back rather than holding it forever.
-            mediaStream.getTracks().forEach((track) => track.stop());
-            return;
-          }
-          stream = mediaStream;
-          audioContextRef.current = new (
-            window.AudioContext || window.webkitAudioContext
-          )();
-          analyserRef.current = audioContextRef.current.createAnalyser();
-          analyserRef.current.fftSize = 256;
-          const source =
-            audioContextRef.current.createMediaStreamSource(stream);
-          source.connect(analyserRef.current);
-          dataArrayRef.current = new Uint8Array(
-            analyserRef.current.frequencyBinCount,
-          );
-        })
-        .catch((err) => console.error("Mic access denied:", err));
-    } else {
-      if (
-        audioContextRef.current &&
-        audioContextRef.current.state !== "closed"
-      ) {
-        audioContextRef.current.close();
-      }
-      micVolumeRef.current = 0;
+    voiceStateRef.current = voiceState;
+    let mode = "idle";
+    if (voiceState === "INTERRUPTED" || status === "interrupted") mode = "interrupted";
+    else if (voiceState === "EXECUTING" || status === "executing") mode = "executing";
+    else if (voiceState === "SPEAKING" || status === "speaking") mode = "speaking";
+    else if (voiceState === "LISTENING" || status === "listening" || status === "waking") mode = "listening";
+    if (mode === "interrupted" && modeRef.current !== "interrupted") {
+      interruptedAtRef.current = performance.now();
     }
+    modeRef.current = mode;
+    if (staticRenderRef.current) staticRenderRef.current();
+  }, [voiceState, status]);
+
+  // The bus can say INTERRUPTED / EXECUTING before (or without) a legacy status.
+  const effStatus =
+    voiceState === "INTERRUPTED" ? "interrupted"
+      : voiceState === "EXECUTING" ? "executing"
+        : status;
+
+  useEffect(() => {
+    statusRef.current = effStatus;
 
     // --- PHASE 2: Cinematic State Targets ---
-    switch (status) {
+    switch (effStatus) {
       case "booting":
         targets.current = {
           timeScale: 0.3,
@@ -106,6 +111,23 @@ function Visualizer({ status }) {
         };
         break;
       case "executing":
+        // working: tight, fast, blue-shifted; pulses on a clock, not on audio
+        targets.current = {
+          timeScale: 2.0,
+          brightness: 1.7,
+          scale: 0.2,
+          rotationSpeedY: 0.02,
+        };
+        break;
+      case "interrupted":
+        // sharp collapse: dim, slow, amber
+        targets.current = {
+          timeScale: 0.3,
+          brightness: 0.4,
+          scale: 0.1,
+          rotationSpeedY: 0.001,
+        };
+        break;
       case "speaking":
         targets.current = {
           timeScale: 1.5,
@@ -133,17 +155,8 @@ function Visualizer({ status }) {
         };
     }
 
-    return () => {
-      cancelled = true;      // a stream still in flight releases itself above
-      if (stream) stream.getTracks().forEach((track) => track.stop());
-      if (
-        audioContextRef.current &&
-        audioContextRef.current.state !== "closed"
-      ) {
-        audioContextRef.current.close();
-      }
-    };
-  }, [status]);
+    if (staticRenderRef.current) staticRenderRef.current();
+  }, [effStatus]);
 
   useEffect(() => {
     const width = 300;
@@ -404,8 +417,49 @@ function Visualizer({ status }) {
     });
     mainGroup.add(new THREE.Points(pGeo, pMat));
 
+    // --- LEVELS (no React involved) ---
+    // `subscribeLevels` fires at most once per animation frame. We only stamp
+    // the arrival time of each payload here; the render loop reads the refs.
+    let voiceP = null;
+    let speechP = null;
+    let voiceAt = 0;
+    let speechAt = 0;
+    const onLevels = () => {
+      const l = getLevels();
+      const now = performance.now();
+      if (l.voice !== voiceP) { voiceP = l.voice; voiceAt = now; }
+      if (l.speech !== speechP) { speechP = l.speech; speechAt = now; }
+    };
+    const unsubLevels = subscribeLevels(onLevels);
+    onLevels();
+
+    function modeBoost(t, mode, now) {
+      if (mode === "listening") {
+        const a = now - voiceAt < LEVEL_STALE_MS ? levelAmp(voiceP) : 0;
+        return a > 0.02 ? Math.min(a * 7.0, 1.8) : 0;
+      }
+      if (mode === "speaking") {
+        const a = now - speechAt < LEVEL_STALE_MS ? levelAmp(speechP) : 0;
+        return a > 0.02 ? Math.min(a * 7.0, 1.8) : 0;
+      }
+      // executing: a steady clock pulse (activity, not audio)
+      if (mode === "executing") return 0.35 + 0.25 * Math.sin(t * 6);
+      return 0;
+    }
+
+    const colorFor = (mode) => new THREE.Color(
+      mode === "interrupted" ? COLORS.interrupted
+        : mode === "executing" ? COLORS.executing : COLORS.normal);
+    const curColor = new THREE.Color(COLORS.normal);
+    function applyColor() {
+      shellMat.uniforms.uColor.value.copy(curColor);
+      plasmaMat.uniforms.uColorBright.value.copy(curColor);
+      pMat.uniforms.uColor.value.copy(curColor);
+      pointLight.color.copy(curColor);
+    }
+
     // --- ANIMATION LOOP ---
-    let currentParams = {
+    const currentParams = {
       timeScale: 0.1,
       brightness: 0.2,
       scale: 0.1,
@@ -413,74 +467,65 @@ function Visualizer({ status }) {
     };
     let currentSpike = 0;
     let animationFrameId;
+    const reduced = prefersReducedMotion();
     const clock = new THREE.Clock();
     let lastTime = 0;
-    const targetFPS = 30;
-    const frameDelay = 1000 / targetFPS;
+    const frameDelay = 1000 / 60 - 2;
+
+    // prefers-reduced-motion: no easing loop. State changes snap to the state's
+    // static look and render exactly one frame.
+    function renderStatic() {
+      Object.assign(currentParams, targets.current);
+      currentSpike = 0;
+      curColor.copy(colorFor(modeRef.current));
+      applyColor();
+      shellMat.uniforms.uTime.value = 0;
+      shellMat.uniforms.uSpike.value = 0;
+      plasmaMat.uniforms.uTime.value = 0;
+      plasmaMat.uniforms.uBrightness.value = currentParams.brightness;
+      plasmaMat.uniforms.uScale.value = currentParams.scale;
+      plasmaMat.uniforms.uSpike.value = 0;
+      renderer.render(scene, camera);
+    }
 
     function animate(time) {
       animationFrameId = requestAnimationFrame(animate);
-      
-      // FPS Throttle
+
+      // 60 fps cap (tolerant of rAF jitter)
       if (time - lastTime < frameDelay) return;
+      const dt = Math.min((time - lastTime) / 1000, 0.1);
       lastTime = time;
 
       const t = clock.getElapsedTime();
+      const now = performance.now();
+      const mode = modeRef.current;
+      const interrupted = mode === "interrupted";
 
-      let volumeBoost = 0;
+      const volumeBoost = modeBoost(t, mode, now);
 
-      if (
-        (statusRef.current === "listening" || statusRef.current === "waking") &&
-        analyserRef.current &&
-        dataArrayRef.current
-      ) {
-        analyserRef.current.getByteFrequencyData(dataArrayRef.current);
-        let sum = 0;
-        for (let i = 0; i < dataArrayRef.current.length; i++) {
-          sum += dataArrayRef.current[i];
-        }
-        const avg = sum / dataArrayRef.current.length;
-        micVolumeRef.current = avg / 255.0;
-
-        if (micVolumeRef.current > 0.02) {
-          volumeBoost = Math.min(micVolumeRef.current * 7.0, 1.8);
-        }
-      } else if (
-        statusRef.current === "executing" ||
-        statusRef.current === "speaking"
-      ) {
-        const fakeWave =
-          (Math.sin(t * 35) * 0.5 + 0.5) * (Math.sin(t * 18) * 0.5 + 0.5);
-        if (fakeWave > 0.3) {
-          volumeBoost = fakeWave * 1.5;
-        }
-      }
-
-      // Slower lerp for spike prevents violent snapping
-      currentSpike = THREE.MathUtils.lerp(currentSpike, volumeBoost, 0.1);
+      // Interrupted collapses in ~150 ms (tau 50 ms); otherwise a slow lerp
+      // keeps the spike from snapping violently.
+      const fast = 1 - Math.exp(-dt / 0.05);
+      currentSpike = THREE.MathUtils.lerp(
+        currentSpike, volumeBoost, interrupted ? fast : dtFactor(0.1, dt));
 
       // --- SMOOTH SCALING FIX ---
-      // These lerp values are slightly lower to ensure the transition between offline/listening isn't jarring
+      // Slow lerps keep the offline/listening transition from being jarring.
+      const kSlow = dtFactor(0.03, dt);
       currentParams.timeScale = THREE.MathUtils.lerp(
-        currentParams.timeScale,
-        targets.current.timeScale,
-        0.03,
-      );
+        currentParams.timeScale, targets.current.timeScale, kSlow);
       currentParams.scale = THREE.MathUtils.lerp(
-        currentParams.scale,
-        targets.current.scale,
-        0.03,
-      );
+        currentParams.scale, targets.current.scale, kSlow);
       currentParams.rotationSpeedY = THREE.MathUtils.lerp(
-        currentParams.rotationSpeedY,
-        targets.current.rotationSpeedY,
-        0.03,
-      );
+        currentParams.rotationSpeedY, targets.current.rotationSpeedY, kSlow);
       currentParams.brightness = THREE.MathUtils.lerp(
         currentParams.brightness,
         targets.current.brightness + currentSpike * 2.0,
-        0.08,
+        interrupted ? fast : dtFactor(0.08, dt),
       );
+
+      curColor.lerp(colorFor(mode), interrupted ? fast : dtFactor(0.08, dt));
+      applyColor();
 
       shellMat.uniforms.uTime.value = t * currentParams.timeScale;
       shellMat.uniforms.uSpike.value = currentSpike;
@@ -491,20 +536,27 @@ function Visualizer({ status }) {
       plasmaMat.uniforms.uSpike.value = currentSpike;
 
       plasmaMesh.rotation.y = t * 0.08;
-      mainGroup.rotation.y += currentParams.rotationSpeedY;
-      mainGroup.rotation.x += 0.002;
+      mainGroup.rotation.y += currentParams.rotationSpeedY * dt * 30;
+      mainGroup.rotation.x += 0.002 * dt * 30;
 
       renderer.render(scene, camera);
     }
 
-    // Capture the FIRST frame's id too. `animate` assigns it on every later
-    // frame, but an unmount inside the ~16ms before the first callback ran left
-    // `animationFrameId` undefined — so cancelAnimationFrame was a no-op and one
-    // frame rendered through a renderer the cleanup had already disposed.
-    animationFrameId = requestAnimationFrame(animate);
+    if (reduced) {
+      staticRenderRef.current = renderStatic;
+      renderStatic();
+    } else {
+      // Capture the FIRST frame's id too. `animate` assigns it on every later
+      // frame, but an unmount inside the ~16ms before the first callback ran left
+      // `animationFrameId` undefined — so cancelAnimationFrame was a no-op and one
+      // frame rendered through a renderer the cleanup had already disposed.
+      animationFrameId = requestAnimationFrame(animate);
+    }
 
     return () => {
-      cancelAnimationFrame(animationFrameId);
+      if (animationFrameId !== undefined) cancelAnimationFrame(animationFrameId);
+      staticRenderRef.current = null;
+      unsubLevels();
       scene.clear();
       shellGeo.dispose();
       shellMat.dispose();

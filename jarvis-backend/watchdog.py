@@ -23,7 +23,15 @@ watchdog — it just observes the exit and respawns.
 
 USAGE
 -----
-    python watchdog.py
+    python watchdog.py [--with-hud]
+
+    --with-hud   also supervise the HUD (Electron) process under the same
+                 RespawnPolicy. Off by default; absent = exactly the old behaviour.
+
+WP-4.5 self-healing: once the child has been up 30 s the watchdog probes the
+server's /health every 5 s. 3 consecutive probe failures, or loop_lag_ms > 2000,
+terminate the child and respawn it under RespawnPolicy (give-up + owner alert
+unchanged). tools/ensure_ollama.ps1 runs (best-effort) before every spawn.
 
 Graceful shutdown (the only clean way to stop without a restart):
     curl -X POST "http://127.0.0.1:8009/shutdown?token=YOUR_TOKEN"
@@ -47,6 +55,7 @@ import os
 import sys
 import time
 import signal
+import json
 import secrets
 import threading
 import subprocess
@@ -254,6 +263,143 @@ def _notify_owner_down(reason: str) -> None:
         log(f"   Owner alert failed to send: {e}")
 
 
+# ════════════════════════════════════════════════════════════════════════════
+# WP-4.5 — health probing (pure decision logic; no sockets, no processes)
+# ════════════════════════════════════════════════════════════════════════════
+PROBE_WARMUP_S = 30.0         # no probing until the child has been up this long
+PROBE_INTERVAL_S = 5.0
+PROBE_MAX_FAILURES = 3        # consecutive failures that trigger a restart
+PROBE_LAG_LIMIT_MS = 2000.0   # strictly greater than this counts as a lag strike
+PROBE_LAG_STRIKES = 2         # consecutive over-limit probes that trigger a restart
+ENSURE_OLLAMA_TIMEOUT_S = 40.0
+
+
+class HealthDecider:
+    """Probe-result sequence -> action. Pure: callers pass results in.
+
+    due(uptime)                 -> True once warm-up has passed
+    observe(ok, loop_lag_ms)    -> "ok" | "fail" | "restart"
+    A missing / None / non-numeric loop_lag_ms is NOT a failure by itself.
+    """
+
+    def __init__(self, warmup_s: float = PROBE_WARMUP_S,
+                 max_failures: int = PROBE_MAX_FAILURES,
+                 lag_limit_ms: float = PROBE_LAG_LIMIT_MS):
+        self.warmup_s = warmup_s
+        self.max_failures = max_failures
+        self.lag_limit_ms = lag_limit_ms
+        self.failures = 0
+        self.reason = ""
+        self.lag_strikes = 0
+        self.lag_strikes_needed = PROBE_LAG_STRIKES
+
+    def due(self, uptime: float) -> bool:
+        return uptime >= self.warmup_s
+
+    def reset(self) -> None:
+        self.failures = 0
+        self.reason = ""
+
+    def observe(self, ok: bool, loop_lag_ms=None) -> str:
+        if ok:
+            lag = None
+            if isinstance(loop_lag_ms, (int, float)) and not isinstance(loop_lag_ms, bool):
+                lag = float(loop_lag_ms)
+            self.failures = 0
+            if lag is not None and lag > self.lag_limit_ms:
+                # One reading over the limit is a spike, not a wedge: a model
+                # load or the first face scan's import can stall the loop for a
+                # couple of seconds on this CPU-only box, and killing the server
+                # in the middle of a login is worse than the stall. A wedged loop
+                # is still over the limit one probe (5 s) later.
+                self.lag_strikes += 1
+                if self.lag_strikes >= self.lag_strikes_needed:
+                    self.reason = (f"event-loop lag {lag:.0f}ms > {self.lag_limit_ms:.0f}ms "
+                                   f"on {self.lag_strikes} consecutive probes")
+                    self.lag_strikes = 0
+                    return "restart"
+                return "lag"
+            self.lag_strikes = 0
+            return "ok"
+        self.lag_strikes = 0
+        self.failures += 1
+        if self.failures >= self.max_failures:
+            self.reason = f"{self.failures} consecutive /health probe failures"
+            return "restart"
+        return "fail"
+
+
+def probe_health(url: str, timeout: float = 3.0):
+    """Blocking GET of the server /health -> (ok, loop_lag_ms|None). Never raises."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            if r.status != 200:
+                return False, None
+            try:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            except Exception:
+                return True, None
+            lag = data.get("loop_lag_ms") if isinstance(data, dict) else None
+            return True, lag
+    except Exception:
+        return False, None
+
+
+def run_ensure_ollama(runner=None, script_path: str | None = None,
+                      timeout: float = ENSURE_OLLAMA_TIMEOUT_S) -> bool:
+    """Best-effort tools/ensure_ollama.ps1 before a spawn. Bounded; failure is
+    logged and NEVER blocks the spawn. Returns True when it ran cleanly."""
+    runner = runner or subprocess.run
+    path = script_path or os.path.join(os.path.dirname(HERE), "tools", "ensure_ollama.ps1")
+    try:
+        if script_path is None and not os.path.isfile(path):
+            log(f"ensure_ollama: {path} not found — skipping.")
+            return False
+        r = runner(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path],
+                   timeout=timeout, capture_output=True)
+        code = getattr(r, "returncode", 0)
+        if code != 0:
+            log(f"ensure_ollama exited {code} — continuing to spawn anyway.")
+            return False
+        return True
+    except Exception as e:  # noqa: BLE001 — must never block the spawn
+        log(f"ensure_ollama failed ({type(e).__name__}: {e}) — continuing to spawn anyway.")
+        return False
+
+
+def parse_args(argv=None) -> dict:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    return {"with_hud": "--with-hud" in argv}
+
+
+def _hud_command() -> list[str]:
+    npm = "npm.cmd" if os.name == "nt" else "npm"
+    return [npm, "run", "electron:dev"]
+
+
+def _hud_cwd() -> str:
+    return os.path.join(os.path.dirname(HERE), "jarvis-frontend")
+
+
+def _notify_owner_restart(reason: str) -> None:
+    """Best-effort Telegram note that the server was force-restarted (stdlib only)."""
+    import urllib.parse
+    import urllib.request
+    msg = f"J.A.R.V.I.S. WATCHDOG: the server stopped answering ({reason}); restarting it, Sir."
+    log(msg)
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_USER_ID", "").strip()
+    if not (token and chat_id):
+        return
+    try:
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg}).encode()
+        urllib.request.urlopen(urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=10).read()
+    except Exception as e:  # noqa: BLE001
+        log(f"   Restart notice failed to send: {e}")
+
+
 def _terminate_child(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
@@ -270,7 +416,8 @@ def _terminate_child(proc: subprocess.Popen) -> None:
             pass
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    opts = parse_args(argv)
     log("=" * 70)
     log("J.A.R.V.I.S. WATCHDOG ONLINE — the server is now unkillable.")
     if DOTENV_ERROR:
@@ -312,8 +459,38 @@ def main() -> None:
     policy = RespawnPolicy(MAX_RAPID_FAILS, RAPID_WINDOW, MAX_GIVEUP_CYCLES)
     restart_count = 0
     gave_up = False
+    # A wildcard bind address is not a destination: probe loopback instead.
+    _probe_host = "127.0.0.1" if HOST in ("0.0.0.0", "::", "") else HOST
+    health_url = f"http://{_probe_host}:{PORT}/health"
+    hud = {"proc": None, "off": False, "start": 0.0,
+           "policy": RespawnPolicy(MAX_RAPID_FAILS, RAPID_WINDOW, MAX_GIVEUP_CYCLES)}
+
+    def _supervise_hud() -> None:
+        """--with-hud only: same RespawnPolicy, one tick at a time."""
+        if hud["off"]:
+            return
+        p = hud["proc"]
+        if p is not None and p.poll() is None:
+            return
+        if p is not None:
+            d = hud["policy"].record_death(time.time() - hud["start"], time.time())
+            log(f"HUD exited with code {p.returncode}.")
+            if d["give_up"]:
+                log("HUD keeps crashing - no more HUD restarts.")
+                hud["off"] = True
+                return
+        try:
+            hud["proc"] = subprocess.Popen(_hud_command(), cwd=_hud_cwd(),
+                                           creationflags=creationflags)
+            hud["start"] = time.time()
+            log("HUD launched.")
+        except Exception as e:
+            hud["proc"] = None
+            hud["off"] = True
+            log(f"Failed to launch HUD: {e}. HUD supervision disabled.")
 
     while not _shutdown_event.is_set() and not gave_up:
+        run_ensure_ollama()
         log(f"Launching FastAPI server (start #{restart_count + 1})…")
         try:
             proc = subprocess.Popen(
@@ -327,14 +504,30 @@ def main() -> None:
                 break
             continue
         child_start = time.time()
+        decider = HealthDecider()
+        next_probe = child_start + PROBE_WARMUP_S
 
         # Block until the child exits OR a shutdown is requested.
         while True:
             if _shutdown_event.is_set():
                 log("Shutdown requested — terminating the server child.")
                 _terminate_child(proc)
+                if opts["with_hud"] and hud["proc"] is not None:
+                    _terminate_child(hud["proc"])
                 break
+            if opts["with_hud"]:
+                _supervise_hud()
             ret = proc.poll()
+            if ret is None and time.time() >= next_probe and decider.due(time.time() - child_start):
+                next_probe = time.time() + PROBE_INTERVAL_S
+                ok, lag = probe_health(health_url)
+                if decider.observe(ok, lag) == "restart":
+                    log(f"🩺 Server unhealthy ({decider.reason}) — terminating for respawn.")
+                    _notify_owner_restart(decider.reason)
+                    _terminate_child(proc)
+                    ret = proc.poll()
+                    if ret is None:
+                        ret = -1
             if ret is not None:
                 # Child died on its own.
                 if _shutdown_event.is_set():

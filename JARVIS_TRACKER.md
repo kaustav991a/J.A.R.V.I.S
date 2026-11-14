@@ -577,6 +577,59 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### MCU sprint, Phase 4 — code complete through WP-4.7; WP-4.8 (the live gate) is next (2026-11-14)
+
+`JARVIS_BLUEPRINT.md` Phase 4 (Proactive Autonomy & Living HUD), WP-4.1 … WP-4.7,
+is on disk: **149/149 harnesses, 5616 checks, 0 failed** (was 146/5395); the
+frontend builds. Committed locally, **not pushed**. **Nothing in this phase has
+been run: not the launcher, not the watchdog loop, not the HUD in a browser.**
+WP-4.8 — the ten-step MCU script on the real hardware — is not started; it needs
+him at the desk.
+
+| WP | What | Harness |
+|---|---|---|
+| 4.1 | `ProactiveAgent` + Overwatch publish `STIMULUS`; the Orchestrator decides. Greeting on owner arrival, HUD wake while `OFFLINE`, CPU/RAM alert, task-done | `test_proactive_rules.py` |
+| 4.2 | `jarvis-frontend/src/hudStore.js`; fake idle chatter removed; three dead files deleted | `test_hud_source_states.py` |
+| 4.3 | `Visualizer` on `speech.level` / `voice.level` (no browser microphone); `TelemetryGauges`, `ToolActivity` | `test_hud_source_states.py` |
+| 4.4 | `AlertToasts`; `CameraFeedWidget` draws from `vision.detections`, no polling; `GestureChip` pulses | `test_hud_source_states.py` |
+| 4.5 | `/health` adds `voice_state`, `bus`, `commit`, `rss_mb`; watchdog probes it every 5 s after 30 s and restarts on 3 failures or sustained loop lag; `--with-hud` | `test_watchdog_policy.py` |
+| 4.6 | `start_jarvis.ps1` / `.bat`; Electron shows a "core offline" splash until `/health` answers | `test_launcher.py` |
+| 4.7 | `tools/measure_latency.py`, `tools/soak_probe.py`; `voice.latency` and `speech.interrupted` now reach the JSONL log | `test_latency_soak.py` |
+
+**Decisions taken in this phase that are his to overturn:**
+- **Watchdog lag restart needs two consecutive probes over 2000 ms**, not one. One
+  reading is a spike (a model load, the first face scan's import); killing the
+  server mid-login is worse than the stall.
+- "Critical" for the CPU/RAM alert is ≥ 95 % for 30 s — a guess, since nothing
+  sets a CRITICAL status in telemetry. On this CPU-only box a local model run may
+  reach it routinely. The phone push has the same 600 s cooldown as the spoken line.
+- The Orchestrator SHOWS rather than speaks TASK and PROACTIVE lines while
+  `OFFLINE`, `AUTH` or `BOOTING`.
+- Latency targets in `measure_latency.py` are cumulative from the endpoint
+  (wake 300, stt 400, first token 900, first sentence 900, first audio 1250 ms),
+  judged at p95. §2.5 gives per-stage budgets only.
+- Electron in dev opens without waiting for the backend, as before.
+
+**Known gaps, not hidden:**
+- **`npm run lint` does not pass**: 48 problems (41 errors, 7 warnings), all
+  older than this phase (49 before it). Every file this phase created is clean.
+- The task-done rule has no source: `worker_loop.py` publishes nothing to the bus.
+- Still on `speak_callback`: the morning-briefing `RoutineEngine` and the calendar
+  `ScheduleDaemon`.
+- The HUD's main `status` is still driven by the legacy frame handler; the store's
+  voice state feeds one data attribute.
+- Whether `brain.stimulus` reaches the HUD over the socket is unconfirmed
+  (`sys.alert` does).
+- The watchdog's main-loop wiring and `--with-hud` are covered by no harness; only
+  the decision logic is. `--with-hud` runs `npm run electron:dev`, a guess.
+- The camera widget's EMOTION stat is gone.
+- Overlay placement (gauges bottom-left, tool cards top-right, toasts) was never
+  seen in a browser.
+
+**WP-4.8 — owed, with him at the desk:** the ten-step script in
+`JARVIS_BLUEPRINT.md` §5 (WP-4.8), then every "still owed" list below it in this
+section. Measured numbers go here, not targets; a flag whose check fails stays off.
+
 ### MCU sprint, Phase 3 — code complete, hardware owed (2026-11-14)
 
 `JARVIS_BLUEPRINT.md` Phase 3 (The Eyes & The Hands), WP-3.1 … WP-3.6, plus the

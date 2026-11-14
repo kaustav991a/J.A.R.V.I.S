@@ -54,6 +54,19 @@ $panel-bg: rgba(6, 10, 14, 0.88);
     }
   }
 
+  // brief pose / intent pulse (store-driven, auto-clears)
+  &__pulse {
+    padding: 2px 6px;
+    border-radius: 999px;
+    border: 1px solid currentColor;
+    font-size: 0.5rem;
+    white-space: nowrap;
+    animation: gestureChipPop 1.4s ease-out both;
+
+    &.is-intent { color: $gold; }
+    &.is-pose { color: $cyan; }
+  }
+
   // thin engage/disengage hold progress under the pill
   &__hold {
     position: absolute;
@@ -113,6 +126,20 @@ $panel-bg: rgba(6, 10, 14, 0.88);
 @keyframes gestureChipPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
+}
+
+@keyframes gestureChipPop {
+  0% { opacity: 0; transform: scale(0.8); }
+  15% { opacity: 1; transform: scale(1.08); }
+  30% { transform: scale(1); }
+  80% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gesture-chip__pulse {
+    animation: none;
+  }
 }
 
 @media (max-width: 640px) {

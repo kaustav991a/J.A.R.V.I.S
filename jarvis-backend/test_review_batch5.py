@@ -463,16 +463,18 @@ def test_a_microphone_stream_that_arrives_late_is_handed_back():
         encoding="utf-8", errors="replace")
     code = "\n".join(ln for ln in src.splitlines()
                      if not ln.strip().startswith(("//", "*", "/*")))
-    check("let cancelled = false" in code, "the effect tracks its own teardown")
-    check("if (cancelled)" in code,
-          "and the late-arriving stream checks it before taking the mic")
-    late = code.split("if (cancelled)", 1)[1].split("}", 1)[0]
-    check("track.stop()" in late,
-          "a stream that lost the race is stopped, not merely dropped")
-    check("cancelled = true" in code.split("return () =>", 1)[1],
-          "the cleanup sets the flag")
+    # WP-4.3 (2026-11-14) removed the browser microphone from the visualiser
+    # altogether: levels arrive as `voice.level` / `speech.level` events. The
+    # race above cannot happen without a stream to lose, so what is pinned now is
+    # that the capture stays gone — and the half of the fix that still applies,
+    # the animation frame being reachable by the cleanup.
+    for gone in ("getUserMedia", "AudioContext", "track.stop()"):
+        check(gone not in code,
+              f"the visualiser holds no browser audio capture ({gone} is gone)")
     check("animationFrameId = requestAnimationFrame(animate)" in code,
           "the first animation frame's id is captured, so cancel can reach it")
+    check("cancelAnimationFrame(animationFrameId)" in code.split("return () =>", 1)[1],
+          "and the cleanup cancels it")
 
 
 def test_infinite_animations_are_killed_on_unmount():

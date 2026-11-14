@@ -1239,6 +1239,25 @@ async def lifespan(app: FastAPI):
     _gov_task = _GOVERNOR.start()
     _get_logger("BOOT").info("engine", id=id(engine))
 
+    # WP-4.7: the two events `tools/measure_latency.py` aggregates are recorded in
+    # the JSONL log. Until this, a turn's latency existed only as a stdout line
+    # and an interruption was not logged at all. The dotted tags keep the stdout
+    # echo distinct from the `[VOICE_LATENCY] {...}` line the turn already prints.
+    _lat_log = _get_logger("VOICE.LATENCY")
+    _int_log = _get_logger("SPEECH.INTERRUPTED")
+
+    def _log_latency(evt) -> None:
+        _lat_log.info("turn", **dict(getattr(evt, "payload", None) or {}))
+
+    def _log_interrupted(evt) -> None:
+        p = dict(getattr(evt, "payload", None) or {})
+        p.pop("text", None)                 # what he was saying is not telemetry
+        _int_log.info("stop", **p)
+
+    from modules.contracts import Ev as _Ev
+    _BUS.subscribe(_Ev.VOICE_LATENCY, _log_latency, name="log.voice_latency")
+    _BUS.subscribe(_Ev.SPEECH_INTERRUPTED, _log_interrupted, name="log.speech_interrupted")
+
     # §3.1: in-process supervisor that restarts any daemon that crashes/wedges
     # (the standalone watchdog.py covers the whole server; this covers the daemons).
     from modules.daemon_supervisor import DaemonSupervisor
@@ -1256,6 +1275,9 @@ async def lifespan(app: FastAPI):
     daemon_supervisor.adopt("orchestrator", lambda: _ORCHESTRATOR.run(), _orch_task)
 
     proactive_agent = ProactiveAgent(safe_send_all, global_speak, lambda: SYSTEM_ONLINE)
+    # WP-4.1: the rules read the Orchestrator's own voice state rather than
+    # reconstructing it from VOICE_STATE events (a greeting must not land on a turn).
+    proactive_agent.attach(_BUS, _ORCHESTRATOR)
     daemon_supervisor.adopt("proactive", lambda: proactive_agent.start(),
                             _spawn_lifespan_task(proactive_agent.start(), "proactive"))
 
@@ -1643,6 +1665,27 @@ def read_root():
     return {"status": "J.A.R.V.I.S. Backend is Online"}
 
 
+_COMMIT_CACHE = {"hash": "unknown"}
+
+
+def _resolve_commit_once() -> None:
+    """WP-4.5: resolve the git commit ONCE, in a daemon thread, off the event
+    loop. /health only ever reads the cache - it never runs git itself."""
+    try:
+        import subprocess as _sp
+        from modules.config import BACKEND_DIR as _BD
+        r = _sp.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(_BD),
+                    capture_output=True, text=True, timeout=5)
+        h = (r.stdout or "").strip()
+        if r.returncode == 0 and h:
+            _COMMIT_CACHE["hash"] = h
+    except Exception:
+        pass
+
+
+threading.Thread(target=_resolve_commit_once, name="commit-resolve", daemon=True).start()
+
+
 @app.get("/health")
 def health():
     """Readiness, for anything that has to wait for this process to come up.
@@ -1656,9 +1699,34 @@ def health():
     readiness probe that can itself be slow or throw is not a readiness probe.
     """
     out = {"status": "ok", "hud": _HUD_DIST.is_dir()}
-    # WP-1.7: cheap in-memory reads only - no subsystem is touched.
-    out["loop_lag_ms"] = _GOVERNOR.loop_lag_ms if _GOVERNOR is not None else 0.0
-    out["daemons"] = _DAEMON_SUPERVISOR.health_summary() if _DAEMON_SUPERVISOR is not None else {}
+    # WP-1.7 / WP-4.5: cheap in-memory reads only - no subsystem is touched,
+    # and every new field degrades to None / {} rather than raising.
+    try:
+        lag = _GOVERNOR.latest().get("loop_lag_ms") if _GOVERNOR is not None else None
+        if lag is None and _GOVERNOR is not None:
+            lag = _GOVERNOR.loop_lag_ms
+        out["loop_lag_ms"] = lag if lag is not None else 0.0
+    except Exception:
+        out["loop_lag_ms"] = None
+    try:
+        out["daemons"] = _DAEMON_SUPERVISOR.health_summary() if _DAEMON_SUPERVISOR is not None else {}
+    except Exception:
+        out["daemons"] = {}
+    try:
+        out["voice_state"] = str(_ORCHESTRATOR.voice_state().value) if _ORCHESTRATOR is not None else None
+    except Exception:
+        out["voice_state"] = None
+    try:
+        out["bus"] = dict(_BUS.stats()) if _BUS is not None else {}
+    except Exception:
+        out["bus"] = {}
+    out["commit"] = _COMMIT_CACHE.get("hash", "unknown")
+    try:
+        # One cheap syscall on our own process; `tools/soak_probe.py` tracks drift.
+        import psutil as _ps
+        out["rss_mb"] = round(_ps.Process().memory_info().rss / (1024 * 1024), 1)
+    except Exception:
+        out["rss_mb"] = None
     return out
 
 @app.get("/api/tv/status")
