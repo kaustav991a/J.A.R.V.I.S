@@ -39,7 +39,31 @@ import asyncio
 import traceback
 
 from modules import task_queue
+from modules.contracts import Ev, Priority, Source, make_event
 from governance_manager import governance_manager
+
+
+def publish_task_done(task_id, title, ok=True, *, bus=None) -> bool:
+    """Tell the bus a queued task finished (WP-4.1 task-done source).
+
+    Publishes ONE TOOL_RESULT {kind: "task_done", title, ok, task_id} that
+    `ProactiveAgent._rule_task_done` turns into a TASK stimulus (it ignores
+    ok=False, so a failure is never announced as done). Thread-safe, a silent
+    no-op when no bus is running, never raises. Returns True when published.
+    """
+    try:
+        if bus is None:
+            from modules.event_bus import get_bus
+            bus = get_bus()
+        payload = {"kind": "task_done", "tool": "worker", "title": str(title or ""),
+                   "ok": bool(ok), "task_id": str(task_id)}
+        # AMBIENT on purpose: TOOL_RESULT is a stimulus type, and an AMBIENT one is
+        # not queued to the Orchestrator -- the rule's own TASK stimulus is the line.
+        bus.publish_threadsafe(make_event(Ev.TOOL_RESULT, Source.TOOL, payload,
+                                          priority=Priority.AMBIENT))
+        return True
+    except Exception:  # noqa: BLE001 -- no bus (legacy boot / tests) or a closed one
+        return False
 
 
 class OvernightWorker:
@@ -115,6 +139,7 @@ class OvernightWorker:
         # actions[0]; anything CONFIRM-tier after it is a step he was never
         # shown, and it pauses again on its own terms.
         approved = bool(task.get("approved"))
+        completion_sent = False   # exactly one task_done event per completed task
 
         try:
             await self._notify({"status": "task_started", "task_id": tid, "title": title})
@@ -193,6 +218,8 @@ class OvernightWorker:
             elif blocked and not any("step" in r and "blocked" not in r for r in results):
                 # Every step was blocked → treat as failed-by-policy.
                 await asyncio.to_thread(task_queue.mark_failed, tid, summary)
+                completion_sent = True
+                publish_task_done(tid, title, False)   # ok=False: the rule ignores it
                 await self._announce(
                     tid,
                     f"I couldn't action the queued task '{title}', Sir — it was blocked by policy.",
@@ -200,10 +227,15 @@ class OvernightWorker:
                 )
             else:
                 await asyncio.to_thread(task_queue.mark_done, tid, summary)
+                completion_sent = True
+                # With a bus the Orchestrator owns the desk line (via the proactive
+                # task_done rule), so _announce must not speak it a second time.
+                on_bus = publish_task_done(tid, title, True)
                 await self._announce(
                     tid,
                     f"I've completed the task you queued, Sir: {title}.",
                     {"status": "task_done", "task_id": tid, "title": title, "result": summary},
+                    desk_via_bus=on_bus,
                 )
             print(f"[WORKER] [DONE] Task {tid} finished.", flush=True)
 
@@ -216,6 +248,8 @@ class OvernightWorker:
                 await self._notify({"status": "task_failed", "task_id": tid, "title": title})
             except Exception:
                 pass
+            if not completion_sent:
+                publish_task_done(tid, title, False)
 
     # -----------------------------------------------------------------------
     # What is actually being authorised (finding C1)
@@ -395,15 +429,19 @@ class OvernightWorker:
             print(f"[WORKER] phone leg failed: {e}", flush=True)
             return False
 
-    async def _announce(self, tid: str, line: str, payload: dict) -> None:
+    async def _announce(self, tid: str, line: str, payload: dict, *,
+                        desk_via_bus: bool = False) -> None:
         """HUD always; voice when the user is engaged, PHONE when they're away.
         The task is marked reported only after a leg actually delivered
-        (Phase 4 item 6) — otherwise report_pending() re-surfaces it on wake."""
+        (Phase 4 item 6) — otherwise report_pending() re-surfaces it on wake.
+        `desk_via_bus`: the completion went out on the bus, so the Orchestrator
+        speaks it; the desk leg here is then counted delivered, not repeated."""
         await self._notify(payload)
         delivered = False
         try:
             if self.is_online():
-                await self.speak(line)
+                if not desk_via_bus:
+                    await self.speak(line)
                 delivered = True
         except Exception:
             pass

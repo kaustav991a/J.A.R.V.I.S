@@ -577,6 +577,47 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### MCU sprint, Phase 4 pre-flight polish — before the first `start_jarvis.ps1` (2026-11-14)
+
+**150/150 harnesses, 5707 checks, 0 failed**; the frontend builds. Committed
+locally, **not pushed**, nothing run live. This pass supersedes four items in the
+Phase 3 and Phase 4 lists below (the lazy-DeepFace decision, the task-done gap,
+the `ScheduleDaemon` gap, the unconfirmed stimulus-to-HUD path) and the 30 s
+alert threshold.
+
+- **The login scan is on ONNX.** `vision.scan_for_faces` matches with `face_gate`
+  (YuNet + SFace); `vision.py` has no DeepFace reference and writes no temp file.
+  Stricter than before: the same name on **two consecutive** recognition passes
+  (DeepFace accepted on one), largest face only, score never below 0.363, any
+  fault refuses. `test_login_scan.py`, `test_vision_lazy.py`.
+  - On disk: `models/owner_embeddings.npz` (12 embeddings, KAUSTAV) and both ONNX
+    models. `models/identities/` does not exist; `known_faces/` holds only
+    `kaustav.jpg`. **MOUSUMI has no enrolment** and cannot log in by face — as
+    before. `venv\Scripts\python.exe enroll_face.py --name MOUSUMI` adds her.
+  - There is no liveness check: a photo of him would pass, as it would have with
+    DeepFace.
+  - DeepFace and TensorFlow are still in `requirements.txt`;
+    `modules/emotion_detector.py` still imports DeepFace lazily.
+- **Task-done has a source.** `modules/worker_loop.py` publishes one `TOOL_RESULT
+  {kind: "task_done"}` per finished task; with a bus the Orchestrator owns the
+  desk line and the worker does not speak it twice. The stimulus has a 60 s ttl:
+  a completion that lands during a long conversation shows on the HUD but may
+  never be spoken, and the task is still marked reported.
+- **Calendar reminders go through `STIMULUS`** (TASK priority, 120 s ttl, one per
+  event id). The boot Morning Briefing is unchanged.
+- **Stimulus → HUD traced and fixed.** A shown stimulus used to produce two toasts
+  (the `brain.stimulus` frame and the re-emitted `sys.alert` shared no id); the
+  re-emit now carries the stimulus id and the reducer de-dups in both orders.
+  Still true: a stimulus with a HUD payload toasts when published, even if the
+  Orchestrator then drops or defers the spoken line.
+- **CPU/RAM alert:** ≥ 95 % sustained **60 s**. CPU does not count while the voice
+  state is `THINKING` or `EXECUTING`, and needs a full 60 s outside them. RAM is
+  never suppressed.
+
+**Still owed live, added by this pass:** a KAUSTAV face scan returns `KAUSTAV` in
+the desk's real lighting, on the first wake after boot, without the old 5 s stall;
+a stranger is refused; a queued task's completion is spoken once.
+
 ### MCU sprint, Phase 4 — code complete through WP-4.7; WP-4.8 (the live gate) is next (2026-11-14)
 
 `JARVIS_BLUEPRINT.md` Phase 4 (Proactive Autonomy & Living HUD), WP-4.1 … WP-4.7,

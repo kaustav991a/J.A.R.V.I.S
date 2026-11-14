@@ -157,6 +157,23 @@ def test_alert_toasts_exist_and_are_mounted():
           "AlertToasts is dismissable by gesture and by click target")
 
 
+def test_alert_reducer_handles_stimulus_and_dedups_on_corr():
+    """Stimulus -> toast: both event names feed ONE alert list, keyed on corr
+    (the stimulus id when it had no corr), checked in both arrival orders."""
+    src = _read("hudStore.js")
+    check(bool(src), "hudStore.js exists")
+    check('case "sys.alert":' in src and 'case "brain.stimulus":' in src,
+          "reducer handles sys.alert and brain.stimulus in one case")
+    check("p.hud" in src, "brain.stimulus alert comes from the nested hud (none -> nothing shown)")
+    check('frame.corr ?? (ev === "brain.stimulus" ? (frame.id ?? null) : null)' in src,
+          "a corr-less stimulus keys on its own id (what the SHOW re-emit carries)")
+    check("corr && state.alerts.some((x) => x.corr === corr)) return state" in src
+          and 'ev === "brain.stimulus" && corr &&' not in src,
+          "de-dup applies to BOTH events (brain.stimulus arrives before the re-emit)")
+    check("dismiss_after_s" in src and "dismissAfterS" in src,
+          "dismiss_after_s reaches the alert")
+
+
 def test_wp43_living_hud_sources():
     """WP-4.3: the visualiser takes levels from the bus (no browser mic), and the
     gauges / tool-activity components exist, are mounted, and honour reduced motion."""

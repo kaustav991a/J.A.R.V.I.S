@@ -1,10 +1,10 @@
 import modules.utf8_stdout  # noqa: F401
-import ast
 import inspect
+import io
 import subprocess
 import sys
+import tokenize
 import traceback
-import types
 from pathlib import Path
 
 from modules.config import BACKEND_DIR
@@ -28,23 +28,23 @@ def check(name, fn):
         passed += 1
 
 
-def _toplevel_bad():
-    tree = ast.parse(SRC)
-    for node in tree.body:
-        mods = []
-        if isinstance(node, ast.Import):
-            mods = [a.name for a in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            mods = [node.module or ""]
-        if any(m.split(".")[0] in BAD for m in mods):
-            return True
-    return False
+def _code_without_comments() -> str:
+    """vision.py source with COMMENT tokens removed (docstrings/strings kept)."""
+    keep = []
+    for tok in tokenize.generate_tokens(io.StringIO(SRC).readline):
+        if tok.type != tokenize.COMMENT:
+            keep.append(tok.string)
+    return "\n".join(keep).lower()
 
 
 def t_source_pin():
-    return not _toplevel_bad() and not any(
-        l.startswith(("import deepface", "from deepface", "import tensorflow",
-                      "from tensorflow")) for l in SRC.splitlines())
+    code = _code_without_comments()
+    return not any(b in code for b in BAD) and "_deepface" not in code
+
+
+def t_history_comment():
+    low = SRC.lower()
+    return "onnx" in low and "2026-11-14" in low and "sign-off" in low
 
 
 def t_fresh_process():
@@ -55,42 +55,25 @@ def t_fresh_process():
         "    import vision\n"
         "except Exception as e:\n"
         "    print('IMPORTFAIL', e); sys.exit(3)\n"
-        "print('LEAK' if ('deepface' in sys.modules or 'tensorflow' in sys.modules) else 'CLEAN')\n"
+        "bad = [m for m in ('deepface', 'tensorflow', 'tf_keras', 'keras',\n"
+        "                   'numpy', 'onnxruntime', 'modules.face_gate')\n"
+        "       if m in sys.modules]\n"
+        "print('LEAK ' + ','.join(bad) if bad else 'CLEAN')\n"
     )
     r = subprocess.run([sys.executable, "-c", code], cwd=str(BACKEND_DIR),
                        capture_output=True, text=True, timeout=45,
                        encoding="utf-8", errors="replace")
     out = r.stdout
     if "IMPORTFAIL" in out:
-        # headless import impossible: AST fallback (every deepface import is in a function)
-        tree = ast.parse(SRC)
-        for fn in ast.walk(tree):
-            pass
-        return not _toplevel_bad()
+        print(out)
+        return False
+    # numpy may arrive via cv2 itself; only the heavy face stacks are pinned hard
+    leak = [l for l in out.splitlines() if l.startswith("LEAK")]
+    if leak:
+        names = leak[0][5:].split(",")
+        return not any(n in ("deepface", "tensorflow", "tf_keras", "keras",
+                             "modules.face_gate") for n in names)
     return "CLEAN" in out
-
-
-def t_helper_cached():
-    import vision
-    fake = types.ModuleType("deepface")
-
-    class FakeDF:
-        pass
-    fake.DeepFace = FakeDF
-    saved_mod = sys.modules.get("deepface")
-    saved_cache = vision._DEEPFACE
-    try:
-        sys.modules["deepface"] = fake
-        vision._DEEPFACE = None
-        a = vision._deepface()
-        b = vision._deepface()
-        return a is b and a is FakeDF
-    finally:
-        vision._DEEPFACE = saved_cache
-        if saved_mod is None:
-            sys.modules.pop("deepface", None)
-        else:
-            sys.modules["deepface"] = saved_mod
 
 
 def t_signature():
@@ -98,10 +81,25 @@ def t_signature():
     return str(inspect.signature(vision.scan_for_faces)) == "(timeout=10, on_phase=None)"
 
 
+def t_no_disk_write_in_scan():
+    import vision
+    body = inspect.getsource(vision.scan_for_faces)
+    code = _code_without_comments()
+    return not any(s in body for s in ("tempfile", "imwrite", "temp_face", ".jpg"))\
+        and "tempfile" not in code and "imwrite" not in code
+
+
+def t_helper_gone():
+    import vision
+    return not hasattr(vision, "_deepface") and not hasattr(vision, "_DEEPFACE")
+
+
 if __name__ == "__main__":
-    check("no top-level deepface/tensorflow import in vision.py", t_source_pin)
-    check("import vision leaves deepface/tensorflow out of sys.modules", t_fresh_process)
-    check("_deepface() caches and returns same object", t_helper_cached)
+    check("no deepface/tensorflow reference in vision.py (comments excluded)", t_source_pin)
+    check("HISTORY comment records the 2026-11-14 ONNX move + sign-off", t_history_comment)
+    check("import vision leaves deepface/tensorflow/face_gate out of sys.modules", t_fresh_process)
     check("scan_for_faces signature unchanged", t_signature)
+    check("no tempfile/imwrite in the scan path or module", t_no_disk_write_in_scan)
+    check("_deepface helper removed", t_helper_gone)
     print(f"{passed}/{total} passed.")
     sys.exit(0 if passed == total else 1)

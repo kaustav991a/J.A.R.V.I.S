@@ -18,7 +18,12 @@ OWNER_NAME = "KAUSTAV"
 GREETING_LINES = ("Welcome back, Sir.", "Good to see you again, Sir.",
                   "Welcome back, Sir. Everything is in order.")
 GREETING_TTL_S = 20.0
-CRITICAL_SUSTAIN_S = 30.0
+CRITICAL_SUSTAIN_S = 60.0
+#: A due calendar reminder is TASK-class; if it cannot be spoken inside this it is stale.
+REMINDER_TTL_S = 120.0
+#: A local model / tool run is expected CPU load: the CPU sustain clock does not
+#: accumulate in these voice states. RAM is never suppressed.
+CPU_SUPPRESSED_STATES = frozenset({VoiceState.THINKING, VoiceState.EXECUTING})
 #: sys.telemetry carries `status` (NOMINAL/ELEVATED/CRITICAL/OFFLINE) plus raw
 #: cpu_percent / ram_percent. Nothing sets `status` today, so the raw fields are
 #: judged against these levels as well.
@@ -255,8 +260,14 @@ class ProactiveAgent:
         """CPU/RAM critical sustained CRITICAL_SUSTAIN_S -> one alert; re-arms after recovery."""
         cpu = float(tele.get("cpu_percent") or 0.0)
         ram = float(tele.get("ram_percent") or 0.0)
-        crit = (tele.get("status") == "CRITICAL" or cpu >= CPU_CRITICAL_PCT
-                or ram >= RAM_CRITICAL_PCT)
+        # CPU load while the voice pipeline is THINKING/EXECUTING is expected: it
+        # neither alerts nor accumulates (a window must be sustained OUTSIDE those
+        # states). Memory exhaustion is real regardless, so RAM is never suppressed.
+        cpu_hot = cpu >= CPU_CRITICAL_PCT
+        cpu_quiet = cpu_hot and self.voice_state() in CPU_SUPPRESSED_STATES
+        ram_hot = ram >= RAM_CRITICAL_PCT
+        crit = ((tele.get("status") == "CRITICAL" and not (cpu_quiet and not ram_hot))
+                or (cpu_hot and not cpu_quiet) or ram_hot)
         now = self._clock()
         if not crit:
             self._crit_since, self._crit_fired = None, False
@@ -266,7 +277,7 @@ class ProactiveAgent:
         if self._crit_fired or (now - self._crit_since) < CRITICAL_SUSTAIN_S:
             return None
         self._crit_fired = True
-        return "ram" if (ram >= RAM_CRITICAL_PCT and ram >= cpu) else "cpu", cpu, ram
+        return "ram" if (ram_hot and (ram >= cpu or cpu_quiet)) else "cpu", cpu, ram
 
     @staticmethod
     def _rule_task_done(p):
@@ -738,6 +749,43 @@ class ScheduleDaemon(threading.Thread):
             # Zero-CPU block
             time.sleep(60)
             
+    @staticmethod
+    def _resolve_bus():
+        """The running bus, resolved lazily (main.py never passes it); None if absent."""
+        try:
+            from modules.event_bus import get_bus
+            return get_bus()
+        except Exception:  # noqa: BLE001 -- legacy boot / tests
+            return None
+
+    def _deliver_reminder(self, message, evt_id, online, speaker):
+        """One reminder, one line. With a bus the Orchestrator decides (a due
+        reminder is TASK-class, deduped per event id); `speaker` is only the
+        no-bus fallback. The phone leg is kept for the away/standby case."""
+        import asyncio
+        bus = self._resolve_bus()
+        published = False
+        if bus is not None:
+            stim = StimulusPayload(kind="reminder", say=message, cooldown_s=1800.0,
+                                   hud=AlertPayload(level="info", title=message[:80],
+                                                    message=message))
+            try:
+                bus.publish_threadsafe(make_event(
+                    Ev.STIMULUS, Source.SYSTEM, stim, priority=Priority.TASK,
+                    ttl_s=REMINDER_TTL_S, dedup_key=f"reminder:{evt_id}"))
+                published = True
+            except Exception as exc:  # noqa: BLE001
+                _plog.error("reminder publish failed", error=repr(exc))
+        if published:
+            if not online:
+                from modules.owner_notify import send_to_phone
+                asyncio.run_coroutine_threadsafe(send_to_phone(message), self.main_loop)
+        elif online:
+            asyncio.run_coroutine_threadsafe(speaker.speak_text(message), self.main_loop)
+        else:
+            from modules.owner_notify import send_to_phone
+            asyncio.run_coroutine_threadsafe(send_to_phone(message), self.main_loop)
+
     def _check_schedule(self):
         import speaker
         import asyncio
@@ -781,17 +829,7 @@ class ScheduleDaemon(threading.Thread):
                     online = self.is_online_fn() if self.is_online_fn else True
                 except Exception:
                     pass
-                if online:
-                    asyncio.run_coroutine_threadsafe(
-                        speaker.speak_text(message),
-                        self.main_loop
-                    )
-                else:
-                    from modules.owner_notify import send_to_phone
-                    asyncio.run_coroutine_threadsafe(
-                        send_to_phone(message),
-                        self.main_loop
-                    )
+                self._deliver_reminder(message, evt_id, online, speaker)
 
                 # Mark as notified
                 self.notified_events.add(evt_id)

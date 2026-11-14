@@ -6,28 +6,20 @@ import cv2
 import os
 import time
 
-# DeepFace pulls TensorFlow (~295 MB measured). LAZY since 2026-11-14 (MCU sprint,
-# owner's instruction): the main process does not carry it from boot.
-#
-# HISTORY — this is the SECOND time. Lazy was measured on 2026-07-26 and reverted
-# to eager, with the note "do not re-try this", for two reasons that still hold:
-#   * every wake scans, so the RAM is only saved until the FIRST wake — after that
-#     TensorFlow is loaded and stays;
-#   * the 5.35 s import now lands on that first wake's face scan and risks GIL
-#     stalls during the FaceAuthOverlay animation. Boot used to hide that cost.
-# So this change moves the cost; it does not remove it. What removes it is taking
-# `scan_for_faces` off DeepFace onto the ONNX `face_gate` (as ambient_vision was in
-# WP-3.4) — a change to the login match that needs the owner's sign-off.
-_DEEPFACE = None
+# HISTORY. The login scan used to verify with a TF-backed face library
+# (~295 MB measured). It was made lazy on 2026-11-14 and that did not help: every
+# wake scans, so the RAM was only saved until the FIRST wake, and the 5.35 s
+# import then landed on that first face scan (GIL stalls during the
+# FaceAuthOverlay animation). Lazy only moved the cost. On 2026-11-14, with the
+# owner's explicit sign-off, the login scan moved to the ONNX `face_gate`
+# (YuNet + SFace, as ambient_vision did in WP-3.4) and the old library is gone
+# from this file entirely: nothing heavy imports here, no temp frame is written.
+# Fail-closed by design: an unavailable model, an unknown face, a score under the
+# gate threshold or a single-frame match all return "no match".
 
-
-def _deepface():
-    """Import deepface once and cache the module's DeepFace class."""
-    global _DEEPFACE
-    if _DEEPFACE is None:
-        from deepface import DeepFace
-        _DEEPFACE = DeepFace
-    return _DEEPFACE
+_CONFIRMATIONS = 2          # consecutive frames that must agree on one name
+_MIN_INFER_INTERVAL_S = 0.12  # throttle between recognition passes (CPU, and keeps
+#                             the confirming frames genuinely distinct)
 
 # =========================
 # LOAD KNOWN IDENTITIES
@@ -46,6 +38,127 @@ def get_known_identities(known_faces_dir="known_faces"):
             identities[name] = os.path.join(known_faces_dir, filename)
 
     return identities
+
+
+# =========================
+# LOGIN IDENTIFIER (ONNX face_gate)
+# =========================
+_LOGIN_GATE = None
+_LOGIN_GATE_LOCK = None
+_NOFACE_LOGGED: set = set()
+
+
+def _build_login_gate():
+    """A FaceGate whose identity set = gallery + owner file, PLUS an in-memory
+    fallback for names that only exist as a known_faces/ image.
+
+    Heavy imports (face_gate/numpy/cv2 models) happen here, at first scan — never
+    at `import vision`. Nothing is written to models/ or anywhere else."""
+    import threading
+
+    from modules import face_gate
+    from modules.config import BACKEND_DIR
+    from modules.jlog import get_logger
+
+    log = get_logger("VISION")
+
+    class _LoginGate(face_gate.FaceGate):
+        def __init__(self):
+            super().__init__(
+                detect_model=os.path.join(str(BACKEND_DIR), face_gate.DETECT_MODEL),
+                recog_model=os.path.join(str(BACKEND_DIR), face_gate.RECOG_MODEL),
+                owner_db=os.path.join(str(BACKEND_DIR), face_gate.OWNER_DB))
+            self.known: dict = {}            # {NAME: image path}, set per scan
+            self._fb_cache: dict = {}        # path -> ((mtime_ns, size), [emb])
+            self._fb_lock = threading.Lock()
+
+        def _fallback_embeddings(self, path):
+            try:
+                st = os.stat(path)
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return []
+            hit = self._fb_cache.get(path)
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+            feats = []
+            try:
+                import cv2
+                img = cv2.imread(path)
+                if img is not None and self._ensure_models():
+                    with self._ident_lock:
+                        h, w = img.shape[:2]
+                        self._detector.setInputSize((w, h))
+                        self._size = None    # identify() must re-size for frames
+                        _, faces = self._detector.detect(img)
+                        if faces is not None and len(faces):
+                            f = max(faces, key=lambda r: r[2] * r[3])
+                            feats = [self._recognizer.feature(
+                                self._recognizer.alignCrop(img, f)).flatten()]
+            except Exception as e:  # noqa: BLE001 — an unusable image adds nothing
+                log.warn("known_face_unusable", file=os.path.basename(path), err=str(e))
+                feats = []
+            if not feats and (path, sig) not in _NOFACE_LOGGED:
+                _NOFACE_LOGGED.add((path, sig))
+                log.warn("known_face_no_face", file=os.path.basename(path))
+            self._fb_cache[path] = (sig, feats)
+            return feats
+
+        def _identities(self):
+            base = dict(super()._identities())
+            with self._fb_lock:
+                for name, path in self.known.items():
+                    if name.upper() in base:
+                        continue             # a gallery/owner embedding wins
+                    feats = self._fallback_embeddings(path)
+                    if feats:
+                        base[name.upper()] = feats
+            return base
+
+    return _LoginGate()
+
+
+def _get_login_identifier(known: dict):
+    """Process-wide login gate, told which known_faces/ images exist this scan.
+    Returns an object with identify(frame), has_identities() and .threshold."""
+    global _LOGIN_GATE, _LOGIN_GATE_LOCK
+    import threading
+
+    if _LOGIN_GATE_LOCK is None:
+        _LOGIN_GATE_LOCK = threading.Lock()
+    with _LOGIN_GATE_LOCK:
+        if _LOGIN_GATE is None:
+            _LOGIN_GATE = _build_login_gate()
+        _LOGIN_GATE.known = dict(known)
+        return _LOGIN_GATE
+
+
+def _accept_threshold(gate) -> float:
+    """The score a face must clear. Never below the gate's SFace standard, even if
+    someone lowers the gate's own threshold."""
+    from modules.face_gate import COSINE_THRESHOLD
+    try:
+        return max(float(getattr(gate, "threshold", COSINE_THRESHOLD)), COSINE_THRESHOLD)
+    except (TypeError, ValueError):
+        return COSINE_THRESHOLD
+
+
+def _largest_face_verdict(gate, frame, threshold):
+    """-> (box|None, name|None) for the LARGEST face in the frame. name is set only
+    when that face's score clears `threshold`. Anything odd -> (box, None)."""
+    try:
+        faces = gate.identify(frame)
+    except Exception as e:  # noqa: BLE001 — never accept on a fault
+        print(f"[VISION] identify fault: {e}")
+        return None, None
+    if not faces:
+        return None, None
+    name, box, score = faces[0]   # identify() sorts largest-first
+    try:
+        ok = bool(name) and float(score) >= threshold
+    except (TypeError, ValueError):
+        ok = False
+    return box, (str(name).upper() if ok else None)
 
 
 # =========================
@@ -118,8 +231,8 @@ def scan_for_faces(timeout=10, on_phase=None):
     """Scan the shared camera for a known face.
 
     `on_phase(stage, box=None, frame_size=None)` is an OPTIONAL progress callback
-    (G6.1): it fires with "matching" + the pixel face box the moment the Haar
-    pass finds a face and DeepFace verification starts, and with "scanning" again
+    (G6.1): it fires with "matching" + the pixel face box the moment the
+    ONNX face gate finds a face and recognition starts, and with "scanning" again
     if that face fails to match and the loop keeps looking. It exists so the
     FaceAuthOverlay can show the real phases instead of a self-timed animation.
     Called from THIS thread (the scan runs in to_thread), so the callback must be
@@ -137,9 +250,17 @@ def scan_for_faces(timeout=10, on_phase=None):
             print(f"[VISION] on_phase({stage}) failed: {e}")
 
     identities = get_known_identities()
-    if not identities:
+    try:
+        gate = _get_login_identifier(identities)
+        # gallery + owner file + usable known_faces/ fallback, all in one answer
+        have_ids = bool(gate.has_identities())
+    except Exception as e:  # noqa: BLE001 — cannot identify anyone -> refuse
+        print(f"[VISION] face gate unavailable: {e}")
+        gate, have_ids = None, False
+    if not have_ids:
         print("[VISION] No known faces found.")
         return None
+    threshold = _accept_threshold(gate)
 
     print("[VISION] Connecting to Camera...")
 
@@ -176,20 +297,16 @@ def scan_for_faces(timeout=10, on_phase=None):
         provider = _CapFrames(cap, source=str(chosen))
         print(f"[VISION] camera source: {chosen}")
 
-    # Haar Cascade (fast)
-    cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-    face_cascade = cv2.CascadeClassifier(cascade_path)
-
     start_time = time.time()
     detected_name = None
-
-    frame_count = 0
     matching_reported = False
 
-    # 🔥 cache system
-    last_detected = None
-    last_time = 0
-    cooldown = 3  # seconds
+    # Multi-frame confirmation: the SAME name must win on _CONFIRMATIONS
+    # consecutive recognition passes. Any pass that sees no face, an unknown face,
+    # a score under the threshold or a different name restarts the streak.
+    streak_name = None
+    streak = 0
+    last_infer = 0.0
 
     print("[VISION] Scanning...")
 
@@ -198,97 +315,45 @@ def scan_for_faces(timeout=10, on_phase=None):
         if not ret:
             continue
 
-        frame_count += 1
-
-        # 🔥 skip frames (reduce CPU)
-        if frame_count % 8 != 0:
+        # throttle the recognition pass (frames in between are simply skipped and
+        # do not touch the streak)
+        now = time.monotonic()
+        if now - last_infer < _MIN_INFER_INTERVAL_S:
             continue
+        last_infer = now
 
-        # 🔥 cooldown (skip heavy processing)
-        if time.time() - last_time < cooldown:
-            continue
+        box, name = _largest_face_verdict(gate, frame, threshold)
 
-        # 🔥 downscale frame (BIG speed boost)
-        small_frame = cv2.resize(frame, (320, 240))
-        gray = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
-
-        faces = face_cascade.detectMultiScale(
-            gray,
-            scaleFactor=1.1,
-            minNeighbors=6,
-            minSize=(80, 80)
-        )
-
-        if len(faces) > 0:
+        if box is not None:
             print("[VISION] Face detected")
             matching_reported = True
-
-            # scale back to original frame
-            (x, y, w, h) = faces[0]
-            x, y, w, h = int(x * (frame.shape[1] / 320)), int(y * (frame.shape[0] / 240)), int(w * (frame.shape[1] / 320)), int(h * (frame.shape[0] / 240))
-
-            face_crop = frame[y:y+h, x:x+w]
-
-            if face_crop.size == 0:
-                continue
-
-            # real "matching" phase: a face IS on camera and recognition is
-            # running. The overlay lifts off its idle scan loop here.
-            phase("matching", box=(x, y, w, h),
-                  frame_size=(frame.shape[1], frame.shape[0]))
-
-            temp_path = "temp_face.jpg"
-            cv2.imwrite(temp_path, face_crop)
-
+            try:
+                x, y, w, h = (int(v) for v in box)
+                # real "matching" phase: a face IS on camera and recognition is
+                # running. The overlay lifts off its idle scan loop here.
+                phase("matching", box=(x, y, w, h),
+                      frame_size=(frame.shape[1], frame.shape[0]))
+            except Exception as e:  # noqa: BLE001 — UI only
+                print(f"[VISION] matching phase skipped: {e}")
             print("[VISION] Verifying...")
 
-            best_match = None
-            best_score = 1.0
-
-            for name, img_path in identities.items():
-                try:
-                    result = _deepface().verify(
-                        img1_path=temp_path,
-                        img2_path=img_path,
-                        model_name="OpenFace",          # 🔥 lightweight model
-                        detector_backend="opencv",      # 🔥 fastest
-                        enforce_detection=False
-                    )
-
-                    dist = result['distance']
-
-                    if dist < best_score:
-                        best_score = dist
-                        best_match = name
-
-                    # 🔥 early exit
-                    if dist < 0.4:
-                        detected_name = name
-                        break
-
-                except Exception:
-                    continue
-
-            # fallback best match
-            if not detected_name and best_score < 0.5:
-                detected_name = best_match
-
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-
-            if detected_name:
-                print(f"[VISION] ✅ MATCH: {detected_name}")
-
-                last_detected = detected_name
-                last_time = time.time()
-
-                break
-
+        if name is None:
+            streak_name, streak = None, 0
             # a face was there but nobody we know — back to searching, so the
             # overlay doesn't sit on "matching" for the rest of the window.
-            if matching_reported:
+            if box is not None and matching_reported:
                 matching_reported = False
                 phase("scanning")
+            continue
+
+        if name == streak_name:
+            streak += 1
+        else:
+            streak_name, streak = name, 1
+        if streak >= _CONFIRMATIONS:
+            detected_name = name
+            print(f"[VISION] ✅ MATCH: {detected_name}")
+            break
 
     provider.release()
     cv2.destroyAllWindows()

@@ -231,12 +231,13 @@ export function reducer(state, frame, now = Date.now()) {
     case "brain.stimulus": {
       // sys.alert = AlertPayload. brain.stimulus = StimulusPayload whose HUD part is
       // `hud` (an AlertPayload); a stimulus with no `hud` has nothing to show. The
-      // orchestrator also re-emits a SHOWn stimulus as sys.alert with the same corr,
-      // so a stimulus alert is dropped when that corr is already on screen.
+      // orchestrator also re-emits a SHOWn stimulus as sys.alert carrying the
+      // stimulus' corr (its id when it had none). brain.stimulus reaches the HUD
+      // first, so BOTH directions de-dup on that key: one stimulus, one toast.
       const a = ev === "sys.alert" ? p : (p.hud && typeof p.hud === "object" ? p.hud : null);
       if (!a) return state;
-      const corr = frame.corr ?? null;
-      if (ev === "brain.stimulus" && corr && state.alerts.some((x) => x.corr === corr)) return state;
+      const corr = frame.corr ?? (ev === "brain.stimulus" ? (frame.id ?? null) : null);
+      if (corr && state.alerts.some((x) => x.corr === corr)) return state;
       const level = a.level === "warn" || a.level === "critical" ? a.level : "info";
       const id = state.seq + 1;
       const alert = {

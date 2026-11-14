@@ -255,6 +255,90 @@ async def t_failures():
     check("unregister idempotent", sm.hub_stats()["clients"] == 0)
 
 
+async def t_stimulus_hud_frames():
+    """Orchestrator -> bus -> socket fan-out -> what the client receives, for the
+    stimulus -> toast path. The reducer keys a toast on `frame.corr ?? frame.id`
+    (brain.stimulus) / `frame.corr` (sys.alert); one stimulus must map to one key."""
+    from modules.contracts import AlertPayload, StimulusPayload, VoiceState
+    from modules.orchestrator import Orchestrator
+    sm._reset_for_tests()
+    loop = asyncio.get_running_loop()
+    sm.set_app_loop(loop)
+    bus = EventBus(loop)
+    spoken: list = []
+
+    async def speak(text):
+        spoken.append(text)
+
+    orch = Orchestrator(bus, speak=speak)
+    task = asyncio.create_task(orch.run())
+    detach = sm.attach_bus(bus)
+    w = FakeWS()
+    sm.register_client(w)
+
+    def stim(say, hud=None, key=None):
+        s = StimulusPayload(kind="reminder", say=say,
+                            hud=AlertPayload(level="warn", title="T-" + say, message=say) if hud else None)
+        return make_event(Ev.STIMULUS, Source.SYSTEM, s, priority=Priority.TASK, dedup_key=key)
+
+    def toast_keys():
+        keys = []
+        for f in w.sent:
+            if f.get("ev") == "brain.stimulus" and (f.get("p") or {}).get("hud"):
+                keys.append(f.get("corr") or f.get("id"))
+            elif f.get("ev") == "sys.alert":
+                keys.append(f.get("corr"))
+        return keys
+
+    try:
+        await orch.set_voice_state(VoiceState.LISTENING)
+        await settle()
+        w.sent.clear()
+        shown = stim("shown with hud", hud=True, key="k1")
+        bus.publish(shown)
+        await asyncio.sleep(0.2)
+        st = [f for f in w.sent if f.get("ev") == "brain.stimulus"]
+        al = [f for f in w.sent if f.get("ev") == "sys.alert"]
+        check("SHOWn stimulus reaches the client as brain.stimulus with nested hud",
+              len(st) == 1 and st[0]["p"]["hud"]["title"] == "T-shown with hud"
+              and st[0]["p"]["hud"]["level"] == "warn", str(st))
+        check("SHOWn stimulus is re-emitted once as sys.alert", len(al) == 1, str(al))
+        check("sys.alert wire carries level/title/message/dismiss_after_s",
+              bool(al) and all(k in al[0]["p"] for k in ("level", "title", "message", "dismiss_after_s")))
+        check("sys.alert corr is the stimulus' key (its id when it had no corr)",
+              bool(al) and bool(st) and al[0]["corr"] == (st[0].get("corr") or st[0]["id"]))
+        check("a SHOWn stimulus is exactly one toast key", len(set(toast_keys())) == 1, str(toast_keys()))
+        check("a SHOWn stimulus is not spoken", spoken == [])
+        # no hud, still SHOWn (busy) -> says it on the HUD once
+        w.sent.clear()
+        bus.publish(stim("shown no hud", key="k2"))
+        await asyncio.sleep(0.2)
+        check("SHOWn stimulus without hud still produces one sys.alert",
+              len([f for f in w.sent if f.get("ev") == "sys.alert"]) == 1 and len(toast_keys()) == 1)
+        # SPOKEN with hud: toast from brain.stimulus alone, and it is spoken
+        await orch.set_voice_state(VoiceState.STANDBY)
+        await settle()
+        w.sent.clear()
+        bus.publish(stim("spoken with hud", hud=True, key="k3"))
+        await asyncio.sleep(0.2)
+        check("SPOKEN stimulus with hud shows exactly one toast", len(toast_keys()) == 1, str(toast_keys()))
+        check("SPOKEN stimulus was spoken, no sys.alert re-emit",
+              spoken == ["spoken with hud"] and not [f for f in w.sent if f.get("ev") == "sys.alert"], str(spoken))
+        # neither hud nor SHOW: nothing for the HUD
+        w.sent.clear()
+        bus.publish(stim("spoken no hud", key="k4"))
+        await asyncio.sleep(0.2)
+        check("spoken stimulus with no hud shows nothing", toast_keys() == [], str(toast_keys()))
+        check("...but is still spoken", spoken[-1] == "spoken no hud")
+    finally:
+        orch.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        detach()
+        await bus.close()
+        sm._reset_for_tests()
+
+
 def t_source_pins():
     src = (Path(__file__).parent / "socket_manager.py").read_text(encoding="utf-8")
     check("no time.sleep", "time.sleep" not in src)
@@ -272,7 +356,7 @@ def run(coro_fn):
 
 if __name__ == "__main__":
     for fn in (t_stalled_vs_healthy, t_coalesce_overflow, t_order_cseq, t_captions,
-               t_legacy, t_threads, t_failures):
+               t_legacy, t_threads, t_failures, t_stimulus_hud_frames):
         print(fn.__name__)
         run(fn)
     try:

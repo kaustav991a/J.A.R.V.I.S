@@ -191,7 +191,7 @@ async def t_hud_wake():
 
 async def t_threshold():
     agent, bus, orch, clock, spoken, phone = mk(top=("chrome.exe", 77.0))
-    for dt, want in ((0, 0), (10, 0), (29, 0), (30, 1), (45, 1), (90, 1)):
+    for dt, want in ((0, 0), (10, 0), (59, 0), (60, 1), (75, 1), (150, 1)):
         clock.t = 1000.0 + dt
         await bus.fire(telemetry(cpu=99.0))
         n = len(bus.of(Ev.STIMULUS))
@@ -206,13 +206,13 @@ async def t_threshold():
     await bus.fire(telemetry(cpu=40.0))
     clock.t = 1110.0
     await bus.fire(telemetry(cpu=99.0))
-    clock.t = 1139.0
+    clock.t = 1169.0
     await bus.fire(telemetry(cpu=99.0))
-    check("re-armed: not before 30 s sustained", len(bus.of(Ev.STIMULUS)) == 1)
-    clock.t = 1140.0
+    check("re-armed: not before 60 s sustained", len(bus.of(Ev.STIMULUS)) == 1)
+    clock.t = 1170.0
     await bus.fire(telemetry(cpu=99.0))
     check("re-armed after recovery: fires again", len(bus.of(Ev.STIMULUS)) == 2)
-    # a dip below critical mid-way resets the 30 s window
+    # a dip below critical mid-way resets the 60 s window
     agent, bus, orch, clock, *_ = mk()
     clock.t = 0.0
     await bus.fire(telemetry(ram=97.0))
@@ -220,21 +220,23 @@ async def t_threshold():
     await bus.fire(telemetry(ram=10.0))
     clock.t = 40.0
     await bus.fire(telemetry(ram=97.0))
-    check("a dip resets the sustain window", bus.of(Ev.STIMULUS) == [])
     clock.t = 70.0
+    await bus.fire(telemetry(ram=97.0))
+    check("a dip resets the sustain window", bus.of(Ev.STIMULUS) == [])
+    clock.t = 100.0
     await bus.fire(telemetry(ram=97.0))
     check("RAM critical sustained fires and says memory",
           len(bus.of(Ev.STIMULUS)) == 1 and "memory" in bus.of(Ev.STIMULUS)[0].payload["say"])
     agent, bus, orch, clock, *_ = mk()
     clock.t = 0.0
     await bus.fire(telemetry(status="CRITICAL"))
-    clock.t = 31.0
+    clock.t = 61.0
     await bus.fire(telemetry(status="CRITICAL"))
     check("status CRITICAL alone counts", len(bus.of(Ev.STIMULUS)) == 1)
     agent, bus, orch, clock, *_ = mk(top=None)
     clock.t = 0.0
     await bus.fire(telemetry(cpu=99.0))
-    clock.t = 31.0
+    clock.t = 61.0
     await bus.fire(telemetry(cpu=99.0))
     check("no process found still alerts", len(bus.of(Ev.STIMULUS)) == 1)
 
@@ -252,6 +254,282 @@ async def t_task_done():
     await bus.fire(tool_result(task_id="t2", kind="task_done", ok=False))
     check("a failed completion is not announced as done", len(bus.of(Ev.STIMULUS)) == 1)
     check("task done did not call speak_callback", spoken == [])
+
+
+class ThreadsafeBus:
+    """Bus stand-in for the producers (worker / ScheduleDaemon): publish_threadsafe only."""
+
+    def __init__(self, boom=False):
+        self.events = []
+        self.boom = boom
+
+    def publish_threadsafe(self, e):
+        if self.boom:
+            raise RuntimeError("loop closed")
+        self.events.append(e)
+
+
+async def t_threshold_voice_suppression():
+    # CPU 99% while THINKING / EXECUTING never alerts, however long
+    for st in (VoiceState.THINKING, VoiceState.EXECUTING):
+        agent, bus, orch, clock, *_ = mk(state=st)
+        for dt in range(0, 121, 10):
+            clock.t = 1000.0 + dt
+            await bus.fire(telemetry(cpu=99.0))
+        check(f"CPU 99% for 120 s while {st.value} -> no alert", bus.of(Ev.STIMULUS) == [])
+    # ...and the sustain clock restarts when the state returns: a full 60 s outside
+    agent, bus, orch, clock, *_ = mk(state=VoiceState.THINKING)
+    for dt in range(0, 120, 10):
+        clock.t = 1000.0 + dt
+        await bus.fire(telemetry(cpu=99.0))
+    orch.state = VoiceState.STANDBY
+    clock.t = 1120.0
+    await bus.fire(telemetry(cpu=99.0))
+    check("no alert the instant the state returns to STANDBY", bus.of(Ev.STIMULUS) == [])
+    clock.t = 1179.0
+    await bus.fire(telemetry(cpu=99.0))
+    check("still none 59 s after leaving THINKING", bus.of(Ev.STIMULUS) == [])
+    clock.t = 1180.0
+    await bus.fire(telemetry(cpu=99.0))
+    st_ = bus.of(Ev.STIMULUS)
+    check("one alert after 60 s sustained outside the suppressed states", len(st_) == 1)
+    check("alert text states the real sustain time (60 seconds)",
+          bool(st_) and "60 seconds" in st_[0].payload["say"] and "CPU" in st_[0].payload["say"],
+          str(st_ and st_[0].payload["say"]))
+    # entering THINKING mid-window resets the CPU clock too
+    agent, bus, orch, clock, *_ = mk(state=VoiceState.STANDBY)
+    clock.t = 0.0
+    await bus.fire(telemetry(cpu=99.0))
+    orch.state = VoiceState.THINKING
+    clock.t = 50.0
+    await bus.fire(telemetry(cpu=99.0))
+    orch.state = VoiceState.STANDBY
+    clock.t = 65.0
+    await bus.fire(telemetry(cpu=99.0))
+    check("a THINKING interlude does not bank earlier CPU time", bus.of(Ev.STIMULUS) == [])
+    # RAM is NOT suppressed by voice state
+    agent, bus, orch, clock, *_ = mk(state=VoiceState.THINKING)
+    clock.t = 0.0
+    await bus.fire(telemetry(ram=97.0))
+    clock.t = 59.0
+    await bus.fire(telemetry(ram=97.0))
+    check("RAM 97% for 59 s while THINKING -> no alert yet", bus.of(Ev.STIMULUS) == [])
+    clock.t = 60.0
+    await bus.fire(telemetry(ram=97.0))
+    st_ = bus.of(Ev.STIMULUS)
+    check("RAM 97% for 60 s while THINKING -> one alert", len(st_) == 1)
+    check("RAM alert says memory and 60 seconds",
+          bool(st_) and "memory" in st_[0].payload["say"] and "60 seconds" in st_[0].payload["say"])
+    # RAM + CPU hot under THINKING names RAM
+    agent, bus, orch, clock, *_ = mk(state=VoiceState.EXECUTING)
+    clock.t = 0.0
+    await bus.fire(telemetry(cpu=99.0, ram=96.0))
+    clock.t = 60.0
+    await bus.fire(telemetry(cpu=99.0, ram=96.0))
+    check("hot RAM during suppressed CPU is reported as memory",
+          len(bus.of(Ev.STIMULUS)) == 1 and "memory" in bus.of(Ev.STIMULUS)[0].payload["say"])
+    check("sustain constant is 60 s and cooldown unchanged",
+          bm.CRITICAL_SUSTAIN_S == 60.0 and bm.THRESHOLD_COOLDOWN_S == 600.0)
+
+
+async def t_task_done_source():
+    from modules import event_bus as eb
+    from modules import worker_loop
+    saved = eb._BUS
+    try:
+        fb = ThreadsafeBus()
+        eb.set_bus(fb)
+        check("publish helper reports True with a bus", worker_loop.publish_task_done("t9", "nightly", True) is True)
+        evts = fb.events
+        check("one TOOL_RESULT published", len(evts) == 1 and evts[0].type == Ev.TOOL_RESULT)
+        p = evts[0].payload if evts else {}
+        check("payload kind/title/ok/task_id",
+              p.get("kind") == "task_done" and p.get("title") == "nightly" and p.get("ok") is True
+              and p.get("task_id") == "t9", str(p))
+        agent, bus, orch, clock, spoken, _ = mk()
+        await bus.fire(evts[0])
+        st = bus.of(Ev.STIMULUS)
+        check("worker event reaches the rule: one TASK stimulus",
+              len(st) == 1 and st[0].priority == Priority.TASK and "nightly" in st[0].payload["say"])
+        check("stimulus dedups on the task id", bool(st) and st[0].dedup_key == "task_done:t9")
+        fb.events.clear()
+        worker_loop.publish_task_done("t10", "broken", False)
+        await bus.fire(fb.events[0])
+        check("a FAILED task publishes ok=False and yields no stimulus",
+              fb.events[0].payload["ok"] is False and len(bus.of(Ev.STIMULUS)) == 1)
+        # no bus / dead bus: never raises
+        eb.set_bus(None)
+        try:
+            r = worker_loop.publish_task_done("t11", "x", True)
+            ok = r is False
+        except Exception:  # noqa: BLE001
+            ok = False
+        check("no bus -> silent no-op, no raise", ok)
+        eb.set_bus(ThreadsafeBus(boom=True))
+        try:
+            ok = worker_loop.publish_task_done("t12", "x", True) is False
+        except Exception:  # noqa: BLE001
+            ok = False
+        check("a dead bus never raises into the worker", ok)
+        # the real worker: exactly one event per completed task, one desk line at most
+        for use_bus in (True, False):
+            fb = ThreadsafeBus()
+            eb.set_bus(fb if use_bus else None)
+            said, executed = [], []
+
+            async def execute_fn(action, *a, **kw):
+                executed.append(action)
+                return {"result": "ok", "state": "COMPLETED"}
+
+            async def speak(line):
+                said.append(line)
+
+            async def broadcast(payload):
+                pass
+
+            w = worker_loop.OvernightWorker(execute_fn, broadcast, speak, lambda: True, lambda: "KAUSTAV")
+            real_q, real_g = worker_loop.task_queue, worker_loop.governance_manager
+
+            class Q:
+                def __getattr__(self, name):
+                    return lambda *a, **k: None
+
+            class G:
+                def get_tier(self, atype):
+                    return "BLOCK" if atype == "nope" else "AUTO"
+
+            worker_loop.task_queue, worker_loop.governance_manager = Q(), G()
+            try:
+                await w._run_task({"id": "tid1", "title": "do a thing",
+                                   "actions": [{"action_type": "x", "target": ""}]})
+                n_done = len(fb.events)
+                await w._run_task({"id": "tid2", "title": "blocked thing",
+                                   "actions": [{"action_type": "nope", "target": ""}]})
+            finally:
+                worker_loop.task_queue, worker_loop.governance_manager = real_q, real_g
+            tag = "bus" if use_bus else "no bus"
+            if use_bus:
+                check("bus: exactly one event for the completed task", n_done == 1, str(n_done))
+                check("bus: the blocked/failed task adds one ok=False event",
+                      len(fb.events) == 2 and fb.events[1].payload["ok"] is False
+                      and fb.events[1].payload["task_id"] == "tid2")
+                check("bus: completion is not spoken a second time at the desk",
+                      not any("completed the task" in s for s in said), str(said))
+            else:
+                check("no bus: old path still speaks the completion once",
+                      len([s for s in said if "completed the task" in s]) == 1, str(said))
+            check(f"{tag}: failure line unchanged ('blocked by policy')",
+                  any("blocked by policy" in s for s in said))
+    finally:
+        eb.set_bus(saved)
+
+
+async def t_schedule_reminders():
+    from modules import event_bus as eb
+    from modules import owner_notify
+    loop = asyncio.get_running_loop()
+    spoke, phoned = [], []
+    upcoming = [{"id": "ev1", "summary": "Standup", "minutes_until": 7}]
+
+    class FakeCal:
+        def get_upcoming(self, minutes=15):
+            return list(upcoming)
+
+    fake_speaker = _FakeSpeaker("speaker")
+
+    async def speak_text(m):
+        spoke.append(m)
+
+    fake_speaker.speak_text = speak_text
+    fake_cal = types.ModuleType("modules.calendar_agent")
+    fake_cal.CalendarAgent = FakeCal
+    fake_cal.is_calendar_available = lambda: True
+
+    async def send_to_phone(m):
+        phoned.append(m)
+        return True
+
+    saved_mods = {k: sys.modules.get(k) for k in ("speaker", "modules.calendar_agent")}
+    saved_phone, saved_bus = owner_notify.send_to_phone, eb._BUS
+    sys.modules["speaker"], sys.modules["modules.calendar_agent"] = fake_speaker, fake_cal
+    owner_notify.send_to_phone = send_to_phone
+    try:
+        online = {"v": True}
+        d = bm.ScheduleDaemon(loop, "KAUSTAV", is_online_fn=lambda: online["v"])
+        fb = ThreadsafeBus()
+        eb.set_bus(fb)
+        await asyncio.to_thread(d._check_schedule)
+        await asyncio.sleep(0.05)
+        st = [e for e in fb.events if e.type == Ev.STIMULUS]
+        check("reminder publishes ONE stimulus", len(st) == 1, str(len(st)))
+        s = st[0] if st else None
+        check("reminder is TASK-class with a ttl and a per-reminder dedup key",
+              s is not None and s.priority == Priority.TASK and s.ttl_s and s.ttl_s > 0
+              and s.dedup_key == "reminder:ev1", str(s and (s.priority, s.ttl_s, s.dedup_key)))
+        check("reminder says the meeting and is kind 'reminder' with a hud",
+              s is not None and "Standup" in s.payload["say"] and s.payload["kind"] == "reminder"
+              and s.payload["hud"] is not None)
+        check("with a bus the desk speaker is not called", spoke == [])
+        check("online reminder sends no phone push", phoned == [])
+        await asyncio.to_thread(d._check_schedule)
+        check("the same reminder is not published twice", len([e for e in fb.events]) == 1)
+        # one stimulus -> one spoken line even if re-delivered (orchestrator dedup)
+        out = []
+
+        async def say(t):
+            out.append(t)
+
+        ob = Orchestrator(FakeBus(), speak=say)
+        await ob.handle(s)
+        await ob.handle(s.model_copy(update={"id": "dup"}))
+        check("orchestrator speaks the reminder once", len(out) == 1, str(out))
+        # offline: stimulus + phone leg kept
+        upcoming[:] = [{"id": "ev2", "summary": "Dentist", "minutes_until": 6}]
+        online["v"] = False
+        await asyncio.to_thread(d._check_schedule)
+        await asyncio.sleep(0.05)
+        check("offline: still one stimulus for the new reminder", len(fb.events) == 2)
+        check("offline: phone leg kept", len(phoned) == 1 and "Dentist" in phoned[0], str(phoned))
+        # no bus: speak_callback-style fallback to the speaker only
+        eb.set_bus(None)
+        online["v"] = True
+        upcoming[:] = [{"id": "ev3", "summary": "Lunch", "minutes_until": 8}]
+        await asyncio.to_thread(d._check_schedule)
+        await asyncio.sleep(0.05)
+        check("no bus: falls back to the speaker once", len(spoke) == 1 and "Lunch" in spoke[0], str(spoke))
+        check("no bus: nothing published", len(fb.events) == 2)
+        # a dead bus also falls back
+        eb.set_bus(ThreadsafeBus(boom=True))
+        upcoming[:] = [{"id": "ev4", "summary": "Gym", "minutes_until": 9}]
+        await asyncio.to_thread(d._check_schedule)
+        await asyncio.sleep(0.05)
+        check("dead bus: falls back, reminder not lost", len(spoke) == 2 and "Gym" in spoke[1], str(spoke))
+    finally:
+        eb.set_bus(saved_bus)
+        owner_notify.send_to_phone = saved_phone
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def t_reminder_source_pins():
+    root = pathlib.Path(BACKEND_DIR)
+    src = (root / "background_monitor.py").read_text(encoding="utf-8")
+    daemon = src.split("class ScheduleDaemon")[1]
+    check("ScheduleDaemon resolves the bus lazily and publishes via publish_threadsafe",
+          "get_bus" in daemon and "publish_threadsafe" in daemon)
+    check("ScheduleDaemon reminder is a STIMULUS with a per-reminder dedup key",
+          "Ev.STIMULUS" in daemon and 'f"reminder:{evt_id}"' in daemon)
+    routines = (root / "modules" / "routines.py").read_text(encoding="utf-8")
+    check("Morning Briefing (RoutineEngine) still speaks via speak_callback, off the bus",
+          "STIMULUS" not in routines and "get_bus" not in routines and "speak" in routines)
+    main_src = (root / "main.py").read_text(encoding="utf-8")
+    check("main.py still builds RoutineEngine with global_speak",
+          "RoutineEngine(engine.execute, global_speak)" in main_src)
+    wl = (root / "modules" / "worker_loop.py").read_text(encoding="utf-8")
+    check("worker publishes through publish_threadsafe", "publish_threadsafe" in wl and "task_done" in wl)
 
 
 class _FakeSpeaker(types.ModuleType):
@@ -465,6 +743,9 @@ def t_source_pins():
 async def run_async():
     for name, fn in (("greeting", t_greeting), ("guards", t_guards), ("queue line", t_queue_line),
                      ("hud wake", t_hud_wake), ("threshold", t_threshold), ("task done", t_task_done),
+                     ("threshold voice suppression", t_threshold_voice_suppression),
+                     ("task done source", t_task_done_source),
+                     ("schedule reminders", t_schedule_reminders),
                      ("security and F-19", t_security_and_f19),
                      ("speak_callback / fallback", t_no_speak_callback_and_fallback),
                      ("orchestrator", t_orchestrator_integration), ("real bus", t_real_bus)):
@@ -476,7 +757,8 @@ async def run_async():
 
 
 if __name__ == "__main__":
-    for name, fn in (("no blocking", t_no_blocking_in_async), ("source pins", t_source_pins)):
+    for name, fn in (("no blocking", t_no_blocking_in_async), ("source pins", t_source_pins),
+                     ("reminder source pins", t_reminder_source_pins)):
         try:
             fn()
         except Exception:

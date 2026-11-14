@@ -162,7 +162,7 @@ class Orchestrator:
         self._bus.publish(make_event(
             Ev.SYS_ALERT, Source.SYSTEM,
             AlertPayload(level="info", title=text[:80], message=text, speak=False),
-            priority=Priority.AMBIENT, corr=evt.corr))
+            priority=Priority.AMBIENT, corr=evt.corr or evt.id))
 
     def _forward_user(self, evt: JarvisEvent) -> None:
         if evt.priority == Priority.USER and self._on_user is not None:

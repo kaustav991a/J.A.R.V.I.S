@@ -173,6 +173,17 @@ async def t_show():
     v = await o.handle(stim(P.TASK, say="done"))
     alerts = [e for e in bus.events if e.type == Ev.SYS_ALERT]
     check("SHOW publishes HUD alert", v == "SHOW" and len(alerts) == 1 and alerts[0].priority == P.AMBIENT)
+    se = stim(P.TASK, say="keyed")
+    bus.events.clear()
+    await o.handle(se)
+    al2 = [e for e in bus.events if e.type == Ev.SYS_ALERT]
+    check("SHOW alert carries the stimulus id as corr (HUD de-dup key)",
+          len(al2) == 1 and al2[0].corr == se.id, str([e.corr for e in al2]))
+    se2 = stim(P.TASK, say="with corr", corr="turn-7")
+    bus.events.clear()
+    await o.handle(se2)
+    check("SHOW alert keeps an existing corr",
+          [e.corr for e in bus.events if e.type == Ev.SYS_ALERT] == ["turn-7"])
 
 
 async def t_user_forward():
