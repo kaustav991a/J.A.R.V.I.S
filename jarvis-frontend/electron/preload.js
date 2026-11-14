@@ -6,6 +6,10 @@ contextBridge.exposeInMainWorld('jarvisAPI', {
   maximize: () => ipcRenderer.send('window:maximize'),
   close:    () => ipcRenderer.send('window:close'),
 
+  // ── The full HUD window ───────────────────────────────────────────────
+  showHud:   () => ipcRenderer.send('hud:show'),     // open / bring to front
+  toggleHud: () => ipcRenderer.send('hud:toggle'),   // the notch's expand button
+
   // ── Cross-window messaging (Notch ↔ Sidecar) ─────────────────────────
   // Send a message to the OTHER window via the main process relay.
   sendToOther: (channel, ...args) => ipcRenderer.send('ipc:relay', channel, ...args),

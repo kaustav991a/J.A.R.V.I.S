@@ -142,6 +142,13 @@ def wait_for_wake_word(should_abort=None):
         kind, val = _k
         if kind == "hit":
             print("[KWS] Offline wake phrase heard.", flush=True)
+            # The legacy loop below chimes on a hit; this path never did, so on a
+            # KWS box "wake up" was acknowledged by nothing at all.
+            try:
+                from modules.sfx_manager import play_sfx
+                play_sfx("wake")
+            except Exception:
+                pass
             return val
         if kind == "click":
             print(f"[WAKE] Boot requested by {val} (mic button).", flush=True)

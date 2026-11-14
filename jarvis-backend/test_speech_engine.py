@@ -585,6 +585,108 @@ def test_sfx_through_output_owner():
             sfx_manager._initialized, sfx_manager._sounds = saved[0], saved[1]
 
 
+# ── 2026-11-15: the first live run was silent end to end ─────────────────────
+def test_a_dead_cloud_voice_is_spoken_by_the_offline_voice():
+    """edge_tts answered HTTP 403 on every request and each sentence was
+    'skipped (unsynthesisable)'. A voice assistant must not have no voice."""
+    import contextlib
+    import io as _io
+
+    async def dead(text, pitch, rate):
+        raise RuntimeError("403, message='Invalid response status'")
+
+    with Rig() as rig:
+        fmts = []
+        real_start = rig.out.start
+        rig.out.start = lambda clip: (fmts.append(getattr(clip, "fmt", None)), real_start(clip))[1]
+        saved = (speaker._offline_wav, speaker._offline_warned)
+        speaker._synth_mp3 = dead
+        speaker._offline_wav = lambda text: b"wav|" + text.encode()
+        speaker._offline_warned = False
+        buf = _io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                asyncio.run(speaker.speak_text("Alpha one is here. Bravo two is here."))
+            check("every sentence is still played when the cloud voice is down",
+                  rig.out.played == ["Alpha one is here.", "Bravo two is here."], rig.out.played)
+            check("...as WAV, so the player is told the right format", fmts == ["wav", "wav"], fmts)
+            log = buf.getvalue()
+            check("the outage is announced once, not once per sentence",
+                  log.count("CLOUD VOICE UNAVAILABLE") == 1, log.count("CLOUD VOICE UNAVAILABLE"))
+            check("...and the announcement names the fix", "pip install -U edge-tts" in log)
+            check("no sentence is reported skipped", "skipped (unsynthesisable)" not in log)
+
+            def no_sapi(text):
+                raise OSError("no SAPI")
+            speaker._offline_wav = no_sapi
+            rig.out.starts.clear()
+            buf2 = _io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                asyncio.run(speaker.speak_text("Charlie three is here."))
+            check("with no offline voice either, the segment is skipped and nothing raises",
+                  rig.out.played == [] and "skipped (unsynthesisable)" in buf2.getvalue())
+        finally:
+            speaker._offline_wav, speaker._offline_warned = saved
+
+
+def test_the_real_offline_voice_produces_a_wav():
+    if sys.platform != "win32":
+        check("offline voice check skipped off Windows", True)
+        return
+    wav = speaker._sapi_wav("Offline voice check.")
+    check("SAPI returns a RIFF/WAVE file", wav[:4] == b"RIFF" and wav[8:12] == b"WAVE", wav[:12])
+    check("...with real audio in it (over a quarter second)",
+          len(wav) > 44 + speaker._SAPI_RATE_HZ * 2 // 4, len(wav))
+    clip_fields = [f.name for f in __import__("dataclasses").fields(speaker._Clip)]
+    check("_Clip carries its format, defaulting to mp3",
+          clip_fields[-1] == "fmt" and speaker._Clip(b"x", None, 1.0).fmt == "mp3", clip_fields)
+
+
+def test_default_voice_and_tuning():
+    check("the voice is en-GB-RyanNeural", speaker.VOICE == "en-GB-RyanNeural", speaker.VOICE)
+    saved = (speaker._current_emotion, speaker._current_sass)
+    try:
+        speaker.set_emotion("CASUAL", 50)
+        check("the default register is pitch -2Hz, rate +4%",
+              speaker._emotion_baseline() == ("-2Hz", "+4%"), speaker._emotion_baseline())
+    finally:
+        speaker._current_emotion, speaker._current_sass = saved
+    req = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "requirements.txt"),
+               encoding="utf-8-sig").read()
+    import re as _re
+    m = _re.search(r"(?m)^edge-tts==(\d+)\.(\d+)\.(\d+)", req)
+    check("requirements pins edge-tts at 7.3.1 or newer (7.2.8 is refused with HTTP 403)",
+          bool(m) and tuple(int(x) for x in m.groups()) >= (7, 3, 1), m.group(0) if m else None)
+
+
+def test_the_sound_set_is_short_layered_and_never_clips():
+    import wave as _wave
+    sdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "sounds")
+    limits = {"wake": 0.8, "listening": 0.4, "processing": 0.6, "success": 1.3,
+              "error": 0.8, "cancel": 0.5, "lock": 0.5, "boot": 3.0}
+    for name, max_s in limits.items():
+        path = os.path.join(sdir, name + ".wav")
+        if not os.path.isfile(path):
+            check(f"{name}.wav exists", False)
+            continue
+        with _wave.open(path, "rb") as w:
+            ch, sr, n = w.getnchannels(), w.getframerate(), w.getnframes()
+            pcm = np.frombuffer(w.readframes(n), dtype="<i2").reshape(-1, ch)
+        peak = int(np.abs(pcm.astype(np.int32)).max())
+        check(f"{name}.wav is stereo 44.1 kHz and at most {max_s} s",
+              ch == 2 and sr == 44100 and n / sr <= max_s, (ch, sr, round(n / sr, 2)))
+        check(f"{name}.wav peaks below -3 dBFS (the old set clipped at full scale)",
+              0 < peak < 23198, peak)
+        spec = np.abs(np.fft.rfft(pcm[:, 0].astype(np.float64)))
+        strong = int((spec > spec.max() * 0.15).sum())
+        check(f"{name}.wav is layered, not one bare tone", strong >= 4, strong)
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "wakeword.py"),
+               encoding="utf-8").read()
+    hit = src[src.index('print("[KWS] Offline wake phrase heard."'):]
+    check("the keyword-spotter wake path chimes too",
+          'play_sfx("wake")' in hit[:hit.index("return val")])
+
+
 def test_public_surface_kept():
     for name in ("speak_text", "speak_stream", "stop_audio", "is_system_speaking", "stop_speaking_flag",
                  "speech_lock", "set_emotion", "push_reference_pcm", "pull_reference_pcm",
@@ -600,7 +702,10 @@ if __name__ == "__main__":
               test_events_normal_and_interrupted, test_no_bus_degrades_silently,
               test_stop_audio_idempotent_and_threadsafe, test_guard_spoken_applied,
               test_speak_stream_cut_returns_spoken_prefix, test_on_first_audio, test_first_clause_split,
-              test_control_tags_and_prosody, test_sfx_through_output_owner, test_public_surface_kept):
+              test_control_tags_and_prosody, test_sfx_through_output_owner,
+              test_a_dead_cloud_voice_is_spoken_by_the_offline_voice,
+              test_the_real_offline_voice_produces_a_wav, test_default_voice_and_tuning,
+              test_the_sound_set_is_short_layered_and_never_clips, test_public_surface_kept):
         group(t)
     print(f"{passed}/{total} passed.")
     sys.exit(0 if passed == total else 1)

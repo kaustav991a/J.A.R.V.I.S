@@ -41,7 +41,9 @@ VOICE = "en-GB-RyanNeural"
 # ==========================================
 _EMOTION_PROSODY = {
     # emotion      : (pitch,    rate)
-    "CASUAL":        ("+0Hz",   "+2%"),
+    # CASUAL is the default register: Ryan a touch lower and a touch brisker than
+    # stock, which reads as composed rather than chatty (2026-11-15, his request).
+    "CASUAL":        ("-2Hz",   "+4%"),
     "INQUISITIVE":   ("+3Hz",   "+3%"),
     "URGENT":        ("+6Hz",   "+12%"),
     "FRUSTRATED":    ("-3Hz",   "+6%"),
@@ -195,9 +197,10 @@ class _Interrupted(Exception):
 
 @dataclasses.dataclass
 class _Clip:
-    mp3: bytes
+    mp3: bytes             # encoded audio; MP3 from edge_tts, WAV from the offline voice
     pcm: object            # int16 mono @16 kHz (numpy array / sequence) or None
     duration: float
+    fmt: str = "mp3"       # pygame namehint for `mp3`: "mp3" | "wav"
 
 
 @dataclasses.dataclass
@@ -244,7 +247,7 @@ class _PygameOutput:
     """The real speaker owner: speech on the music stream, effects on mixer channels."""
 
     def start(self, clip: _Clip) -> None:
-        pygame.mixer.music.load(io.BytesIO(clip.mp3), "mp3")
+        pygame.mixer.music.load(io.BytesIO(clip.mp3), getattr(clip, "fmt", "mp3"))
         pygame.mixer.music.play()
 
     def busy(self) -> bool:
@@ -532,11 +535,102 @@ def _decode_pcm16k(mp3: bytes):
         return None
 
 
+# ── Offline voice ───────────────────────────────────────────────────────────
+# 2026-11-15: the first live desk run was SILENT for its whole length. Microsoft's
+# endpoint answered every edge_tts request with HTTP 403 (edge-tts 7.2.8 was out
+# of date), each segment was "skipped (unsynthesisable)", and the turn carried on
+# as if it had been spoken. A voice assistant with no voice must not be a log
+# line. When the cloud voice fails, the same sentence is synthesised by the
+# Windows speech engine (SAPI) — worse voice, but audible — and the reason is
+# printed once per outage, loudly.
+_SAPI_RATE_HZ = 22050
+_offline_warned = False
+_offline_lock = threading.Lock()
+
+
+def _sapi_wav(text: str) -> bytes:
+    """Windows SAPI → WAV bytes, in memory. Raises if SAPI is unavailable."""
+    import wave
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    try:
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+        stream = win32com.client.Dispatch("SAPI.SpMemoryStream")
+        fmt = win32com.client.Dispatch("SAPI.SpAudioFormat")
+        fmt.Type = 22                                # SAFT22kHz16BitMono
+        stream.Format = fmt
+        try:                                         # a British voice if one is installed
+            voices = voice.GetVoices()
+            for i in range(voices.Count):
+                desc = voices.Item(i).GetDescription()
+                if "Great Britain" in desc or "United Kingdom" in desc or "George" in desc:
+                    voice.Voice = voices.Item(i)
+                    break
+        except Exception:  # noqa: BLE001 -- the default voice is fine
+            pass
+        voice.AudioOutputStream = stream
+        voice.Speak(text, 0)
+        pcm = bytes(stream.GetData())
+    finally:
+        pythoncom.CoUninitialize()
+    if not pcm:
+        raise RuntimeError("SAPI returned no audio")
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(_SAPI_RATE_HZ)
+        w.writeframes(pcm)
+    return out.getvalue()
+
+
+def _offline_wav(text: str) -> bytes:
+    with _offline_lock:                              # one SAPI synthesis at a time
+        return _sapi_wav(text)
+
+
+def _note_offline_voice(err: Exception) -> None:
+    global _offline_warned
+    if _offline_warned:
+        return
+    _offline_warned = True
+    print(f"[SPEAKER] ❌ CLOUD VOICE UNAVAILABLE ({type(err).__name__}: {str(err)[:90]}). "
+          f"Speaking with the offline Windows voice instead. If this is HTTP 403, "
+          f"edge-tts is out of date: venv\\Scripts\\python.exe -m pip install -U edge-tts",
+          flush=True)
+    _slog.warn("cloud voice unavailable; offline voice in use",
+               err=f"{type(err).__name__}: {str(err)[:200]}")
+
+
+def _note_cloud_voice_ok() -> None:
+    global _offline_warned
+    if _offline_warned:
+        _offline_warned = False
+        print("[SPEAKER] ✅ Cloud voice is answering again.", flush=True)
+
+
 async def _synth_clip(text: str, pitch: str, rate: str) -> _Clip:
-    mp3 = await _synth_mp3(text, pitch, rate)
-    pcm = await asyncio.to_thread(_decode_pcm16k, mp3)
-    dur = (len(pcm) / 16000.0) if pcm is not None else (len(mp3) / _MP3_BYTES_PER_S)
-    return _Clip(mp3, pcm, max(dur, 0.001))
+    fmt = "mp3"
+    try:
+        audio = await _synth_mp3(text, pitch, rate)
+        _note_cloud_voice_ok()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        # Raises too when there is no offline voice either; the caller then
+        # reports the segment as skipped, as before.
+        audio = await asyncio.to_thread(_offline_wav, text)
+        fmt = "wav"
+        _note_offline_voice(e)
+    pcm = await asyncio.to_thread(_decode_pcm16k, audio)
+    if pcm is not None:
+        dur = len(pcm) / 16000.0
+    elif fmt == "wav":
+        dur = len(audio) / (_SAPI_RATE_HZ * 2.0)
+    else:
+        dur = len(audio) / _MP3_BYTES_PER_S
+    return _Clip(audio, pcm, max(dur, 0.001), fmt)
 
 
 def _mark_first_audio(u: "_Utterance", t: float) -> None:

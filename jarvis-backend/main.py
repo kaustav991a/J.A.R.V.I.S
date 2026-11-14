@@ -81,6 +81,16 @@ from socket_manager import register_client, unregister_client, send_ui_update, s
 from socket_manager import send_to_client, schedule_to_client
 from modules import ws_commands as _ws_commands  # --- WP-1.5: hud.command intake ---
 
+
+def _chime(name: str) -> None:
+    """Play one HUD sound effect. Never raises: a missing sound is not a fault."""
+    try:
+        from modules.sfx_manager import play_sfx
+        play_sfx(name)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # --- Global Session Tracker ---
 active_user = "KAUSTAV"
 SYSTEM_ONLINE = False
@@ -3782,6 +3792,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 await speaker.speak_text(welcome_msg)
                 
                 await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                _chime("boot")
                 await asyncio.sleep(1.0)
                 briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
                 await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
@@ -3797,6 +3808,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 await asyncio.to_thread(memory.remember_fact, "Family", "Kinshuk is your brother. Level 2 Access.")
                 
                 await safe_send({"status": "booting", "message": "[SYSTEM] ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                _chime("boot")
                 await asyncio.sleep(1.0)
                 await safe_send({"status": "waking", "message": "UI UNLOCKED.", "user": active_user})
                 
@@ -3916,6 +3928,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                     await speaker.speak_text(welcome_msg)
                     
                     await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                    _chime("boot")
                     await asyncio.sleep(1.0)
                     briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
                     await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
@@ -3986,6 +3999,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             await asyncio.to_thread(memory.remember_fact, "Family", "Kinshuk is your brother. Level 2 Access.")
                             
                             await safe_send({"status": "booting", "message": "[SYSTEM] ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                            _chime("boot")
                             await asyncio.sleep(1.0)
                             await safe_send({"status": "waking", "message": "UI UNLOCKED.", "user": active_user})
                         else:

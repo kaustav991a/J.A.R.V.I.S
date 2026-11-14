@@ -577,6 +577,60 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### His first live desk run: silent, no HUD, "Booting" for a minute — what the log said (2026-11-15)
+
+Run `desk-20261115-022232.log`. Five complaints; the log gave one cause each.
+
+| He saw | The log / code said | Fix |
+|---|---|---|
+| **Zero speech, every turn** | 34 × `[SPEAKER WARNING] TTS synthesis failed ... 403 ... speech.platform.bing.com`, then `Segment skipped (unsynthesisable)`. `edge-tts` 7.2.8 was refused by Microsoft. Not pygame, not the mixer, not a silent `except`. | `edge-tts` 7.3.1 (pinned). **And a voice that cannot go silent:** when the cloud voice fails the sentence is spoken by Windows SAPI, with one loud line naming the cause. |
+| **"Wake up" did nothing** | It worked. `[KWS] wake phrase="wake up"` → `[VISION] MATCH: KAUSTAV` → greeting and briefing written. All of it unspoken, and drawn on a window that did not exist. | Same two fixes as the rows above and below. |
+| **No full HUD, ever** | `electron/main.js` created the notch and the sidecar and nothing else. The full HUD was only a browser route. | A real HUD window, opened at start, maximised. Notch has an expand button; a login (`booting`/`waking`/`auth_face_scanning`) brings the HUD forward. |
+| **Notch stuck on "Booting" 1–2 min** | `status: booting` is sent on ACCESS GRANTED and holds while the briefing is written. That call waited out **four `DeadlineExceeded` in a row**, one per Gemini key. Nothing to do with the backend starting. | A timeout no longer rotates keys (one wait, not four). The label is now `PREPARING BRIEFING…`. The notch reads the current state from `sys.hello`. |
+| **Flat sound effects** | Five April WAVs: bare tones, 0.5–4.4 s long, two clipping at full scale. The KWS wake path played no chime at all. | `tools/gen_sfx.py`: eight layered sounds, 0.26–2.6 s, peaks −6 to −12 dBFS. Wake chimes on the KWS path; `boot` plays on ACCESS GRANTED. |
+
+**Voice:** `en-GB-RyanNeural`, default register pitch `-2Hz`, rate `+4%`.
+**DevTools are opt-in** (`JARVIS_DEVTOOLS=1`); they used to open two 800×600
+windows over everything on every dev start.
+
+**Measured on the real output device** (`tools/audio_check.py` reads the Windows
+peak meter of the default output while the real `speaker` and `sfx_manager`
+play; device `Headphones (2- FINGERS StereoCu…)`, master 50 %, idle peak 0.0000):
+
+| Check | Peak | Audible |
+|---|---|---|
+| `speaker.speak_text("Systems online, Sir.")` | 0.54 | 1.4 s |
+| `speaker.speak_stream(...)` | 0.64 | 2.5 s |
+| Offline voice, cloud voice forced to fail | 0.94 | 3.1 s |
+| All eight SFX | 0.25 – 0.50 | each |
+
+**Then the whole thing, live, `-Dev`:** three windows on screen — HUD
+1936×1048 maximised, notch, sidecar. He said "wake up" himself during the run:
+face matched, greeting and briefing **spoken** (`speech.start` →
+`speech.sentence` ×3 on `/ws`, speaker meter audible 7.9 s of 80 s, zero
+`SPEAKER WARNING`). "stop" and "enough" interrupted him; "hey jarvis" got
+"Yes, sir?".
+
+**Still wrong, not fixed:**
+- **Gemini is overloaded right now**: `503 This model is currently experiencing
+  high demand` on `gemini-flash-latest`, even for a one-word prompt. It is the
+  first cloud leg, so the briefing still waited **35 s** on it before Groq
+  answered, and it will again every time the 180 s breaker closes. Until Google
+  recovers: `JARVIS_CLOUD_ORDER=groq,gemini,openrouter,nvidia` in `.env`. His
+  call — Gemini-first was his decision.
+- **"stop" and "enough" may have been his own voice coming back through the
+  speaker.** The briefing was cut 9.6 s in by a single-word `stop`. I cannot
+  tell from the log whether he said it. If he did not, barge-in is firing on
+  JARVIS's own speech.
+- **The meter cannot hear the room.** It proves samples reached the default
+  output device, not that an amplifier is on.
+- The default output device is a **headphone** endpoint. If he expects the
+  desk speakers, Windows is not pointed at them.
+- The HUD window's layout, the face overlay on it, and the notch button were
+  never looked at by a person. Window presence and size were read from Win32.
+- Google token is still dead (`invalid_grant`); the briefing now says so aloud.
+- The scan-fails-in-a-dim-room path was not exercised: his face matched.
+
 ### The launcher shut JARVIS down seconds after booting it — fixed, run live (2026-11-15)
 
 His first `.\start_jarvis.ps1 -Dev -WithOllama` printed "JARVIS is running" and

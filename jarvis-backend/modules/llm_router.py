@@ -698,6 +698,15 @@ def _is_quota_error(err: Exception) -> bool:
     return name == "ResourceExhausted" or "429" in text or "quota" in text
 
 
+def _is_deadline_error(err: Exception) -> bool:
+    """True when the call ran out of time rather than being refused."""
+    text = str(err).lower()
+    return (type(err).__name__ in ("DeadlineExceeded", "Timeout", "ReadTimeout",
+                                   "ConnectTimeout", "TimeoutError")
+            or "deadline exceeded" in text or "deadline expired" in text
+            or text.startswith("504"))
+
+
 def _is_dead_key_error(err: Exception) -> bool:
     """True when the provider rejected the CREDENTIAL, not the request."""
     text = str(err).lower()
@@ -775,6 +784,16 @@ def _run_with_gemini_rotation(fn):
                 continue
             if _is_quota_error(e):
                 quota_failures += 1
+            if _is_deadline_error(e):
+                # 2026-11-15, first live desk run: the boot briefing waited out
+                # FOUR consecutive DeadlineExceeded, one per key, and the HUD sat
+                # on "BOOTING" for over a minute. A deadline is the request or
+                # the service being slow; the keys share one project, so the
+                # next key waits out the same deadline. Escalate after the first.
+                print(f"[ROUTER] Gemini key #{idx + 1}/{len(keys)} timed out "
+                      f"({type(e).__name__}) — a timeout is not a key problem, "
+                      f"not rotating.", flush=True)
+                raise
             print(f"[ROUTER] Gemini key #{idx + 1}/{len(keys)} failed "
                   f"({type(e).__name__}) — rotating.", flush=True)
 

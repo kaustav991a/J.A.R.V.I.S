@@ -122,6 +122,26 @@ check("bat forwards %*",
 js = read(MAIN_JS)
 check("main.js waits on /health and has a splash",
       lambda: "/health" in js and "splash" in js.lower())
+# 2026-11-15: the shell only ever made the notch and the sidecar, so on the desk
+# the full HUD was never on screen at all.
+check("main.js creates the full HUD window at startup, on the default route",
+      lambda: "function createHudWindow()" in js and "loadRoute(hudWindow, '')" in js
+      and re.search(r"createAllWindows = \(\) => \{\s*createHudWindow\(\);\s*"
+                    r"createNotchWindow\(\);\s*createSidecarWindow\(\);", js)
+      and js.count("createAllWindows();") >= 3)
+check("main.js exposes hud:show and hud:toggle, and the preload forwards both",
+      lambda: "ipcMain.on('hud:show'" in js and "ipcMain.on('hud:toggle'" in js
+      and "ipcRenderer.send('hud:show')" in read(MAIN_JS.parent / "preload.js")
+      and "ipcRenderer.send('hud:toggle')" in read(MAIN_JS.parent / "preload.js"))
+notch = read(ROOT / "jarvis-frontend" / "src" / "NotchView.jsx")
+check("the notch has an expand button and opens the HUD when a login starts",
+      lambda: "window.jarvisAPI.toggleHud()" in notch and "window.jarvisAPI?.showHud?.()" in notch
+      and "'booting', 'waking'" in notch)
+check("the notch reads the current state out of sys.hello",
+      lambda: "data.ev === 'sys.hello'" in notch and "snap['voice.state']" in notch)
+check("the notch button is clickable, not part of the drag region",
+      lambda: re.search(r"\.notch-expand \{[^}]*-webkit-app-region: no-drag",
+                        read(ROOT / "jarvis-frontend" / "src" / "NotchView.scss")))
 check("main.js keeps contextIsolation",
       lambda: "contextIsolation: true" in js and "nodeIntegration: false" in js)
 

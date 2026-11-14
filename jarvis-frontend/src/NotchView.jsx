@@ -34,12 +34,30 @@ export default function NotchView() {
         return;
       }
 
+      // sys.hello is the first frame on every connection and carries the
+      // CURRENT voice state inside its snapshot, not as a top-level `status`.
+      // Without this the pill showed whatever it last heard — a notch opened
+      // mid-login sat on a stale label until the next state change.
+      if (data.ev === 'sys.hello') {
+        const snap = (data.p && data.p.snapshot) || {};
+        const vs = snap['voice.state'];
+        data = vs && typeof vs.status === 'string' ? { status: vs.status } : { status: 'online' };
+      }
+
       // Mirror the status lifecycle from the main App so the orb animates.
       if (data.status) {
         setStatus(data.status);
 
+        // A login is starting or has just succeeded: put the full HUD on screen,
+        // where the face scan and the boot sequence are actually drawn.
+        if (['booting', 'waking', 'auth_face_scanning'].includes(data.status)) {
+          window.jarvisAPI?.showHud?.();
+        }
+
         const labels = {
-          booting:       'BOOTING',
+          // "booting" is sent on ACCESS GRANTED and holds while the briefing is
+          // being written, which is a model call — not the backend starting up.
+          booting:       'PREPARING BRIEFING…',
           waking:        'WAKING',
           online:        'ONLINE',
           listening:     'LISTENING…',
@@ -90,6 +108,22 @@ export default function NotchView() {
           <TypewriterText text={statusLabel} speed={20} />
         </span>
       </div>
+
+      {/* Only inside the Electron shell: in a browser tab the full HUD is the page. */}
+      {typeof window !== 'undefined' && window.jarvisAPI?.toggleHud && (
+        <button
+          type="button"
+          className="notch-expand"
+          title="Show or hide the full HUD"
+          aria-label="Show or hide the full HUD"
+          onClick={() => window.jarvisAPI.toggleHud()}
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+            <path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4" fill="none"
+                  stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
+      )}
     </div>
   );
 }

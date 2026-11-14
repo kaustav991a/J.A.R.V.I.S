@@ -436,6 +436,59 @@ def test_every_local_request_pins_the_context_and_the_keep_alive():
         llm_router.requests, llm_router.LOCAL_NUM_CTX, llm_router.LOCAL_KEEP_ALIVE = saved
 
 
+def test_a_gemini_timeout_does_not_walk_every_key():
+    """2026-11-15: the boot briefing waited out four DeadlineExceeded in a row,
+    one per key, while the HUD sat on BOOTING. A timeout is not a key problem."""
+    class DeadlineExceeded(Exception):
+        pass
+
+    class ResourceExhausted(Exception):
+        pass
+
+    saved = (llm_router._gemini_keys, llm_router._import_genai, llm_router._gemini_key_idx,
+             set(llm_router._gemini_dead_keys), llm_router._gemini_cooldown_until)
+    llm_router._gemini_keys = lambda: ["k1", "k2", "k3", "k4"]
+    llm_router._import_genai = lambda: types.SimpleNamespace(configure=lambda api_key=None: None)
+    llm_router._gemini_dead_keys.clear()
+    llm_router._gemini_cooldown_until = 0.0
+    calls = []
+
+    def slow(genai):
+        calls.append(1)
+        raise DeadlineExceeded("504 Deadline expired before operation could complete.")
+
+    def limited(genai):
+        calls.append(1)
+        raise ResourceExhausted("429 quota")
+
+    import contextlib
+    import io as _io
+    try:
+        with contextlib.redirect_stdout(_io.StringIO()):
+            try:
+                llm_router._run_with_gemini_rotation(slow)
+                raised = None
+            except Exception as e:  # noqa: BLE001
+                raised = type(e).__name__
+        check(raised == "DeadlineExceeded" and len(calls) == 1,
+              f"a deadline is raised after ONE key, got {len(calls)} call(s), {raised}")
+        calls.clear()
+        with contextlib.redirect_stdout(_io.StringIO()):
+            try:
+                llm_router._run_with_gemini_rotation(limited)
+            except Exception:  # noqa: BLE001
+                pass
+        check(len(calls) == 4, f"a quota error still rotates through every key, got {len(calls)}")
+        check(llm_router._is_deadline_error(TimeoutError("x"))
+              and not llm_router._is_deadline_error(ResourceExhausted("429 quota")),
+              "only timeouts count as deadline errors")
+    finally:
+        (llm_router._gemini_keys, llm_router._import_genai, llm_router._gemini_key_idx,
+         dead, llm_router._gemini_cooldown_until) = saved
+        llm_router._gemini_dead_keys.clear()
+        llm_router._gemini_dead_keys.update(dead)
+
+
 def test_a_llava_model_is_still_local_only():
     """Regression guard: the vision pin must survive the reorder — there is no
     cloud llava, so a cloud-first chain must not capture it."""
@@ -453,6 +506,7 @@ TESTS = [test_empty_200_nonstream_raises, test_whitespace_200_nonstream_raises,
          test_duplicates_are_collapsed_order_preserved,
          test_cloud_first_puts_the_chain_ahead_of_local,
          test_a_llava_model_is_still_local_only,
+         test_a_gemini_timeout_does_not_walk_every_key,
          test_hybrid_sends_a_light_turn_local_first,
          test_hybrid_escalates_heavy_requests_to_the_cloud,
          test_hybrid_never_sends_a_prompt_that_does_not_fit_locally,

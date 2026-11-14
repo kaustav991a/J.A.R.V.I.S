@@ -6,12 +6,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const isDev = !app.isPackaged;
+// DevTools are opt-in (JARVIS_DEVTOOLS=1). They used to open for the notch and
+// the sidecar on every dev start: two 800x600 windows on top of the HUD.
+const WANT_DEVTOOLS = isDev && process.env.JARVIS_DEVTOOLS === '1';
 
 // The backend the HUD talks to, and — in a packaged build — the backend that
 // SERVES the HUD. Overridable for a non-default port.
 const API_ORIGIN = process.env.JARVIS_API_ORIGIN || 'http://127.0.0.1:8000';
 
 // ── Window references ─────────────────────────────────────────────────────
+let hudWindow = null;
 let notchWindow = null;
 let sidecarWindow = null;
 
@@ -132,6 +136,65 @@ function closeSplash() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 0.5 THE FULL HUD — the whole dashboard, in an ordinary maximised window
+// ═══════════════════════════════════════════════════════════════════════════
+// Until 2026-11-15 the shell created ONLY the notch and the sidecar. The full
+// HUD (the default hash route) existed solely in a browser tab, so on the desk
+// it was never on screen: the face-login overlay, the boot sequence and every
+// widget had nowhere to appear. It is a normal framed window on purpose — it
+// can be minimised, restored and closed like anything else, and it has a
+// taskbar entry. The notch stays on top of it; the sidecar sits behind it and
+// is what remains when the HUD is minimised.
+function createHudWindow() {
+  if (hudWindow && !hudWindow.isDestroyed()) return hudWindow;
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize;
+
+  hudWindow = new BrowserWindow({
+    width: Math.min(1600, width),
+    height: Math.min(900, height),
+    title: 'J.A.R.V.I.S.',
+    backgroundColor: '#02060b',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: PRELOAD,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+    icon: ICON,
+    show: false,
+  });
+
+  hudWindow.once('ready-to-show', () => {
+    hudWindow.maximize();
+    hudWindow.show();
+  });
+  hudWindow.on('page-title-updated', (event) => event.preventDefault());
+
+  loadRoute(hudWindow, '');
+  hudWindow.on('closed', () => { hudWindow = null; });
+  return hudWindow;
+}
+
+/** Bring the full HUD to the front, creating it if it was closed. */
+function showHud() {
+  const win = createHudWindow();
+  if (win.isMinimized()) win.restore();
+  if (win.isVisible()) win.focus();
+  // a window still loading shows itself from ready-to-show
+}
+
+/** The notch's expand button: front the HUD, or tuck it away if it is in front. */
+function toggleHud() {
+  if (hudWindow && !hudWindow.isDestroyed() && hudWindow.isVisible()
+      && !hudWindow.isMinimized() && hudWindow.isFocused()) {
+    hudWindow.minimize();
+    return;
+  }
+  showHud();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 1. THE NOTCH — small pill, top-center, always on top
 // ═══════════════════════════════════════════════════════════════════════════
 function createNotchWindow() {
@@ -164,7 +227,7 @@ function createNotchWindow() {
 
   notchWindow.once('ready-to-show', () => {
     notchWindow.show();
-    if (isDev) notchWindow.webContents.openDevTools({ mode: 'detach' });
+    if (WANT_DEVTOOLS) notchWindow.webContents.openDevTools({ mode: 'detach' });
   });
 
   loadRoute(notchWindow, 'notch');
@@ -205,7 +268,7 @@ function createSidecarWindow() {
 
   sidecarWindow.once('ready-to-show', () => {
     sidecarWindow.show();
-    if (isDev) sidecarWindow.webContents.openDevTools({ mode: 'detach' });
+    if (WANT_DEVTOOLS) sidecarWindow.webContents.openDevTools({ mode: 'detach' });
   });
 
   loadRoute(sidecarWindow, 'sidecar');
@@ -234,10 +297,16 @@ ipcMain.on('window:close', (event) => {
   windowFromEvent(event)?.close();
 });
 
+// The full HUD, from any window: the notch's expand button, and the notch
+// itself the moment a login starts.
+ipcMain.on('hud:show', () => showHud());
+ipcMain.on('hud:toggle', () => toggleHud());
+
 // Cross-window relay: one window can send a message to the other.
 // Usage from renderer: jarvisAPI.sendToOther('event-name', payload)
 ipcMain.on('ipc:relay', (event, channel, ...args) => {
   const sender = windowFromEvent(event);
+  // Notch <-> sidecar as before; the full HUD's messages go to the notch.
   const target = sender === notchWindow ? sidecarWindow : notchWindow;
   if (target && !target.isDestroyed()) {
     target.webContents.send(channel, ...args);
@@ -310,7 +379,15 @@ if (!app.requestSingleInstanceLock()) {
     for (const win of [notchWindow, sidecarWindow]) {
       if (win && !win.isDestroyed()) { win.show(); win.focus(); }
     }
+    showHud();
   });
+
+  // The HUD first so it is underneath; the notch is always-on-top regardless.
+  const createAllWindows = () => {
+    createHudWindow();
+    createNotchWindow();
+    createSidecarWindow();
+  };
 
   app.whenReady().then(async () => {
     // A packaged build is served BY the backend, so there is nothing to show
@@ -320,15 +397,13 @@ if (!app.requestSingleInstanceLock()) {
     // Dev is unchanged: the page comes from Vite, not from the backend, so a
     // frontend-only session (mock WebSocket) must open without waiting for one.
     if (isDev || await waitForBackend({ attempts: 6, delayMs: 300 })) {
-      createNotchWindow();
-      createSidecarWindow();
+      createAllWindows();
       return;
     }
     createSplashWindow();
     const up = await waitForBackendBackoff();
     if (!up) return;                      // splash was closed by the user
-    createNotchWindow();
-    createSidecarWindow();                // real windows first, so closing the
+    createAllWindows();                   // real windows first, so closing the
     closeSplash();                        // splash never trips window-all-closed
   });
 
@@ -337,9 +412,6 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createNotchWindow();
-      createSidecarWindow();
-    }
+    if (BrowserWindow.getAllWindows().length === 0) createAllWindows();
   });
 }

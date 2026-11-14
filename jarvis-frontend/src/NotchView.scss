@@ -166,3 +166,34 @@
     color: rgba(160, 120, 255, 0.85);
   }
 }
+
+/* ── Expand button: opens / tucks away the full HUD window ───────────────── */
+.notch-expand {
+  position: relative;
+  z-index: 2;                       /* above .notch-drag, or the click is a drag */
+  -webkit-app-region: no-drag;
+  flex: 0 0 auto;
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: rgba(0, 255, 204, 0.75);
+  background: rgba(0, 255, 204, 0.06);
+  border: 1px solid rgba(0, 255, 204, 0.22);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+
+  &:hover {
+    color: #fff;
+    background: rgba(0, 255, 204, 0.18);
+    border-color: rgba(0, 255, 204, 0.6);
+  }
+
+  &:focus-visible {
+    outline: 2px solid rgba(0, 255, 204, 0.8);
+    outline-offset: 2px;
+  }
+}
