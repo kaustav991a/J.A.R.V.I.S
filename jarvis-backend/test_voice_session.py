@@ -382,7 +382,7 @@ def _main_pins():
     check("_claim_voice_loop" not in ep and "_ws_reader(" in ep and "build_hello(" in ep
           and "replay_state" in ep, "session mode endpoint: accept, register, hello, state replay, reader")
     check("get_settings().jarvis_stream_turn" in loop
-          and "await _stream_voice_turn(command_text, active_user, safe_send)" in loop
+          and "await _stream_voice_turn(" in loop and "command_text, active_user, safe_send" in loop
           and '{"mode": "fallback"}' in loop,
           "jarvis_stream_turn False -> one-shot process_command path (fallback mode)")
     check("before_listen" in loop and "await before_listen()" in loop,

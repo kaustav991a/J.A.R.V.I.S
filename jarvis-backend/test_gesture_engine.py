@@ -9,6 +9,8 @@ thumb+middle right-click RETIRED, relative trackpad move_delta with an
 acceleration curve, and back-of-hand CLUTCH (freeze + reposition, no jump).
 """
 
+import modules.utf8_stdout  # noqa: F401
+
 from modules.gesture_camera import decorate_url
 from modules.gesture_engine import GestureConfig, GestureEngine, OneEuroFilter
 from modules.gesture_pointer import (
@@ -94,6 +96,16 @@ class Sim:
         return out
 
 
+CMD_INTENTS = ("stop", "swipe_left", "swipe_right", "swipe_up", "swipe_down",
+               "dismiss", "summon")
+
+
+def ptr(out):
+    """Pointer-level intents only: WP-3.3 command intents are asserted separately
+    (palm-stop is legitimately available before control is engaged)."""
+    return [i for i in out if i[0] not in CMD_INTENTS]
+
+
 def engaged_sim():
     sim = Sim()
     assert sim.feed(INDEX_UP, 35) == [("engaged",)]
@@ -121,7 +133,7 @@ def test_brief_index_does_not_start():
 
 def test_palm_or_fist_never_starts():
     sim = Sim()
-    out = sim.feed(PALM, 60) + sim.feed(FIST, 60) + sim.feed(PALM_BACK, 60)
+    out = ptr(sim.feed(PALM, 60) + sim.feed(FIST, 60) + sim.feed(PALM_BACK, 60))
     assert out == []
     assert not sim.e.engaged
 
@@ -132,7 +144,7 @@ def test_waving_hand_never_starts():
     for _ in range(12):  # open/close chatter, nothing held for a second
         out += sim.feed(PALM, 5)
         out += sim.feed(FIST, 5)
-    assert out == []
+    assert ptr(out) == []
 
 
 def test_back_hand_hold_stops_control():
@@ -168,7 +180,7 @@ def test_back_palm_freezes_cursor_while_arming():
 
 def test_no_move_or_click_before_start():
     sim = Sim()
-    out = sim.feed(PALM, 20) + sim.feed(pinched(), 6) + sim.feed(FIST, 6)
+    out = ptr(sim.feed(PALM, 20) + sim.feed(pinched(), 6) + sim.feed(FIST, 6))
     assert out == []
 
 
@@ -855,6 +867,324 @@ def test_precision_leaves_target_unbiased_absolute():
     on, off = endpos(True), endpos(False)
     assert on is not None and off is not None
     assert abs(on - off) < 0.01, f"precision must not bias the target (on={on}, off={off})"
+
+
+# ------------------------------------------------------------------ #
+# WP-3.3 command gestures: palm-stop, swipe, dismiss, summon
+# ------------------------------------------------------------------ #
+
+import math
+
+SWIPES = ("swipe_left", "swipe_right", "swipe_up", "swipe_down")
+
+
+def cmds(out, names=CMD_INTENTS):
+    return [i[0] for i in out if i[0] in names]
+
+
+def stroke(sim, dx=0.0, dy=0.0, frames=6, base=(0.0, 0.0)):
+    """A clean open-palm stroke of (dx, dy) over `frames` frames."""
+    out = []
+    for k in range(1, frames + 1):
+        f = k / frames
+        out += sim.feed(palm_at(base[0] + dx * f, base[1] + dy * f), 1)
+    return out
+
+
+def test_palm_stop_needs_full_hold():
+    sim = Sim()
+    out = sim.feed(PALM, 10)                 # 0.30 s: not yet
+    assert cmds(out) == [], out
+    out = sim.feed(PALM, 3)                  # past 0.35 s
+    assert cmds(out) == ["stop"], out
+    assert not sim.e.engaged
+    assert cmds(sim.feed(PALM, 90)) == []    # fires ONCE for a long hold
+
+
+def test_palm_stop_fires_when_engaged_too():
+    sim = engaged_sim()
+    out = sim.feed(PALM, 20)
+    assert cmds(out).count("stop") == 1, out
+
+
+def test_palm_stop_refires_after_hand_drops():
+    sim = Sim()
+    assert cmds(sim.feed(PALM, 14)) == ["stop"]
+    sim.feed(FIST, 6)
+    assert cmds(sim.feed(PALM, 14)).count("stop") == 1
+
+
+def test_moving_palm_does_not_stop():
+    sim = Sim()
+    out = []
+    for _ in range(60):                      # 0.2 frame-widths / s, steady drift
+        out += sim.feed(palm_at(0.2 * sim.t), 1)
+    assert "stop" not in cmds(out), out
+
+
+def test_back_of_hand_never_stops():
+    assert cmds(Sim().feed(PALM_BACK, 40)) == []
+
+
+def test_palm_stop_without_thumb_out_is_not_five_fingers():
+    lm = make_hand()
+    lm[4] = (lm[5][0] + 0.005, lm[5][1], 0.0)    # thumb tucked on the index knuckle
+    assert "stop" not in cmds(Sim().feed(lm, 40))
+
+
+def test_swipes_fire_once_each_direction():
+    for name, dx, dy in (("swipe_right", 0.4, 0.0), ("swipe_left", -0.4, 0.0),
+                         ("swipe_down", 0.0, 0.4), ("swipe_up", 0.0, -0.4)):
+        sim = Sim()
+        sim.feed(PALM, 20)
+        out = stroke(sim, dx, dy) + sim.feed(palm_at(dx, dy), 20)
+        assert cmds(out, SWIPES) == [name], (name, out)
+
+
+def test_short_or_slow_travel_is_not_a_swipe():
+    sim = Sim()
+    sim.feed(PALM, 20)
+    out = stroke(sim, 0.15, 0.0)                                  # under 0.25
+    out += stroke(sim, 0.4, 0.0, frames=40, base=(0.15, 0.0))     # 0.4 but over 1.3 s
+    assert cmds(out, SWIPES) == [], out
+
+
+def test_waving_hand_fires_no_swipe():
+    sim = Sim()
+    sim.feed(PALM, 20)
+    out = []
+    for _ in range(120):
+        out += sim.feed(palm_at(0.15 * math.sin(2 * math.pi * 3.0 * sim.t)), 1)
+    assert cmds(out, SWIPES) == [], out
+
+
+def test_swipe_refractory_holds_800ms():
+    cfg = GestureConfig(swipe_preroll_s=0.0)             # isolate the refractory
+    sim = Sim(GestureEngine(cfg))
+    sim.feed(PALM, 20)
+    out = stroke(sim, 0.4)
+    assert cmds(out, SWIPES) == ["swipe_right"], out
+    sim.feed(palm_at(0.4), 4)
+    out = stroke(sim, -0.4, base=(0.4, 0.0))             # ~0.37 s later: refractory
+    assert cmds(out, SWIPES) == [], out
+    sim.feed(palm_at(0.0), 60)
+    out = stroke(sim, 0.4)                               # long after
+    assert cmds(out, SWIPES) == ["swipe_right"], out
+
+
+def test_thresholds_overridable():
+    sim = Sim(GestureEngine(GestureConfig(swipe_dist=0.1)))
+    sim.feed(PALM, 20)
+    out = stroke(sim, 0.15)
+    assert cmds(out, SWIPES) == ["swipe_right"], out
+    sim = Sim(GestureEngine(GestureConfig(palm_stop_hold_s=1.0)))
+    assert "stop" not in cmds(sim.feed(PALM, 20))
+    assert "stop" in cmds(sim.feed(PALM, 20))
+
+
+def test_swipe_not_while_engaged():
+    sim = engaged_sim()
+    sim.feed(PALM, 20)
+    out = stroke(sim, 0.4)
+    assert cmds(out, SWIPES) == [], out
+
+
+def test_dismiss_and_summon_fire_once():
+    sim = Sim()
+    out = sim.feed(PALM, 10)
+    out += sim.feed(FIST, 12)
+    assert cmds(out, ("dismiss", "summon")) == ["dismiss"], out
+    out = sim.feed(PALM, 12)
+    assert cmds(out, ("dismiss", "summon")) == ["summon"], out
+    assert cmds(sim.feed(PALM, 30) + sim.feed(FIST, 1), ("summon",)) == []
+
+
+def test_fist_without_prior_palm_is_not_dismiss():
+    sim = Sim()
+    out = sim.feed(FIST, 30)
+    assert cmds(out, ("dismiss", "summon")) == [], out
+
+
+def test_nothing_fires_during_a_drag():
+    sim = engaged_sim()
+    sim.feed(PALM, 5)
+    out = sim.feed(FIST, 6)
+    assert ("drag_start",) in out and sim.e._dragging
+    for k in range(1, 10):
+        out += sim.feed(make_hand(ext=(), shift=(0.05 * k, 0.0)), 1)
+    out += sim.feed(make_hand(ext=(), shift=(0.45, 0.0)), 40)
+    assert cmds(out) == [], out
+
+
+def test_pinch_hold_blocks_commands():
+    sim = Sim()
+    sim.feed(PALM, 20)
+    out = sim.feed(make_hand(pinch=("left", 0.1)), 30)   # all fingers out but pinching
+    assert cmds(out) == [], out
+
+
+def test_command_config_defaults_and_calibration_roundtrip():
+    import os
+    import tempfile
+    from modules import gesture_calibration as gc
+    d = GestureConfig()
+    assert (d.palm_stop_hold_s, d.palm_stop_max_speed) == (0.35, 0.05)
+    assert (d.swipe_dist, d.swipe_window_s, d.swipe_refractory_s) == (0.25, 0.3, 0.8)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = os.path.join(tmp, "cal.json")
+        old = os.environ.get("JARVIS_GESTURE_CALIBRATION")
+        os.environ["JARVIS_GESTURE_CALIBRATION"] = p
+        try:
+            assert GestureConfig.from_env().swipe_dist == 0.25        # absent -> default
+            assert gc.save({"swipe_dist": 0.4, "sensitivity": 2.0})
+            c = GestureConfig.from_env()
+            assert c.swipe_dist == 0.4 and c.sensitivity == 2.0
+        finally:
+            if old is None:
+                os.environ.pop("JARVIS_GESTURE_CALIBRATION", None)
+            else:
+                os.environ["JARVIS_GESTURE_CALIBRATION"] = old
+
+
+# ------------------------------------------------------------------ #
+# WP-3.3 daemon level: owner gate, SAFETY stop, 30 Hz cursor, hud target
+# ------------------------------------------------------------------ #
+
+class _FakePointer:
+    def __init__(self):
+        self.executed = []
+        self.released = 0
+
+    def execute(self, intents):
+        self.executed.append(list(intents))
+
+    def release_all(self):
+        self.released += 1
+
+
+class _FakeStranger:
+    confirmed = False
+
+
+class _Settings:
+    def __init__(self, target):
+        self.jarvis_gesture_target = target
+
+
+def _daemon():
+    import modules.config as cfgmod
+    import gesture_daemon as gd
+    events = []
+    d = gd.GestureDaemon(emit=events.append)
+    d._target_cache = (-1e9, "os")
+    return d, events, cfgmod, gd
+
+
+def _with_target(cfgmod, target, fn):
+    real = cfgmod.get_settings
+    cfgmod.get_settings = lambda: _Settings(target)
+    try:
+        return fn()
+    finally:
+        cfgmod.get_settings = real
+
+
+def test_daemon_stop_is_safety_priority_and_owner_gated():
+    d, events, cfgmod, gd = _daemon()
+    eng = GestureEngine()
+    ptr_ = _FakePointer()
+
+    def run():
+        out, denied = d._handle_intents(eng, ptr_, _FakeStranger(), None, PALM,
+                                        [("stop",)], True, "Right", 0.0)
+        assert out == [("stop",)] and not denied
+        out, denied = d._handle_intents(eng, ptr_, _FakeStranger(), None, PALM,
+                                        [("stop",), ("swipe_left",)], False, "Right", 1.0)
+        assert out == [] and denied
+    _with_target(cfgmod, "os", run)
+    intent_evs = [e for e in events if e["ev"] == gd.EV_GESTURE_INTENT]
+    assert len(intent_evs) == 1, events          # the non-owner hand published nothing
+    assert intent_evs[0]["p"]["intent"] == "stop" and intent_evs[0]["pri"] == 0
+
+
+def test_daemon_command_intents_published_in_os_target_pointer_unchanged():
+    d, events, cfgmod, gd = _daemon()
+    ptr_ = _FakePointer()
+    _with_target(cfgmod, "os", lambda: d._handle_intents(
+        GestureEngine(), ptr_, _FakeStranger(), None, PALM,
+        [("click",), ("swipe_right",)], True, "Right", 0.0))
+    names = [e["p"]["intent"] for e in events if e["ev"] == gd.EV_GESTURE_INTENT]
+    assert names == ["swipe_right"], names       # pointer intents are not published in os mode
+    assert ptr_.executed == [[("click",), ("swipe_right",)]]
+
+
+def test_daemon_hud_target_skips_pointer_but_publishes():
+    d, events, cfgmod, gd = _daemon()
+    ptr_ = _FakePointer()
+    _with_target(cfgmod, "hud", lambda: d._handle_intents(
+        GestureEngine(), ptr_, _FakeStranger(), None, PALM,
+        [("click",), ("scroll", 3), ("swipe_up",)], True, "Right", 0.0))
+    assert ptr_.executed == [], "PointerBackend.execute must be skipped for target=hud"
+    got = [(e["p"]["intent"], e["p"]["target"]) for e in events
+           if e["ev"] == gd.EV_GESTURE_INTENT]
+    assert got == [("click", "hud"), ("scroll", "hud"), ("swipe_up", "hud")], got
+
+
+def test_daemon_foreground_hud_window_selects_hud():
+    d, events, cfgmod, gd = _daemon()
+    from types import SimpleNamespace
+    from modules import screen_context
+    snap = SimpleNamespace(payload=SimpleNamespace(title="J.A.R.V.I.S", excluded=False))
+    real = screen_context.current_context
+    screen_context.current_context = lambda probe=False: snap
+    try:
+        assert _with_target(cfgmod, "os", lambda: d._target(5.0)) == "hud"
+    finally:
+        screen_context.current_context = real
+    d._target_cache = (-1e9, "os")
+    assert _with_target(cfgmod, "os", lambda: d._target(9.0)) == "os"
+
+
+def test_daemon_cursor_coalesced_to_30hz_and_only_when_engaged_or_practice():
+    d, events, cfgmod, gd = _daemon()
+    eng = GestureEngine()
+    Sim(eng).feed(PALM, 1)
+    for i in range(240):                          # 2 s of frames at 120 Hz, not engaged
+        d._publish_cursor(eng, "Right", i / 120.0)
+    assert not [e for e in events if e["ev"] == gd.EV_GESTURE_CURSOR]
+    d.practice_mode = True
+    for i in range(240):
+        d._publish_cursor(eng, "Right", i / 120.0)
+    cur = [e for e in events if e["ev"] == gd.EV_GESTURE_CURSOR]
+    assert 45 <= len(cur) <= 61, len(cur)         # <= 30 Hz over 2 s
+    p = cur[0]["p"]
+    assert 0.0 <= p["x"] <= 1.0 and 0.0 <= p["y"] <= 1.0 and "pinch" in p
+
+
+def test_dispatch_publishes_on_bus_and_is_silent_without_one():
+    import gesture_daemon as gd
+    from modules import event_bus
+    from modules.contracts import Ev, Priority
+    seen = []
+
+    class FakeBus:
+        def publish_threadsafe(self, evt):
+            seen.append(evt)
+
+    prev = getattr(event_bus, "_BUS", None)
+    event_bus.set_bus(None)
+    gd.dispatch_perception_event({"ev": gd.EV_GESTURE_INTENT,
+                                  "p": {"intent": "stop", "target": "os"}, "pri": 0})
+    event_bus.set_bus(FakeBus())
+    try:
+        gd.dispatch_perception_event({"ev": gd.EV_GESTURE_INTENT,
+                                      "p": {"intent": "stop", "target": "os"}, "pri": 0})
+        gd.dispatch_perception_event({"ev": gd.EV_GESTURE_CURSOR,
+                                      "p": {"x": 0.5, "y": 0.5, "pinch": 0.2, "engaged": True}})
+    finally:
+        event_bus.set_bus(prev)
+    assert [e.type for e in seen] == [Ev.GESTURE_INTENT, Ev.GESTURE_CURSOR]
+    assert seen[0].priority == Priority.SAFETY and seen[0].payload["intent"] == "stop"
 
 
 if __name__ == "__main__":  # plain-python runner, same no-pytest pattern as the other harnesses

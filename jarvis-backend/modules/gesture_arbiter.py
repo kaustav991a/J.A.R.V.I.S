@@ -29,6 +29,14 @@ touching the user's own on/off switch (gestures_enabled). Two mechanisms:
     is_suspended() The gate the gesture daemon polls every loop.
                    True while (hold count > 0) OR (now < activity window).
 
+Backends (WP-3.2): the state above is process-local by default. When the gesture
+daemon runs in the perception process (P2), `use_shared_backend()` swaps in a pair
+of `multiprocessing.Value`s -- `suspend_until` (a `time.monotonic()` deadline,
+system-wide on Windows; +inf while a hard hold is open) and `suspend_reason` (a
+small int code). P1 is the WRITER (hold/mark publish into the pair); P2 is the
+READER (is_suspended / active_reason consult it). `use_local_backend()` restores
+today's behaviour, which is also the default.
+
 No dependency on the daemon or the GUI agent — both sides import only this, so
 there is no import cycle and the referee is unit-testable with no hardware
 (the clock is injectable via set_clock()).
@@ -50,6 +58,55 @@ _hold_count = 0
 _window_until = 0.0
 _reason: str | None = None
 
+# Shared (cross-process) backend. None = local only (the default, today's behaviour).
+_shared_until = None       # mp.Value('d')
+_shared_reason = None      # mp.Value('i')
+_shared_writer = False     # True in P1 (publishes), False in P2 (reads)
+
+# Reason <-> int code for the shared pair. Both processes import this module, so
+# the table is the same on both sides; an unknown reason degrades to "gui".
+REASON_CODES = ("", "gui", "gui:move", "gui:click", "gui:type", "gui:key",
+                "gui:scroll", "gui:ghost_type", "gui:ghost_save", "gui:autonomous")
+
+
+def _code_of(reason) -> int:
+    try:
+        return REASON_CODES.index(reason or "")
+    except ValueError:
+        return 1
+
+
+def use_shared_backend(suspend_until, suspend_reason, writer: bool) -> None:
+    """Switch to the shared mp.Value pair. writer=True in P1, False in P2."""
+    global _shared_until, _shared_reason, _shared_writer
+    with _lock:
+        _shared_until, _shared_reason, _shared_writer = suspend_until, suspend_reason, writer
+        _publish_locked()
+
+
+def use_local_backend() -> None:
+    """Back to the process-local state (the default)."""
+    global _shared_until, _shared_reason, _shared_writer
+    with _lock:
+        if _shared_writer and _shared_until is not None:
+            try:
+                _shared_until.value = 0.0
+            except Exception:  # noqa: BLE001
+                pass
+        _shared_until = _shared_reason = None
+        _shared_writer = False
+
+
+def _publish_locked() -> None:
+    """P1 side: mirror the local state into the shared pair (caller holds _lock)."""
+    if not _shared_writer or _shared_until is None:
+        return
+    try:
+        _shared_reason.value = _code_of(_reason)
+        _shared_until.value = float("inf") if _hold_count > 0 else _window_until
+    except Exception:  # noqa: BLE001 — a dead shared segment must not break GUI automation
+        pass
+
 
 def set_clock(fn) -> None:
     """Test hook: replace the monotonic clock (e.g. a controllable fake)."""
@@ -65,10 +122,18 @@ def _reset() -> None:
         _window_until = 0.0
         _reason = None
         _clock = time.monotonic
+        _publish_locked()
 
 
 def _suspended_locked() -> bool:
-    return _hold_count > 0 or _clock() < _window_until
+    if _hold_count > 0 or _clock() < _window_until:
+        return True
+    if _shared_until is not None and not _shared_writer:
+        try:
+            return _clock() < _shared_until.value
+        except Exception:  # noqa: BLE001
+            return False
+    return False
 
 
 def is_suspended() -> bool:
@@ -80,7 +145,16 @@ def is_suspended() -> bool:
 def active_reason() -> str | None:
     """The most recent suspend reason while suspended, else None (for the HUD)."""
     with _lock:
-        return _reason if _suspended_locked() else None
+        if not _suspended_locked():
+            return None
+        if (_shared_until is not None and not _shared_writer
+                and _hold_count == 0 and _clock() >= _window_until):
+            try:
+                code = _shared_reason.value
+                return REASON_CODES[code] if 0 <= code < len(REASON_CODES) else "gui"
+            except Exception:  # noqa: BLE001
+                return "gui"
+        return _reason
 
 
 def mark(reason: str = "gui") -> None:
@@ -89,6 +163,7 @@ def mark(reason: str = "gui") -> None:
     with _lock:
         _window_until = _clock() + WINDOW_S
         _reason = reason
+        _publish_locked()
 
 
 def acquire(reason: str = "gui") -> None:
@@ -97,6 +172,7 @@ def acquire(reason: str = "gui") -> None:
     with _lock:
         _hold_count += 1
         _reason = reason
+        _publish_locked()
 
 
 def release() -> None:
@@ -105,6 +181,7 @@ def release() -> None:
     with _lock:
         if _hold_count > 0:
             _hold_count -= 1
+        _publish_locked()
 
 
 class hold:

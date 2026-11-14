@@ -52,6 +52,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Callable
 
 from modules import gesture_arbiter  # G4: hand vs JARVIS-GUI cursor referee
 from modules import gesture_calibration  # G4: persisted live-tuned gesture knobs
@@ -131,6 +132,107 @@ def _monitor_power(off: bool) -> None:
     except Exception as e:  # noqa: BLE001
         print(f"[GESTURE] monitor power fault: {e}", flush=True)
 
+# --------------------------------------------------------------------------- #
+# WP-3.2 - perception events. The daemon never touches socket_manager,
+# Telegram or presence_probe directly: it EMITs plain dicts
+#     {"ev": "gesture.state" | "vision.stranger" | "vision.presence", "p": {...}}
+# and ONE function (`dispatch_perception_event`) performs the side effects. In
+# THREAD mode the daemon's default emit calls it inline; in PROCESS mode the
+# PerceptionProxy event pump calls it in P1. One copy of each side effect.
+# --------------------------------------------------------------------------- #
+
+EV_GESTURE_STATE = "gesture.state"
+EV_VISION_STRANGER = "vision.stranger"
+EV_VISION_PRESENCE = "vision.presence"
+# WP-3.3: published on the in-process event bus by the dispatcher (never by the daemon)
+EV_GESTURE_INTENT = "gesture.intent"
+EV_GESTURE_CURSOR = "gesture.cursor"
+
+# Intents that are ALWAYS published (command gestures); the pointer intents below
+# are published only when the target is the HUD (target="os" is unchanged).
+_COMMAND_INTENTS = frozenset({"stop", "swipe_left", "swipe_right", "swipe_up",
+                              "swipe_down", "dismiss", "summon"})
+_POINTER_INTENTS = frozenset({"click", "double_click", "right_click",
+                              "drag_start", "drag_end", "scroll"})
+CURSOR_MAX_HZ = 30.0
+_CURSOR_POSE = {"palm": "open_palm", "fist": "fist", "index_only": "point",
+                "two_finger": "two_finger"}
+
+
+def _publish_bus(kind: str, p: dict, pri=None) -> None:
+    """Publish one gesture event on the event bus, thread-safely. A silent no-op
+    when no bus is running (thread-mode harnesses, early boot)."""
+    try:
+        from modules import event_bus
+        from modules.contracts import (
+            Ev, GestureCursorPayload, GestureIntentPayload, Priority, Source,
+            make_event)
+        bus = event_bus.get_bus()
+        if kind == EV_GESTURE_INTENT:
+            evt = make_event(
+                Ev.GESTURE_INTENT, Source.GESTURE, GestureIntentPayload(**p),
+                priority=Priority(pri if pri is not None else Priority.USER),
+                ttl_s=2.0)
+        else:
+            evt = make_event(Ev.GESTURE_CURSOR, Source.GESTURE,
+                             GestureCursorPayload(**p), priority=Priority.AMBIENT)
+        bus.publish_threadsafe(evt)
+    except RuntimeError:
+        return                                   # no bus running
+    except Exception as e:  # noqa: BLE001 - a bad gesture event must not kill the pump
+        print(f"[GESTURE] bus publish fault ({kind}): {e}", flush=True)
+
+
+def dispatch_perception_event(evt: dict, loop=None) -> None:
+    """P1-side effects for one perception event (runs on a worker thread)."""
+    kind = evt.get("ev")
+    p = evt.get("p") or {}
+    if kind in (EV_GESTURE_INTENT, EV_GESTURE_CURSOR):
+        _publish_bus(kind, p, evt.get("pri"))
+    elif kind == EV_GESTURE_STATE:
+        from socket_manager import schedule_ui_update
+        schedule_ui_update(p)
+    elif kind == EV_VISION_PRESENCE:
+        # Track B: hand the desk verdict to presence_probe (push, not pull - that
+        # module must never import the camera stack) so owner_notify can route
+        # "he's right here" vs "he's home".
+        from modules import presence_probe
+        presence_probe.note_desk_presence(bool(p.get("owner")))
+    elif kind == EV_VISION_STRANGER:
+        context = p.get("context", "")
+        msg = p.get("msg", "")
+        snap_path = None
+        jpeg = p.get("jpeg")
+        if jpeg:
+            try:
+                os.makedirs("captures", exist_ok=True)
+                snap_path = os.path.join(
+                    "captures", f"stranger_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
+                with open(snap_path, "wb") as fh:
+                    fh.write(jpeg)
+            except Exception:
+                snap_path = None
+        if loop is not None:
+            import asyncio
+
+            async def _send():
+                sent = False
+                try:
+                    if snap_path:
+                        from modules.telegram_bot import send_document_to_owner
+                        sent = await send_document_to_owner(snap_path, caption=msg)
+                except Exception:
+                    sent = False
+                if not sent:
+                    from modules import owner_notify
+                    await owner_notify.send_to_phone(msg)
+
+            try:
+                asyncio.run_coroutine_threadsafe(_send(), loop)
+            except Exception as e:  # noqa: BLE001
+                print(f"[GESTURE] alert dispatch fault: {e}", flush=True)
+        print(f"[GESTURE] STRANGER: {context} (alert sent, snap={snap_path})", flush=True)
+
 
 class GestureDaemon:
     """Thread daemon (ambient_vision Pattern B) — start() in lifespan, stop() on shutdown."""
@@ -165,8 +267,14 @@ class GestureDaemon:
     HUD_HEARTBEAT_S = 2.0    # re-send gesture_state even if unchanged, so the HUD can
                              # tell "state is stable" apart from "daemon is dead" (silence)
 
-    def __init__(self, loop=None):
+    def __init__(self, loop=None, emit: Callable[[dict], None] | None = None,
+                 frame_sink: Callable | None = None):
         self.loop = loop                    # asyncio loop for the phone-alert leg
+        # WP-3.2: every outward side effect leaves through `emit` (default: the
+        # in-process dispatcher, i.e. exactly today's behaviour); each raw camera
+        # frame also goes to `frame_sink` when set (P2: SharedFrameWriter.write).
+        self.emit: Callable[[dict], None] = emit or self._default_emit
+        self.frame_sink = frame_sink
         self.running = False
         self.thread: threading.Thread | None = None
         self.gestures_enabled = os.getenv("JARVIS_GESTURE", "1") == "1"
@@ -224,6 +332,97 @@ class GestureDaemon:
         self._last_hud: dict | None = None
         self._last_hud_beat = -1e9   # wall-clock of the last gesture_state frame sent
         self._last_face_t = -1e9
+        # WP-3.3: HUD cursor stream + pointer target
+        self.practice_mode = False          # show the reticle without engaging control
+        self._last_cursor_t = -1e9
+        self._target_cache: tuple[float, str] = (-1e9, "os")
+
+    def _default_emit(self, evt: dict) -> None:
+        dispatch_perception_event(evt, self.loop)
+
+    # ---- WP-3.3: HUD target, intents and cursor (publish only) ------------ #
+
+    def _target(self, now: float | None = None) -> str:
+        """"hud" when the settings flag says so, or the foreground window is the
+        HUD (needs a running ScreenContextDaemon; otherwise settings only)."""
+        from modules.config import get_settings
+        if str(get_settings().jarvis_gesture_target).lower() == "hud":
+            return "hud"
+        now = time.monotonic() if now is None else now
+        if now - self._target_cache[0] < 0.5:
+            return self._target_cache[1]
+        target = "os"
+        try:
+            from modules import screen_context
+            snap = screen_context.current_context()
+            if snap is not None and not snap.payload.excluded:
+                title = (snap.payload.title or "").lower()
+                if "j.a.r.v.i.s" in title:
+                    target = "hud"
+        except Exception:  # noqa: BLE001 - a context fault means "os", never a crash
+            target = "os"
+        self._target_cache = (now, target)
+        return target
+
+    def _publish_intents(self, intents, target: str) -> None:
+        for it in intents:
+            name = it[0]
+            if name in _COMMAND_INTENTS or (target == "hud" and name in _POINTER_INTENTS):
+                p = {"intent": name, "target": target}
+                if name == "scroll":
+                    p["value"] = float(it[1])
+                self.emit({"ev": EV_GESTURE_INTENT, "p": p,
+                           "pri": 0 if name == "stop" else 1})   # Priority.SAFETY / USER
+
+    def _publish_cursor(self, engine, handedness: str, now: float) -> None:
+        """GESTURE_CURSOR while engaged (or in practice mode), coalesced to 30 Hz."""
+        if not (engine.engaged or self.practice_mode):
+            return
+        xy = getattr(engine, "hand_xy", None)
+        if xy is None or now - self._last_cursor_t < 1.0 / CURSOR_MAX_HZ:
+            return
+        self._last_cursor_t = now
+        pose = "pinch" if getattr(engine, "_left", None) is not None \
+            and engine._left.down else _CURSOR_POSE.get(engine.pose, "none")
+        self.emit({"ev": EV_GESTURE_CURSOR, "p": {
+            "x": min(max(float(xy[0]), 0.0), 1.0),
+            "y": min(max(float(xy[1]), 0.0), 1.0),
+            "pose": pose,
+            "pinch": min(max(float(getattr(engine, "pinch_amount", 0.0)), 0.0), 1.0),
+            "engaged": bool(engine.engaged),
+            "hand": "Left" if handedness == "Left" else "Right"}})
+
+    def _handle_intents(self, engine, pointer, stranger, frame, pts, intents,
+                        owner_ok: bool, handedness: str, now: float):
+        """Owner gate -> publish -> pointer. Returns (intents, denied)."""
+        denied = False
+        if intents and not owner_ok:
+            # hands moving but the verified owner isn't in front of the
+            # camera -> deny. Never leave a stranger an engaged session.
+            denied = True
+            if engine.engaged:
+                engine.engaged = False
+                engine._reset_motion_state()
+            pointer.release_all()
+            intents = []
+            if pts is not None and stranger.confirmed:
+                self._stranger_alert(frame, "tried to use gesture control")
+            if time.monotonic() - self._last_toast_t > self.DENY_TOAST_S:
+                self._last_toast_t = time.monotonic()
+                self._ui({
+                    "type": "gesture_state", **gesture_state,
+                    "state": "denied", "denied": True})
+        target = self._target()
+        if owner_ok:
+            self._publish_intents(intents, target)
+            self._publish_cursor(engine, handedness, now)
+        if target != "hud":
+            pointer.execute(intents)
+        return intents, denied
+
+    def _ui(self, frame: dict, mirror: bool = False) -> None:
+        """Emit one HUD socket frame (a GESTURE_STATE event)."""
+        self.emit({"ev": EV_GESTURE_STATE, "p": frame, "mirror": mirror})
 
     # ---- public toggles (voice fast-path / API) ------------------------- #
 
@@ -307,8 +506,6 @@ class GestureDaemon:
     # ---- HUD ------------------------------------------------------------ #
 
     def _hud(self, engine, state: str, denied: bool = False, force: bool = False) -> None:
-        from socket_manager import schedule_ui_update
-
         gate = gesture_state
         gate.update({
             "state": state,
@@ -329,7 +526,7 @@ class GestureDaemon:
         if force or key != self._last_hud or stale:
             self._last_hud = key
             self._last_hud_beat = now_wall
-            schedule_ui_update({"type": "gesture_state", **gate})
+            self._ui({"type": "gesture_state", **gate}, mirror=True)
             self._feed_cursor_overlay({
                 "state": gate["state"], "engaged": gate["engaged"],
                 "clutch": gate.get("clutch", False), "suspended": gate["suspended"],
@@ -373,9 +570,8 @@ class GestureDaemon:
             print(f"[GESTURE] overlay spawn failed: {e}", flush=True)
             self._overlay = None
         _monitor_power(off=True)
-        from socket_manager import schedule_ui_update
-        schedule_ui_update({"status": "security_locked",
-                            "message": "USER ABSENT. DESK SOFT-LOCKED."})
+        self._ui({"status": "security_locked",
+                  "message": "USER ABSENT. DESK SOFT-LOCKED."})
         print("[GESTURE] desk soft-locked (owner away).", flush=True)
 
     def _kill_overlay(self) -> None:
@@ -393,9 +589,8 @@ class GestureDaemon:
         gesture_state["locked"] = False
         self._kill_overlay()
         _monitor_power(off=False)
-        from socket_manager import schedule_ui_update
-        schedule_ui_update({"status": "online",
-                            "message": "OWNER VERIFIED. DESK UNLOCKED."})
+        self._ui({"status": "online",
+                  "message": "OWNER VERIFIED. DESK UNLOCKED."})
         print("[GESTURE] owner back — desk unlocked.", flush=True)
 
     # ---- stranger alert --------------------------------------------------- #
@@ -417,37 +612,20 @@ class GestureDaemon:
                   f"{self.ALERT_OWNER_GRACE_S:.0f}s alert grace.", flush=True)
             return
         self._last_alert_t = now
-        snap_path = None
+        jpeg = None
         try:
             import cv2
-            os.makedirs("captures", exist_ok=True)
-            snap_path = os.path.join(
-                "captures", f"stranger_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
-            cv2.imwrite(snap_path, frame)
+            ok, buf = cv2.imencode(".jpg", frame)
+            if ok:
+                jpeg = bytes(buf.tobytes())
         except Exception:
-            snap_path = None
+            jpeg = None
         msg = (f"Security notice, Sir: an unrecognised person {context}. "
                f"Gesture control stayed locked to you.")
-        if self.loop is not None:
-            import asyncio
-
-            async def _send():
-                sent = False
-                try:
-                    if snap_path:
-                        from modules.telegram_bot import send_document_to_owner
-                        sent = await send_document_to_owner(snap_path, caption=msg)
-                except Exception:
-                    sent = False
-                if not sent:
-                    from modules import owner_notify
-                    await owner_notify.send_to_phone(msg)
-
-            try:
-                asyncio.run_coroutine_threadsafe(_send(), self.loop)
-            except Exception as e:  # noqa: BLE001
-                print(f"[GESTURE] alert dispatch fault: {e}", flush=True)
-        print(f"[GESTURE] STRANGER: {context} (alert sent, snap={snap_path})", flush=True)
+        # The snapshot file + Telegram/owner-notify leg + log line happen in
+        # dispatch_perception_event (P1 in process mode, inline in thread mode).
+        self.emit({"ev": EV_VISION_STRANGER,
+                   "p": {"context": context, "msg": msg, "jpeg": jpeg}})
 
     # ---- main loop -------------------------------------------------------- #
 
@@ -576,6 +754,8 @@ class GestureDaemon:
                 # never what they recognise. face_gate below keeps using the
                 # mirrored frame, as enroll_face does.
                 frame_bus.publish(frame, source=str(fs.source))
+                if self.frame_sink is not None:
+                    self.frame_sink(frame)
                 if mirror:
                     frame = cv2.flip(frame, 1)
                 now = time.perf_counter()
@@ -603,8 +783,8 @@ class GestureDaemon:
                     # Track B: hand the desk verdict to presence_probe (push, not
                     # pull — that module must never import the camera stack) so
                     # owner_notify can route "he's right here" vs "he's home".
-                    from modules import presence_probe
-                    presence_probe.note_desk_presence(gesture_state["owner"])
+                    self.emit({"ev": EV_VISION_PRESENCE,
+                               "p": {"owner": bool(gesture_state["owner"])}})
                     if stranger.update(res.stranger_present, now,
                                        uncertain=res.uncertain):
                         gesture_state["stranger"] = True
@@ -720,26 +900,10 @@ class GestureDaemon:
 
                 intents = engine.process(pts, now, handedness)
 
-                denied = False
-                if intents and not owner_ok:
-                    # hands moving but the verified owner isn't in front of the
-                    # camera -> deny. Never leave a stranger an engaged session.
-                    denied = True
-                    if engine.engaged:
-                        engine.engaged = False
-                        engine._reset_motion_state()
-                    pointer.release_all()
-                    intents = []
-                    if pts is not None and stranger.confirmed:
-                        self._stranger_alert(frame, "tried to use gesture control")
-                    if time.monotonic() - self._last_toast_t > self.DENY_TOAST_S:
-                        self._last_toast_t = time.monotonic()
-                        from socket_manager import schedule_ui_update
-                        schedule_ui_update({
-                            "type": "gesture_state", **gesture_state,
-                            "state": "denied", "denied": True})
-
-                pointer.execute(intents)
+                # owner gate -> publish (WP-3.3) -> pointer; see _handle_intents
+                intents, denied = self._handle_intents(
+                    engine, pointer, stranger, frame, pts, intents,
+                    owner_ok, handedness, now)
                 action = next((_ACTION_LABEL[i[0]] for i in intents
                                if i[0] in _ACTION_LABEL), None)
                 if action:
@@ -760,4 +924,340 @@ class GestureDaemon:
             frame_bus.clear()
 
 
+class PerceptionProxy:
+    """P1-side handle on the perception process (WP-3.2).
+
+    Same surface as `GestureDaemon` (start/stop/set_gestures_enabled/
+    set_auto_lock) plus liveness + restart for `DaemonSupervisor.adopt_thread`.
+    Owns the spawned child (P2), pumps its event queue on a thread through
+    `dispatch_perception_event`, mirrors `gesture_state` from the events (so
+    `/api/gesture/state` reads the same dict shape) and attaches a
+    `SharedFrameReader` to `frame_bus`.
+    """
+
+    EVT_QUEUE_MAX = 256
+    CTL_QUEUE_MAX = 32
+    STOP_JOIN_S = 3.0
+
+    def __init__(self, loop=None, shm_name: str | None = None,
+                 options: dict | None = None):
+        self.loop = loop
+        self.shm_name = shm_name
+        self.options = dict(options or {})
+        self.running = False
+        self.process = None
+        self.restarts = 0
+        self.gestures_enabled = os.getenv("JARVIS_GESTURE", "1") == "1"
+        self.auto_lock = os.getenv("JARVIS_AUTO_LOCK", "1") == "1"
+        gesture_state["enabled"] = self.gestures_enabled
+        gesture_state["auto_lock"] = self.auto_lock
+        self._ctx = None
+        self._evt_q = None
+        self._ctl_q = None
+        self._until = None
+        self._reason = None
+        self._reader = None
+        self._pump: threading.Thread | None = None
+        self._pump_stop: threading.Event | None = None
+        self._last_event_t: float | None = None
+        self._lock = threading.RLock()
+        self.crashes = 0                    # child failures since the last long healthy run
+        self._started_t: float | None = None
+        self._fallback = None               # the in-thread daemon, once process mode gave up
+
+    #: Child crashes (or stalls the supervisor had to restart) tolerated before the
+    #: proxy gives up on process mode and runs the in-thread daemon instead (§2.8).
+    MAX_CRASH_RESPAWNS = 3
+    #: A child that stayed up this long before dying starts the count afresh: three
+    #: crashes over a week are not the crash loop this rule exists for.
+    CRASH_RESET_AFTER_S = 120.0
+
+    @property
+    def thread(self):
+        """The child process, under the name main.py's thread-daemon wiring reads
+        (`.thread.is_alive()` is valid on a Process). After the fallback it is the
+        in-thread daemon's thread, so the supervisor keeps watching the live one."""
+        fb = self._fallback
+        return fb.thread if fb is not None else self.process
+
+    @property
+    def fell_back(self) -> bool:
+        return self._fallback is not None
+
+    # ---- liveness (for DaemonSupervisor.adopt_thread) -------------------- #
+
+    def is_alive(self) -> bool:
+        p = self.thread
+        return bool(p is not None and p.is_alive())
+
+    def beat_age(self) -> float | None:
+        t = self._last_event_t
+        return None if t is None else time.monotonic() - t
+
+    def restart(self) -> None:
+        """Tear down a dead/stalled child and spawn a fresh one (or, once the
+        crash budget is spent, hand over to the in-thread daemon)."""
+        with self._lock:
+            self.restarts += 1
+            if self._fallback is not None:
+                self._start_fallback()
+                return
+            if self.process is not None and self._count_crash():
+                return
+            self._teardown(graceful=False)
+            self.start()
+
+    def _count_crash(self) -> bool:
+        """Book one child failure. True = the budget is spent and the proxy fell
+        back to the in-thread daemon (the caller must not spawn again)."""
+        started = self._started_t
+        if started is not None and time.monotonic() - started >= self.CRASH_RESET_AFTER_S:
+            self.crashes = 0
+        self.crashes += 1
+        print(f"[GESTURE] perception process (P2) died "
+              f"({self.crashes}/{self.MAX_CRASH_RESPAWNS}).", flush=True)
+        if self.crashes < self.MAX_CRASH_RESPAWNS:
+            return False
+        self._fall_back()
+        return True
+
+    def _fall_back(self) -> None:
+        """Process mode has failed repeatedly: stop respawning it and run the same
+        daemon in this process, as `JARVIS_PERCEPTION_PROC=0` would have."""
+        self._teardown(graceful=False)
+        self.running = False
+        fb = self._thread_daemon_factory()
+        fb.loop = self.loop
+        try:
+            fb.set_gestures_enabled(self.gestures_enabled)
+            fb.set_auto_lock(self.auto_lock)
+        except Exception as e:  # noqa: BLE001
+            print(f"[GESTURE] fallback switch sync fault: {e}", flush=True)
+        self._fallback = fb
+        self._start_fallback()
+        print(f"[GESTURE] perception process failed {self.crashes} times — "
+              f"fell back to the in-thread daemon.", flush=True)
+        try:
+            from modules.contracts import AlertPayload, Ev, Source, make_event
+            from modules.event_bus import get_bus
+            get_bus().publish_threadsafe(make_event(
+                Ev.SYS_ALERT, Source.SYSTEM, AlertPayload(
+                    level="warn", title="Perception process fell back",
+                    message=(f"The perception process crashed {self.crashes} times. "
+                             "Gestures and presence now run inside the main process; "
+                             "restart the backend to try process mode again."))))
+        except Exception as e:  # noqa: BLE001 — no bus (headless) must not undo the fallback
+            print(f"[GESTURE] fallback alert not published: {e}", flush=True)
+
+    def _start_fallback(self) -> None:
+        fb = self._fallback
+        t = fb.thread
+        if t is None or not t.is_alive():
+            fb.running = False      # a thread that died leaves `running` True
+        fb.start()
+
+    @staticmethod
+    def _thread_daemon_factory():
+        return gesture_daemon       # the module singleton (defined below the class)
+
+    # ---- public toggles --------------------------------------------------- #
+
+    def set_gestures_enabled(self, on: bool) -> None:
+        self.gestures_enabled = on
+        if self._fallback is not None:
+            self._fallback.set_gestures_enabled(on)
+            return
+        gesture_state["enabled"] = on
+        self._send({"cmd": "set_gestures_enabled", "value": bool(on)})
+
+    def set_auto_lock(self, on: bool) -> None:
+        self.auto_lock = on
+        if self._fallback is not None:
+            self._fallback.set_auto_lock(on)
+            return
+        gesture_state["auto_lock"] = on
+        self._send({"cmd": "set_auto_lock", "value": bool(on)})
+
+    # The soft-lock exit (`action_engine` clear_soft_lock) reads `_locked` and calls
+    # `_unlock()` on whatever `active_daemon()` returns. The lock lives in P2, so
+    # both are forwarded — otherwise process mode is a desk he cannot unlock.
+    @property
+    def _locked(self) -> bool:
+        if self._fallback is not None:
+            return bool(getattr(self._fallback, "_locked", False))
+        return bool(gesture_state.get("locked"))
+
+    def _unlock(self) -> None:
+        if self._fallback is not None:
+            self._fallback._unlock()
+            return
+        self._send({"cmd": "unlock"})
+
+    def _send(self, msg: dict) -> bool:
+        q = self._ctl_q
+        if q is None:
+            return False
+        try:
+            q.put_nowait(msg)
+            return True
+        except Exception:  # noqa: BLE001 — a full control queue must not stall callers
+            return False
+
+    # ---- lifecycle -------------------------------------------------------- #
+
+    def start(self) -> None:
+        with self._lock:
+            if self._fallback is not None:
+                self._start_fallback()
+                return
+            if self.running and self.is_alive():
+                return
+            if self.process is not None:
+                # A previous child that is gone without `stop()` crashed. main.py's
+                # supervisor restart lands here (it calls `start()`), so this is
+                # where the crash budget is counted.
+                if not self.process.is_alive() and self._count_crash():
+                    return
+                self._teardown(graceful=False)
+            import multiprocessing as mp
+            import perception_worker
+            from modules import frame_bus, shm_frame
+            self._ctx = mp.get_context("spawn")
+            self._evt_q = self._ctx.Queue(maxsize=self.EVT_QUEUE_MAX)
+            self._ctl_q = self._ctx.Queue(maxsize=self.CTL_QUEUE_MAX)
+            self._until = self._ctx.Value("d", 0.0)
+            self._reason = self._ctx.Value("i", 0)
+            gesture_arbiter.use_shared_backend(self._until, self._reason, writer=True)
+            opts = dict(self.options)
+            if self.shm_name:
+                opts.setdefault("shm_name", self.shm_name)
+            self._reader = shm_frame.SharedFrameReader(
+                self.shm_name or shm_frame.DEFAULT_NAME)
+            frame_bus.attach_reader(self._reader)
+            self.process = self._ctx.Process(
+                target=perception_worker.main,
+                args=(self._evt_q, self._ctl_q, self._until, self._reason, opts),
+                name="perception-p2", daemon=True)
+            self.process.start()
+            self.running = True
+            self._started_t = self._last_event_t = time.monotonic()
+            self._pump_stop = threading.Event()
+            self._pump = threading.Thread(
+                target=self._pump_loop, args=(self._evt_q, self._pump_stop),
+                daemon=True, name="p2-bridge")
+            self._pump.start()
+            # re-apply the switches the owner has already flipped
+            if not self.gestures_enabled:
+                self._send({"cmd": "set_gestures_enabled", "value": False})
+            if not self.auto_lock:
+                self._send({"cmd": "set_auto_lock", "value": False})
+            print("[GESTURE] perception process (P2) started.", flush=True)
+
+    def stop(self) -> None:
+        with self._lock:
+            self.running = False
+            if self._fallback is not None:
+                self._fallback.stop()
+                return
+            self._teardown(graceful=True)
+
+    def _teardown(self, graceful: bool) -> None:
+        from modules import frame_bus
+        proc, self.process = self.process, None
+        if proc is not None:
+            if graceful and proc.is_alive():
+                self._send({"cmd": "shutdown"})
+                proc.join(self.STOP_JOIN_S)
+            if proc.is_alive():
+                try:
+                    proc.terminate()
+                except Exception:  # noqa: BLE001
+                    pass
+                proc.join(self.STOP_JOIN_S)
+            if proc.is_alive():
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                proc.join(self.STOP_JOIN_S)
+        if self._pump_stop is not None:
+            self._pump_stop.set()
+        pump, self._pump = self._pump, None
+        if pump is not None and pump is not threading.current_thread():
+            pump.join(timeout=1.0)
+        frame_bus.attach_reader(None)
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._unlink_segment()
+        gesture_arbiter.use_local_backend()
+        for q in (self._evt_q, self._ctl_q):
+            if q is not None:
+                try:
+                    q.close()
+                    q.cancel_join_thread()
+                except Exception:  # noqa: BLE001
+                    pass
+        self._evt_q = self._ctl_q = None
+
+    def _unlink_segment(self) -> None:
+        """Reclaim the segment if the child died before it could (best-effort)."""
+        try:
+            from modules import shm_frame
+            shm = shm_frame._open(self.shm_name or shm_frame.DEFAULT_NAME)
+        except Exception:  # noqa: BLE001 — already gone
+            return
+        try:
+            shm.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            shm.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- event pump -------------------------------------------------------- #
+
+    def _pump_loop(self, q, stop: threading.Event) -> None:
+        import queue as _queue
+        while not stop.is_set():
+            try:
+                evt = q.get(timeout=0.2)
+            except _queue.Empty:
+                continue
+            except Exception:  # noqa: BLE001 — queue torn down under us
+                break
+            try:
+                self.handle_event(evt)
+            except Exception as e:  # noqa: BLE001 — one bad event must not kill the pump
+                print(f"[GESTURE] perception event fault: {e}", flush=True)
+
+    def handle_event(self, evt: dict) -> None:
+        """Mirror state, then run the single P1 dispatcher for the event."""
+        self._last_event_t = time.monotonic()
+        if evt.get("ev") == EV_GESTURE_STATE and evt.get("mirror"):
+            p = evt.get("p") or {}
+            if p.get("type") == "gesture_state":
+                gesture_state.update({k: v for k, v in p.items()
+                                  if k not in ("type", "enabled", "auto_lock")})  # P1 owns the switches
+        dispatch_perception_event(evt, self.loop)
+
+
 gesture_daemon = GestureDaemon()
+
+
+_active = None
+
+
+def active_daemon():
+    """The gesture backend main.py drives: `PerceptionProxy` (P2 process) when
+    `jarvis_perception_proc` is on, else the in-thread `gesture_daemon` (default)."""
+    global _active
+    if _active is None:
+        from modules.config import get_settings
+        _active = (PerceptionProxy() if get_settings().jarvis_perception_proc
+                   else gesture_daemon)
+    return _active

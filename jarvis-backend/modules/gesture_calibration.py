@@ -64,6 +64,12 @@ SCHEMA = {
     "precision_gain": float,
     "precision_v_lo": float,
     "precision_v_hi": float,
+    # WP-3.3 command gestures (absent in older files -> GestureConfig defaults)
+    "palm_stop_hold_s": float,
+    "palm_stop_max_speed": float,
+    "swipe_dist": float,
+    "swipe_window_s": float,
+    "swipe_refractory_s": float,
 }
 
 

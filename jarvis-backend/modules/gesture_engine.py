@@ -52,6 +52,17 @@ Output: list of intent tuples per frame:
     ("drag_end",)           fist opened -> mouse up
     ("scroll", ticks)       signed wheel ticks (positive = scroll up)
 
+WP-3.3 command gestures (same owner gate as everything above: the daemon drops
+every intent from an unverified hand):
+
+    ("stop",)               open palm facing the camera, held still palm_stop_hold_s
+                            (wrist speed < palm_stop_max_speed), engaged or not
+    ("swipe_left",) / ("swipe_right",) / ("swipe_up",) / ("swipe_down",)
+                            open-palm wrist travel >= swipe_dist within
+                            swipe_window_s; swipe_refractory_s apart. IDLE only.
+    ("dismiss",)            open palm closes to a fist. IDLE only (engaged, a fist is a grab)
+    ("summon",)             fist opens to a palm. IDLE only
+
 The pointer backend (modules/gesture_pointer.py) is a dumb executor of these.
 
 Live-readable state for the daemon/HUD (updated every frame, read-only):
@@ -66,6 +77,7 @@ Live-readable state for the daemon/HUD (updated every frame, read-only):
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 
 # MediaPipe hand landmark indices used by the engine.
@@ -231,6 +243,27 @@ class GestureConfig:
     precision_gain: float = 0.35
     precision_v_lo: float = 0.08
     precision_v_hi: float = 0.6
+    # ---- WP-3.3 command gestures (calibration-file keys, defaults when absent) -- #
+    # palm-stop: open palm facing the camera, held this long, wrist slower than
+    # palm_stop_max_speed (frame-widths / second, measured over the hold window).
+    palm_stop_hold_s: float = 0.35
+    palm_stop_max_speed: float = 0.05
+    # thumb tip must be this far from the index knuckle (hand sizes): five fingers out.
+    palm_thumb_ext: float = 0.5
+    # swipe: wrist travel (frame fractions) inside swipe_window_s, then a refractory.
+    swipe_dist: float = 0.25
+    swipe_window_s: float = 0.3
+    swipe_refractory_s: float = 0.8
+    # the palm must have been open this long BEFORE the swipe window (a hand being
+    # raised into view is not a swipe); a direction reversal of at least wave_amp
+    # inside wave_window_s marks a waving hand (no swipe).
+    swipe_preroll_s: float = 0.15
+    wave_amp: float = 0.04
+    wave_window_s: float = 0.8
+    # summon needs the fist held this long (transit through a fist shape is not one).
+    fist_min_s: float = 0.15
+    # dismiss: the palm must have been seen this recently when the fist commits.
+    close_from_palm_s: float = 0.6
 
     @staticmethod
     def from_env() -> "GestureConfig":
@@ -378,6 +411,16 @@ class GestureEngine:
         self._scroll_y: float | None = None
         self._scroll_acc = 0.0
         self._last_seen_t: float | None = None
+        # WP-3.3 command-gesture state
+        self.hand_xy: tuple[float, float] | None = None   # band-mapped palm centroid (HUD reticle)
+        self.pinch_amount = 0.0                            # 0..1, 1 = thumb+index touching
+        self._cmd_hist: deque = deque()                    # (t, wrist x, wrist y) while palm
+        self._palm_run_start: float | None = None
+        self._stop_latched = False
+        self._swipe_ready_t = -1e9
+        self._last_palm_t = -1e9
+        self._fist_start_t: float | None = None
+        self._prev_pose = "none"
 
     # ------------------------------------------------------------------ #
 
@@ -407,6 +450,9 @@ class GestureEngine:
         centroid = self._palm_centroid(lm)
 
         intents: list[tuple] = []
+        self.hand_xy = self._band_map(centroid)
+        self.pinch_amount = self._pinch_amount(d_left)
+        self._update_commands(pose, lm, d_left, hand_size, t, intents)
         if not self.engaged:
             self.clutch = False
             self._reset_rel()
@@ -488,6 +534,9 @@ class GestureEngine:
 
     def _on_lost(self, t: float) -> list[tuple]:
         intents: list[tuple] = []
+        self._reset_commands()
+        self.hand_xy = None
+        self.pinch_amount = 0.0
         self._start_t = None
         self._stop_t = None
         self.start_progress = 0.0
@@ -512,6 +561,138 @@ class GestureEngine:
         cross_z = v1[0] * v2[1] - v1[1] * v2[0]
         sign = self.cfg.palm_sign if handedness == "Right" else -self.cfg.palm_sign
         return cross_z * sign > 0
+
+    # ---- WP-3.3 command gestures --------------------------------------- #
+
+    def _band_map(self, driver) -> tuple[float, float]:
+        half = max(0.35 / max(self.cfg.sensitivity, 0.1), 0.05)
+        lo, span = 0.5 - half, 2.0 * half
+        return (min(max((driver[0] - lo) / span, 0.0), 1.0),
+                min(max((driver[1] - lo) / span, 0.0), 1.0))
+
+    def _pinch_amount(self, d_left: float) -> float:
+        lo, hi = self.cfg.pinch_down, self.cfg.pinch_up
+        if hi <= lo:
+            return 1.0 if d_left <= lo else 0.0
+        return min(max((hi - d_left) / (hi - lo), 0.0), 1.0)
+
+    def _reset_commands(self) -> None:
+        self._cmd_hist.clear()
+        self._palm_run_start = None
+        self._stop_latched = False
+        self._last_palm_t = -1e9
+        self._fist_start_t = None
+        self._prev_pose = "none"
+
+    @staticmethod
+    def _reversals(vals, thr: float) -> int:
+        """Zig-zag direction reversals of at least `thr` along one axis."""
+        if len(vals) < 2:
+            return 0
+        ext, direction, count = vals[0], 0, 0
+        for v in vals[1:]:
+            if direction == 0:
+                if abs(v - ext) >= thr:
+                    direction, ext = (1 if v > ext else -1), v
+            elif direction > 0:
+                if v > ext:
+                    ext = v
+                elif ext - v >= thr:
+                    direction, ext, count = -1, v, count + 1
+            else:
+                if v < ext:
+                    ext = v
+                elif v - ext >= thr:
+                    direction, ext, count = 1, v, count + 1
+        return count
+
+    def _update_commands(self, pose, lm, d_left, hand_size, t, intents) -> None:
+        """palm-stop (always), swipe / dismiss / summon (idle only: engaged, a fist
+        is a grab and a moving palm is the cursor). Each fires once per gesture."""
+        cfg = self.cfg
+        prev, self._prev_pose = self._prev_pose, pose
+        busy = self._dragging or d_left < cfg.pinch_down or self._left.down
+
+        # ---- fist transitions: dismiss (palm -> fist), summon (fist -> palm) ----
+        if pose == "palm":
+            self._last_palm_t = t
+        if pose == "fist":
+            if prev != "fist":
+                self._fist_start_t = t
+                if (not self.engaged and not busy
+                        and t - self._last_palm_t <= cfg.close_from_palm_s):
+                    intents.append(("dismiss",))
+        elif pose == "palm" and prev != "palm":
+            if (not self.engaged and not busy and self._fist_start_t is not None
+                    and t - self._fist_start_t >= cfg.fist_min_s):
+                intents.append(("summon",))
+            self._fist_start_t = None
+        elif pose != "other":
+            self._fist_start_t = None
+
+        # ---- open-palm tracking for stop / swipe ----
+        if pose != "palm" or busy:
+            self._cmd_hist.clear()
+            self._palm_run_start = None
+            self._stop_latched = False
+            return
+        if self._palm_run_start is None:
+            self._palm_run_start = t
+        wx, wy = lm[WRIST]
+        self._cmd_hist.append((t, wx, wy))
+        keep = max(1.0, cfg.palm_stop_hold_s * 1.5, cfg.wave_window_s)
+        while self._cmd_hist and t - self._cmd_hist[0][0] > keep:
+            self._cmd_hist.popleft()
+
+        # ---- palm-stop ----
+        thumb_out = (_dist(lm[THUMB_TIP], lm[INDEX_MCP]) / hand_size) >= cfg.palm_thumb_ext
+        if not thumb_out:
+            self._stop_latched = False
+        elif not self._stop_latched:
+            anchor = None
+            for i, (ts, _x, _y) in enumerate(self._cmd_hist):
+                if t - ts >= cfg.palm_stop_hold_s:
+                    anchor = i
+                else:
+                    break
+            if anchor is not None:
+                win = list(self._cmd_hist)[anchor:]
+                xs = [w[1] for w in win]
+                ys = [w[2] for w in win]
+                diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+                elapsed = max(t - win[0][0], 1e-6)
+                if diag / elapsed < cfg.palm_stop_max_speed:
+                    self._stop_latched = True
+                    intents.append(("stop",))
+                    return
+
+        # ---- swipe (idle only) ----
+        if self.engaged or t < self._swipe_ready_t:
+            return
+        if t - self._palm_run_start < cfg.swipe_window_s + cfg.swipe_preroll_s:
+            return
+        win = [w for w in self._cmd_hist if t - w[0] <= cfg.swipe_window_s]
+        if len(win) < 2:
+            return
+        recent = [w for w in self._cmd_hist if t - w[0] <= cfg.wave_window_s]
+        if (self._reversals([w[1] for w in recent], cfg.wave_amp)
+                or self._reversals([w[2] for w in recent], cfg.wave_amp)):
+            return                                     # a waving hand is not a swipe
+        dx, dy = win[-1][1] - win[0][1], win[-1][2] - win[0][2]
+        axis = 0 if abs(dx) >= abs(dy) else 1
+        net = dx if axis == 0 else dy
+        off = abs(dy) if axis == 0 else abs(dx)
+        if abs(net) < cfg.swipe_dist or off > abs(net) * 0.6:
+            return
+        path = sum(abs(win[i][1 + axis] - win[i - 1][1 + axis]) for i in range(1, len(win)))
+        if path > abs(net) * 1.5:
+            return                                     # not one clean stroke
+        name = (("swipe_right" if net > 0 else "swipe_left") if axis == 0
+                else ("swipe_down" if net > 0 else "swipe_up"))
+        self._swipe_ready_t = t + cfg.swipe_refractory_s
+        self._cmd_hist.clear()
+        self._palm_run_start = t
+        intents.append((name,))
 
     # ---- start / stop gates ------------------------------------------ #
 

@@ -577,6 +577,58 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### MCU sprint, Phase 3 — code complete, hardware owed (2026-11-14)
+
+`JARVIS_BLUEPRINT.md` Phase 3 (The Eyes & The Hands), WP-3.1 … WP-3.6, plus the
+Phase 2 latency stamp (PIN D), is on disk with a harness per package:
+**146/146 harnesses, 5395 checks, 0 failed** (was 140/5036); `npm run build`
+passes. Committed locally, **not pushed**. Code and harness only — **nothing in
+this phase has been run on the camera, the TV or a HUD.**
+
+| WP | What | Harness |
+|---|---|---|
+| 3.1 | `modules/shm_frame.py` — seqlock frame segment; `frame_bus.attach_reader`. A restarted writer continues the sequence, so a reader that outlived it still sees new frames | `test_shm_frame.py` |
+| 3.2 | `perception_worker.py` + `PerceptionProxy` — gestures/presence in a child process behind `jarvis_perception_proc` (**default off**). One P1 dispatcher for every side effect. Three crashes → falls back to the in-thread daemon + one `SYS_ALERT`. Voice toggles and the soft-lock exit reach the child | `test_perception_proc.py` |
+| 3.3 | Command gestures (palm-stop, swipes, dismiss, summon), `GESTURE_CURSOR` ≤ 30 Hz, `target="hud"`; `GestureCursor.jsx` | `test_gesture_engine.py` |
+| 3.4 | `ambient_vision.py` is a `SensorDaemon` on ONNX `face_gate.identify`; named gallery `models/identities/<NAME>.npz`; `enroll_face.py --name`. DeepFace, temp files and the emotion model are gone from that file | `test_ambient_presence.py`, `test_face_gate.py`, `test_enroll_face.py` |
+| 3.5 | `modules/screen_context.py` — foreground window + one in-memory JPEG while he is talking; `ACTIVE WINDOW:` prompt line; wired in lifespan | `test_screen_context.py` |
+| 3.6 | `modules/controllers.py` (`EngineController`, nothing calls it yet); TV address from `jarvis_tv_ip` then mDNS, honest failure otherwise | `test_controllers.py` |
+| PIN D | `VOICE_LATENCY.first_audio_ms`, stamped when the first clip starts playing | `test_speech_engine.py`, `test_stream_turn.py` |
+
+**Decisions taken in this phase that are his to overturn:**
+- **`vision.py` DeepFace is lazy again.** It was lazy once, measured 2026-07-26 and
+  reverted with "do not re-try this": every wake scans, so the RAM is saved only
+  until the first wake, and the 5.35 s import lands on that first face scan. Done
+  on his instruction; the comment in `vision.py` keeps the history. What actually
+  removes TensorFlow is moving `scan_for_faces` onto `face_gate` — a change to the
+  login match that needs his sign-off.
+- A private window hides its exe name and pid as well as its title.
+- TV power commands are never `verified`: the key is a toggle, so an "on" readback
+  says nothing about which way it went.
+- `first_audio_ms` is measured from the moment `listen_to_mic` returns, so it does
+  not include transcription time.
+- Swipe / dismiss / summon fire only while NOT engaged (engaged, a fist is a grab);
+  palm-stop works in both states.
+
+**Known gaps, not hidden:**
+- The window title goes into the LLM prompt on every turn unless it matches
+  `jarvis_screen_exclude`.
+- `dominant_emotion` is always `"neutral"` now.
+- Nothing on the HUD consumes `jarvis:gesture-swipe` / `jarvis:gesture-summon` yet.
+- In process mode the child decides `target="hud"` from the settings flag only.
+- DeepFace and TensorFlow are still in `requirements.txt`.
+
+**Still owed — live, at the desk (none run):**
+1. `JARVIS_PERCEPTION_PROC=1`: hands track at camera rate with `/health.loop_lag_ms` p99 ≤ 50; `taskkill` the child → restored ≤ 10 s; GUI automation still suspends gestures; **a soft-locked desk unlocks by voice**.
+2. Open palm while he speaks → silence and HUD `INTERRUPTED` < 100 ms after the hold; pointing hand moves the HUD reticle; pinch over a close button closes it.
+3. Walk out and back in → exactly one `left` and one `arrived`, no intruder alert for the owner.
+4. Terminal with a traceback in focus, "Jarvis, fix this error" → names the window, quotes the error; a window titled "Bitwarden" → he says he cannot see it.
+5. "Mute the TV" → `TOOL_RESULT.verified=true`; TV off → he says it did not respond.
+6. First wake after boot: time the face scan and watch the overlay (the DeepFace import now lands here).
+7. `VOICE_LATENCY.first_audio_ms` on a simple question ≤ 1200.
+
+These are NOT gate rows and do not count toward §0.5.
+
 ### MCU sprint, Phase 2 — code complete, hardware owed (2026-11-14)
 
 `JARVIS_BLUEPRINT.md` Phase 2 (The Voice & The Mind), WP-2.1 … WP-2.10, is on disk

@@ -11,7 +11,8 @@ Wi-Fi Android TV control without the platform ``adb`` binary.
   retry once.
 
 Environment:
-  JARVIS_TV_IP   — Fallback ``host:port`` when mDNS finds nothing.
+  jarvis_tv_ip   — (settings) ``host[:port]``; empty means mDNS discovery, and
+                   when that finds nothing there is no TV (no baked-in address).
   JARVIS_TV_NAME — Prefer service names containing this substring (default 2KTV-3MH).
                    Set empty for first-discovered device only.
 """
@@ -29,6 +30,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
+from modules.config import get_settings
 from adb_shell.adb_device import AdbDeviceTcp
 from adb_shell.auth.keygen import keygen
 from adb_shell.auth.sign_pythonrsa import PythonRSASigner
@@ -49,7 +51,9 @@ _SERVICE_TYPES = (
     "_adb._tcp.local.",
 )
 
-_DEFAULT_TV_IP = "192.168.0.108:5555"
+_DEFAULT_ADB_PORT = 5555
+#: Bound on a mDNS browse started on behalf of a command (the user is waiting).
+DISCOVERY_TIMEOUT_S = 3.0
 
 _KEYEVENT_POWER = 26
 _KEYEVENT_VOLUME_UP = 24
@@ -127,12 +131,49 @@ def _ensure_credentials_dir_and_key() -> str:
     return key_str
 
 
-def _parse_env_tv_addr() -> tuple[str, int]:
-    raw = os.getenv("JARVIS_TV_IP", _DEFAULT_TV_IP).strip()
-    if ":" in raw:
-        host, _, port_s = raw.rpartition(":")
-        return host.strip(), max(1, min(int(port_s.strip()), 65535))
-    return raw, 5555
+def parse_tv_addr(raw: Optional[str],
+                  default_port: int = _DEFAULT_ADB_PORT) -> Optional[tuple[str, int]]:
+    """``"host"`` or ``"host:port"`` -> ``(host, port)``; blank/garbage -> None."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if ":" in text:
+        host, _, port_s = text.rpartition(":")
+        try:
+            port = max(1, min(int(port_s.strip()), 65535))
+        except ValueError:
+            return None
+        host = host.strip()
+        return (host, port) if host else None
+    return text, default_port
+
+
+def _configured_tv_addr() -> Optional[tuple[str, int]]:
+    """The TV the owner configured (``jarvis_tv_ip``). No default: absent is absent."""
+    return parse_tv_addr(get_settings().jarvis_tv_ip)
+
+
+def resolve_tv_endpoint(*, configured: Optional[str] = None, discover=None,
+                        timeout_s: float = DISCOVERY_TIMEOUT_S
+                        ) -> Optional[tuple[str, int]]:
+    """The ONE TV address resolver (engine and TVAgent share it).
+
+    Order: ``jarvis_tv_ip`` from settings, else mDNS discovery bounded by
+    ``timeout_s``, else None. BLOCKING when it discovers (sleeps for the browse
+    window) -- call it off the event loop. ``configured`` / ``discover`` are
+    injectable for the harness; ``discover(timeout_s)`` returns a candidate list
+    of ``(ip, port, service_name)``.
+    """
+    explicit = parse_tv_addr(configured) if configured is not None else _configured_tv_addr()
+    if explicit is not None:
+        return explicit
+    finder = discover or (lambda t: _discover_tv_candidates(timeout_s=t))
+    try:
+        cands = finder(timeout_s)
+    except Exception as exc:
+        print(f"[TVAgent] discovery failed: {exc!r}", flush=True)
+        return None
+    return _pick_endpoint(cands or [])
 
 
 def _tv_name_pref() -> str:
@@ -225,9 +266,9 @@ def _discover_tv_candidates(timeout_s: float = 5.0) -> list[tuple[str, int, str]
     return unique
 
 
-def _pick_endpoint(candidates: list[tuple[str, int, str]]) -> tuple[str, int]:
+def _pick_endpoint(candidates: list[tuple[str, int, str]]) -> Optional[tuple[str, int]]:
     if not candidates:
-        return _parse_env_tv_addr()
+        return _configured_tv_addr()
     pref = _tv_name_pref()
     if pref:
         pref_l = pref.lower()
@@ -309,10 +350,14 @@ class TVAgent:
 
         if allow_discovery:
             cands = _discover_tv_candidates(timeout_s=5.0)
-            host, port = _pick_endpoint(cands)
-            print(f"[TVAgent] Resolved TV endpoint {host}:{port}", flush=True)
+            endpoint = _pick_endpoint(cands)
         else:
-            host, port = _parse_env_tv_addr()
+            endpoint = _configured_tv_addr()
+        if endpoint is None:
+            return False, "No TV is configured or discovered on the network, Sir."
+        host, port = endpoint
+        if allow_discovery:
+            print(f"[TVAgent] Resolved TV endpoint {host}:{port}", flush=True)
 
         try:
             self._device = self._connect_to(host, port)

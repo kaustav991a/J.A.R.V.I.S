@@ -33,6 +33,7 @@ load_dotenv(override=True)
 import speaker 
 import memory 
 import threading
+import time as _time_mod   # PIN D: monotonic endpoint stamps for VOICE_LATENCY
 from modules.answer_provenance import answer_or_admission, refusal_sentence
 from brain import (
     process_command,
@@ -800,7 +801,7 @@ _STREAM_TURN_TASKS: set = set()
 
 
 async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
-                             speculation=None) -> dict:
+                             speculation=None, endpoint_t: float | None = None) -> dict:
     """Run one streamed turn and speak it as it arrives.
 
     `speculation` (WP-2.8) is a confirmed modules.speculative.Speculation: its buffered
@@ -818,6 +819,8 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
     queue: asyncio.Queue = asyncio.Queue()
     cancel = speculation.cancel if speculation is not None else threading.Event()
     t0 = _time.monotonic()
+    if endpoint_t is None:
+        endpoint_t = t0   # no capture endpoint known: measure from the top of the turn
     stamps: dict = {}
     seen: list = []          # every event consumed (the memory commit of a replay)
 
@@ -885,7 +888,7 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
         # The speculation turned out to be a turn the stream does not speculate
         # (delegated / fast_path): it wrote and spoke nothing -- run it normally.
         await _drain_producer()
-        return await _stream_voice_turn(command_text, active_user_, send_fn)
+        return await _stream_voice_turn(command_text, active_user_, send_fn, endpoint_t=endpoint_t)
 
     if first_ev is None or first_ev[0] == "error":
         print(f"[VOICE] stream failed before the first sentence "
@@ -923,14 +926,17 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
                 break
             ev = await queue.get()
 
+    def _first_audio() -> None:   # tts-play thread: only records the stamp
+        stamps.setdefault("first_audio_ms", round((_time.monotonic() - endpoint_t) * 1000, 1))
+
     spoken = ""
     try:
-        spoken = await speaker.speak_stream(_sentences())
+        spoken = await speaker.speak_stream(_sentences(), on_first_audio=_first_audio)
     finally:
         await _drain_producer()
     if speculation is not None:
         await asyncio.to_thread(commit_stream_turn, command_text, seen, active_user_)
-    await _publish_latency()   # first_audio_ms stays None: the speaker owns that stamp
+    await _publish_latency()   # first_audio_ms stays None when nothing reached the speakers
     return {"mode": "spoken", "text": spoken or final_text["text"] or " ".join(shown)}
 
 
@@ -1273,7 +1279,9 @@ async def lifespan(app: FastAPI):
     # → shared_optical_cache["intruder_detected"]). With it off, an unknown face
     # raises nothing.
     if os.getenv("JARVIS_AMBIENT_VISION", "1") == "1":
+        ambient_vision_daemon.set_publish(_BUS.publish_threadsafe)  # WP-3.4: presence + detections events
         ambient_vision_daemon.start()
+        _GOVERNOR.register(ambient_vision_daemon)
         daemon_supervisor.adopt_thread(
             "ambient_vision",
             is_alive=lambda: ambient_vision_daemon.thread is not None and ambient_vision_daemon.thread.is_alive(),
@@ -1287,7 +1295,8 @@ async def lifespan(app: FastAPI):
     #     away soft-lock). Thread daemon with an internal retry shell, same
     #     Pattern B as ambient_vision. JARVIS_GESTURE=0 skips it entirely.
     try:
-        from gesture_daemon import gesture_daemon
+        from gesture_daemon import active_daemon
+        gesture_daemon = active_daemon()  # WP-3.2: PerceptionProxy iff jarvis_perception_proc
         if os.getenv("JARVIS_GESTURE", "1") == "1":
             gesture_daemon.loop = asyncio.get_running_loop()
             gesture_daemon.start()
@@ -1408,6 +1417,27 @@ async def lifespan(app: FastAPI):
             _VOICE_SESSION = None
             print(f"[VOICE] voice session failed to start, socket-owned loop stays: {e}", flush=True)
 
+    # --- WP-3.5: active screen context. Knows which window is in focus; keeps one
+    #     in-memory JPEG only while he is talking. Off with JARVIS_SCREEN_CONTEXT=0.
+    #     A failure here costs the ACTIVE WINDOW line, never the boot.
+    _screen_ctx = None
+    _screen_ctx_unsub = None
+    if _session_cfg.jarvis_screen_context:
+        try:
+            from modules.screen_context import ScreenContextDaemon
+            _screen_ctx = ScreenContextDaemon(_BUS.publish_threadsafe)
+            _screen_ctx_unsub = _screen_ctx.attach(_BUS)
+            _screen_ctx.start()
+            _GOVERNOR.register(_screen_ctx)
+            daemon_supervisor.adopt_thread(
+                "screen_context",
+                is_alive=lambda: _screen_ctx._thread is not None and _screen_ctx._thread.is_alive(),
+                restart=_screen_ctx.start, stop=_screen_ctx.stop)
+            print("[SCREEN] active-window context running.", flush=True)
+        except Exception as e:  # noqa: BLE001
+            _screen_ctx = None
+            print(f"[SCREEN] active-window context skipped: {e}", flush=True)
+
     # Start the health-monitor last, after all daemons are adopted.
     _supervisor_task = _spawn_lifespan_task(daemon_supervisor.start(), "daemon_supervisor")
 
@@ -1507,9 +1537,17 @@ async def lifespan(app: FastAPI):
         await _bounded(_VOICE_SESSION.close(), "voice_session")
     if _audio_stack is not None:
         await _bounded(_vs.stop_audio_stack(_audio_stack), "audio_stack")
+    if _screen_ctx is not None:
+        if _screen_ctx_unsub is not None:
+            try:
+                _screen_ctx_unsub()
+            except Exception:  # noqa: BLE001
+                pass
+        await _bounded(asyncio.to_thread(_screen_ctx.stop), "screen_context")
     await _bounded(asyncio.to_thread(ambient_vision_daemon.stop), "ambient")
     try:
-        from gesture_daemon import gesture_daemon
+        from gesture_daemon import active_daemon
+        gesture_daemon = active_daemon()  # WP-3.2: PerceptionProxy iff jarvis_perception_proc
         await _bounded(asyncio.to_thread(gesture_daemon.stop), "gesture")
     except Exception:
         pass
@@ -4000,6 +4038,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                     if _fd_pending:
                         command_text = _fd_pending
                         _fd_pending = None
+                        _endpoint_t = _time_mod.monotonic()
                         print(f"[FULL-DUPLEX] Using captured over-talk as command: '{command_text}'", flush=True)
                     else:
                         await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
@@ -4008,6 +4047,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                         if before_listen is not None:
                             await before_listen()
                         command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
+                        _endpoint_t = _time_mod.monotonic()   # PIN D: end of his utterance
                     
                     # --- SEAMLESS CONVERSATION LOGIC ---
                     if command_text in ["UNKNOWN", "ERROR"]:
@@ -4341,10 +4381,12 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             _hit = speculator.take(command_text) if speculator is not None else None
                             if get_settings().jarvis_stream_turn:
                                 if _hit is None:
-                                    _turn = await _stream_voice_turn(command_text, active_user, safe_send)
+                                    _turn = await _stream_voice_turn(
+                                        command_text, active_user, safe_send, endpoint_t=_endpoint_t)
                                 else:
                                     _turn = await _stream_voice_turn(
-                                        command_text, active_user, safe_send, speculation=_hit)
+                                        command_text, active_user, safe_send, speculation=_hit,
+                                        endpoint_t=_endpoint_t)
                             else:
                                 _turn = {"mode": "fallback"}  # JARVIS_STREAM_TURN=0: one-shot process_command
                             if _turn["mode"] == "action":

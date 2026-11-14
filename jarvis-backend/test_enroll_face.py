@@ -132,6 +132,63 @@ def test_an_explicit_argv_camera_still_wins():
           "an explicitly named camera still overrides the ladder — naming one by hand should win")
 
 
+# --- WP-3.4: --name writes to the gallery ---------------------------------- #
+
+def test_parse_name_arg_forms():
+    from enroll_face import parse_name_arg
+    check(parse_name_arg([]) == (None, [], None), "no --name: untouched (owner path)")
+    check(parse_name_arg(["--name", "maria"]) == ("MARIA", [], None), "--name NAME upper-cased")
+    check(parse_name_arg(["--name=Bob", "0"]) == ("BOB", ["0"], None),
+          "--name=NAME form, other args kept")
+    check(parse_name_arg(["--from-image", "a.jpg", "--name", "X1"])[1:]
+          == (["--from-image", "a.jpg"], None), "--name pulled out of any position")
+
+
+def test_parse_name_arg_rejects_bad_names():
+    from enroll_face import parse_name_arg
+    for bad in ("../x", "a/b", "a\\b", "..", "", "x.npz", "a b", "A" * 40):
+        name, _, err = parse_name_arg(["--name", bad])
+        check(name is None and err, f"rejected {bad!r}")
+    check(parse_name_arg(["--name"])[2] is not None, "--name with no value is an error")
+
+
+def test_save_writes_gallery_file_in_a_temp_dir():
+    import os
+    import tempfile
+    import numpy as np
+    import enroll_face
+    from modules import face_gate
+    with tempfile.TemporaryDirectory() as d:
+        gdir = os.path.join(d, "models", "identities")
+        path = face_gate.gallery_path("maria", gdir)
+        enroll_face.save([[1.0, 0.0], [0.0, 1.0]], "MARIA", path)
+        check(os.path.isfile(path) and path.endswith("MARIA.npz"), "gallery file created")
+        with np.load(path) as db:
+            check(db["embeddings"].shape == (2, 2) and str(db["name"]) == "MARIA",
+                  "embeddings + name stored")
+        check(list(face_gate.load_gallery(gdir, None)) == ["MARIA"],
+              "and the gallery loader reads it back")
+
+
+def test_save_without_path_is_still_the_owner_file():
+    import inspect
+    import enroll_face
+    from modules import face_gate
+    check("path or OWNER_DB" in inspect.getsource(enroll_face.save),
+          "no path -> OWNER_DB, exactly as before")
+    check(enroll_face.OWNER_DB == face_gate.OWNER_DB, "owner db constant unchanged")
+
+
+def test_main_rejects_a_bad_name_before_touching_any_camera():
+    import enroll_face
+    saved = enroll_face.sys.argv
+    try:
+        enroll_face.sys.argv = ["enroll_face.py", "--name", "../../etc/x"]
+        check(enroll_face.main() == 2, "bad --name exits 2 before capture")
+    finally:
+        enroll_face.sys.argv = saved
+
+
 TESTS = [
     test_face_box_good,
     test_face_box_low_score,
@@ -149,6 +206,11 @@ TESTS = [
     test_report_empty_pairs,
     test_enrolment_uses_the_same_camera_ladder_as_the_daemon,
     test_an_explicit_argv_camera_still_wins,
+    test_parse_name_arg_forms,
+    test_parse_name_arg_rejects_bad_names,
+    test_save_writes_gallery_file_in_a_temp_dir,
+    test_save_without_path_is_still_the_owner_file,
+    test_main_rejects_a_bad_name_before_touching_any_camera,
 ]
 
 

@@ -1184,6 +1184,12 @@ def build_dynamic_prompt(
             f"\nYour optical sensors are continuously monitoring the environment. Current feed:\n{visual_ctx}"
             f"\nIf asked 'what do you see?', 'who is here?', or 'what am I holding?' — use this data directly.\n"
         )
+    # WP-3.5: one ACTIVE WINDOW line; absence / privacy are stated as such.
+    try:
+        from modules import screen_context
+        state_parts.append("\n" + screen_context.prompt_line() + "\n")
+    except Exception:  # noqa: BLE001 - the prompt must build without it
+        pass
     prompt_parts.append("".join(state_parts))
 
     # --- Layer 5: Brevity override — appended last so it dominates ---

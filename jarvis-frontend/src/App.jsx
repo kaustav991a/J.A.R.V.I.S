@@ -27,6 +27,7 @@ import DataOverlay from "./components/DataOverlay";
 import ChatPanel from "./components/ChatPanel";
 import GestureGuide from "./components/GestureGuide";
 import GestureChip from "./components/GestureChip";
+import GestureCursor from "./components/GestureCursor";
 import AgentTrace from "./components/AgentTrace";
 import MicIndicator from "./components/MicIndicator";
 import TaskHud from "./components/TaskHud";
@@ -1005,6 +1006,7 @@ function App() {
                     <button
                       type="button"
                       className="activity-stage__close"
+                      data-gesture-target="close"
                       onClick={() => setIsCameraOpen(false)}
                     >
                       ✕ CLOSE
@@ -1030,6 +1032,7 @@ function App() {
                     <button
                       type="button"
                       className="activity-stage__close"
+                      data-gesture-target="close"
                       onClick={() => setIsBrowserOpen(false)}
                     >
                       ✕ CLOSE
@@ -1055,6 +1058,7 @@ function App() {
                     <button
                       type="button"
                       className="activity-stage__close"
+                      data-gesture-target="close"
                       onClick={() => setIsMapOpen(false)}
                     >
                       ✕ CLOSE
@@ -1110,6 +1114,9 @@ function App() {
         gesture={gestureState}
         onClose={() => setIsGestureGuideOpen(false)}
       />
+
+      {/* WP-3.3: HUD reticle from the gesture.cursor bus stream (click-through) */}
+      <GestureCursor />
 
       {/* G4: compact always-on gesture-state pill; click opens the guide */}
       <GestureChip

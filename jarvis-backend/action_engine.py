@@ -34,7 +34,8 @@ from governance_manager import governance_manager, GovernanceSignal
 # Phase 6 – GitHub Specialist
 from modules.github_agent import GitHubAgent
 # Phase 6 – Android TV ADB Specialist
-from modules.tv_agent import TVAgent
+from modules.tv_agent import TVAgent, parse_tv_addr, resolve_tv_endpoint
+from modules.config import get_settings
 # Phase 8.2 – OS Macro Engine
 from modules.macro_agent import MacroAgent
 from modules.web_agent import WebAgent
@@ -232,9 +233,16 @@ class ActionEngine:
         self.protected_folders = PROTECTED_FOLDERS
         
         # --- SMART HOME: DYNAMIC TV DETAILS ---
-        self.tv_ip = "192.168.0.108" 
+        # The address comes from settings (`jarvis_tv_ip`), never from source. Empty
+        # means "discover it on first use" (see _connect_tv) -- nothing blocks here.
+        _cfg_tv = parse_tv_addr(get_settings().jarvis_tv_ip)
+        self.tv_ip = _cfg_tv[0] if _cfg_tv else ""
+        self._tv_ip_discovered = False
+        self._tv_failure = ""     # plain reason the last _connect_tv gave up
         self.tv_config_file = "tv_config.json"
         self.tv_port = self._load_tv_port()
+        if _cfg_tv and ":" in (get_settings().jarvis_tv_ip or ""):
+            self.tv_port = _cfg_tv[1]
         self.adb_device = None
         self.signer = self._get_adb_signer()
 
@@ -1535,7 +1543,9 @@ class ActionEngine:
         when he is not there to be seen by the camera.
         """
         try:
-            from gesture_daemon import gesture_daemon as daemon
+            # WP-3.2: whichever backend is live (in-thread daemon, or the P2 proxy).
+            from gesture_daemon import active_daemon
+            daemon = active_daemon()
         except Exception as e:  # noqa: BLE001
             return f"I could not reach the gesture daemon, Sir: {e}"
         if daemon is None or not getattr(daemon, "running", False):
@@ -2330,13 +2340,28 @@ class ActionEngine:
         if self.adb_device and self.adb_device.available:
             return True
 
+        if not self.tv_ip:
+            # No configured TV: bounded mDNS discovery (runs in the handler's worker
+            # thread, like every other engine handler -- never on the event loop).
+            endpoint = resolve_tv_endpoint()
+            if endpoint is None:
+                self._tv_failure = ("I am unable to reach the TV, sir: no TV is configured and none "
+                                    "answered on the network. Set jarvis_tv_ip or switch it on.")
+                print(f"[ACTION ENGINE] {self._tv_failure}")
+                return False
+            self.tv_ip, self.tv_port = endpoint
+            self._tv_ip_discovered = True
+
         print(f"[ACTION ENGINE] Attempting TV uplink at {self.tv_ip}:{self.tv_port}...")
         self.adb_device = AdbDeviceTcp(self.tv_ip, self.tv_port, default_transport_timeout_s=9.)
-        
+        self._tv_failure = ("I am unable to reach the TV, sir: it did not respond. "
+                            "It may be powered off.")
+
         try:
             # FAST PATH: Try the last known port (should be instant)
             self.adb_device.connect(rsa_keys=[self.signer])
             print("[+] Connected to TV instantly.")
+            self._tv_failure = ""
             return True
         except Exception as e:
             print(f"[ACTION ENGINE] Primary connection failed: {e}. Launching Radar...")
@@ -2356,19 +2381,29 @@ class ActionEngine:
                 try:
                     self.adb_device.connect(rsa_keys=[self.signer])
                     print(f"[+] Reconnected to TV at {self.tv_ip}:{self.tv_port}")
+                    self._tv_failure = ""
                     return True
                 except Exception as e2:
                     print(f"[!] Failed to connect after sweep: {e2}")
+                    self._forget_discovered_tv()
                     return False
             else:
                 print("[!] No Android TV devices found broadcasting on that IP.")
+                self._forget_discovered_tv()
                 return False
+
+    def _forget_discovered_tv(self) -> None:
+        """A discovered (not configured) address that stopped answering is stale:
+        drop it so the next command discovers again instead of retrying a ghost."""
+        if self._tv_ip_discovered:
+            self.tv_ip = ""
+            self._tv_ip_discovered = False
 
     def _control_tv(self, command: str) -> str:
         print(f"[ACTION ENGINE] Initiating TV protocol: {command}")
         
         if not self._connect_tv():
-            return "Dining Room TV is offline or out of reach, sir. It may be powered off."
+            return self._tv_failure or "Dining Room TV is offline or out of reach, sir. It may be powered off."
 
         key_map = {
             "power": "26", "home": "3", "mute": "164",
@@ -2527,6 +2562,10 @@ class ActionEngine:
 
         # 1. THE LIGHTNING CHECK: Only attempt a heavy connection if the port is physically open
         if not (self.adb_device and self.adb_device.available):
+            if not self.tv_ip:
+                # Nothing configured: a status poll must not trigger a multi-second
+                # mDNS browse. Absence is reported as absence.
+                return {"status": "offline", "power": "off", "app": "none"}
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(2.0) # Increased timeout for slow Android TV ADB ports
             try:
@@ -3155,9 +3194,23 @@ class ActionEngine:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
+    _CHROME_FALLBACK_PATH = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+
+    def _resolve_chrome_path(self) -> str:
+        """Chrome via the startup AppIndexer (Start Menu + App Paths); the old
+        fixed install path is only the fallback when the index cannot resolve it."""
+        try:
+            from modules.os_agent import AppIndexer
+            _name, path = AppIndexer.get().resolve("chrome")
+            if path:
+                return path
+        except Exception as exc:
+            print(f"[ACTION ENGINE] AppIndexer could not resolve chrome: {exc}")
+        return self._CHROME_FALLBACK_PATH
+
     def _play_music(self, target: str) -> str:
         print(f"[ACTION ENGINE] Playing music: {target}")
-        chrome_path = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        chrome_path = self._resolve_chrome_path()
 
         # §6.8.2 wave 2: the service words used to be stripped as SUBSTRINGS, so
         # "on" was removed from the middle of ordinary titles — "Moonlight"

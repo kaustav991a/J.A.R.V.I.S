@@ -1,4 +1,8 @@
 """
+DEPRECATED (WP-3.6): superseded by modules/tv_agent.py (pure-Python ADB, address
+from settings ``jarvis_tv_ip`` via one shared resolver). Kept (with its harness)
+until the owner signs off on deletion; do not add new callers.
+
 Phase 6 Skill Pack — Android TV ADB Agent (subprocess-based)
 =============================================================
 Controls the user's Android TV over Wi-Fi ADB using the adb executable

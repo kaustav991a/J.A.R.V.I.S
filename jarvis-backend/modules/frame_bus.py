@@ -41,6 +41,19 @@ _frame = None
 _seq = 0                 # monotonic; lets a reader wait for a genuinely NEW frame
 _stamp = 0.0
 _source: str | None = None
+# Optional cross-process reader (shm_frame.SharedFrameReader, duck-typed so this
+# module imports nothing). Consulted ONLY when nothing was published in-process.
+_reader = None
+
+
+def attach_reader(reader) -> None:
+    """Attach a shared-memory reader (or None to detach). In-process publishes win."""
+    global _reader
+    _reader = reader
+
+
+def _use_shm() -> bool:
+    return _reader is not None and _seq == 0
 
 
 def publish(frame, source: str | None = None, now: float | None = None) -> int:
@@ -68,6 +81,16 @@ def latest(max_age_s: float = DEFAULT_MAX_AGE_S, after_seq: int | None = None,
     """
     t = time.monotonic() if now is None else now
     with _lock:
+        if _use_shm():
+            reader = _reader
+        else:
+            reader = None
+    if reader is not None:
+        try:
+            return reader.latest(max_age_s=max_age_s, after_seq=after_seq, now=now)
+        except Exception:
+            return None
+    with _lock:
         if _frame is None or _seq == 0:
             return None
         if max_age_s is not None and (t - _stamp) > max_age_s:
@@ -84,7 +107,14 @@ def active(max_age_s: float = DEFAULT_MAX_AGE_S, now: float | None = None) -> bo
     """True when a camera owner is currently feeding the bus."""
     t = time.monotonic() if now is None else now
     with _lock:
-        return _frame is not None and _seq > 0 and (t - _stamp) <= max_age_s
+        reader = _reader if _use_shm() else None
+        if reader is None:
+            return _frame is not None and _seq > 0 and (t - _stamp) <= max_age_s
+    try:
+        a = reader.age(now=now)
+    except Exception:
+        return False
+    return a is not None and a <= max_age_s
 
 
 def source() -> str | None:
@@ -97,7 +127,13 @@ def age(now: float | None = None) -> float | None:
     """Seconds since the last publish, or None if nothing was ever published."""
     t = time.monotonic() if now is None else now
     with _lock:
-        return None if _seq == 0 else t - _stamp
+        reader = _reader if _use_shm() else None
+        if reader is None:
+            return None if _seq == 0 else t - _stamp
+    try:
+        return reader.age(now=now)
+    except Exception:
+        return None
 
 
 def clear() -> None:

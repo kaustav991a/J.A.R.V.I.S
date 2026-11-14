@@ -182,19 +182,57 @@ def _call_ollama_vision(img_b64: str, prompt: str = _SCREEN_PROMPT) -> str:
     response.raise_for_status()
     return response.json().get("response", "")
 
+#: WP-3.5: a cached frame from the screen-context daemon is used when this fresh.
+CACHED_FRAME_MAX_AGE_S = 3.0
+
+_PRIVATE_WINDOW_REPLY = (
+    "I cannot see the active window: it is on the private list, so I have not "
+    "looked at it and cannot describe it."
+)
+
+
+def _cached_frame_b64():
+    """(img_b64 | None, refusal | None) from the screen-context daemon.
+
+    Excluded active window -> a refusal (never describe it). Fresh cached frame ->
+    its base64. Anything else (no daemon, stale, cold) -> (None, None): capture as
+    before. Never raises.
+    """
+    try:
+        from modules import screen_context
+        snap = screen_context.current_context(probe=True)
+    except Exception:                      # noqa: BLE001
+        return None, None
+    if snap is None or snap.read_age_s > CACHED_FRAME_MAX_AGE_S:
+        return None, None
+    if snap.payload.excluded:
+        return None, _PRIVATE_WINDOW_REPLY
+    if snap.jpeg and snap.frame_age_s is not None and snap.frame_age_s <= CACHED_FRAME_MAX_AGE_S:
+        return snap.jpeg_b64(), None
+    return None, None
+
+
 def read_active_screen() -> str:
     """Captures the primary monitor and extracts context using a Vision-Language Model (VLM)."""
     try:
-        import pyautogui
-        
-        # 1. Capture screenshot
-        screenshot = pyautogui.screenshot()
-        
-        # 2. Compress and convert to base64
-        buffered = BytesIO()
-        screenshot.save(buffered, format="JPEG", quality=75) # Optimize size for fast API transfer
-        img_b64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        
+        cached_b64, refusal = _cached_frame_b64()
+        if refusal:
+            return refusal
+
+        if cached_b64:
+            img_b64 = cached_b64
+            print("[SCREEN READER] using the cached active-window frame.", flush=True)
+        else:
+            import pyautogui
+
+            # 1. Capture screenshot
+            screenshot = pyautogui.screenshot()
+
+            # 2. Compress and convert to base64
+            buffered = BytesIO()
+            screenshot.save(buffered, format="JPEG", quality=75) # Optimize size for fast API transfer
+            img_b64 = base64.b64encode(buffered.getvalue()).decode("utf-8")
+
         print(f"[SCREEN READER] Uploading screenshot to {VLM_PROVIDER.upper()} Vision Model...")
 
         # F-61: hand the model the window list rather than letting it invent one.

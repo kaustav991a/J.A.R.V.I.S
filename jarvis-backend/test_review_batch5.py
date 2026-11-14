@@ -97,30 +97,34 @@ class _Boom(Exception):
     pass
 
 
+def _boom_daemon(av):
+    """WP-3.4: perception is a SensorDaemon now; the old `_daemon_loop`/`_one_pass`
+    pair is the base `_run` + `_tick`. The recovery contract is the same."""
+    daemon = av.AmbientVisionDaemon(interval=0.001)
+    daemon.BACKOFF_S = (0.0,)
+    return daemon
+
+
 def test_a_raising_pass_does_not_kill_the_loop():
-    """`_daemon_loop` had no try at all. One raise out of model.predict, cv2 or
-    DeepFace ended the thread — with `running` still True, so `start()` was a
-    no-op ever after."""
+    """One raise out of the model, cv2 or a malformed frame must not end the
+    thread — and a later good pass must carry on."""
     import ambient_vision as av
 
     _reset_cache()
-    daemon = av.AmbientVisionDaemon(interval=0.01)
-    daemon.idle_interval = 0.01
+    daemon = _boom_daemon(av)
     calls = []
 
-    def _flaky(cv2):
+    def _flaky():
         calls.append(1)
         if len(calls) <= 2:
             raise _Boom("a malformed frame")
         if len(calls) >= 4:
-            daemon.running = False      # let the test end
-        # a good pass: touch the cache the way a real one would
+            daemon._stop.set()          # let the test end
         av.shared_optical_cache["camera_active"] = True
         av.shared_optical_cache["last_updated"] = time.time()
 
-    daemon._one_pass = _flaky
-    daemon.running = True
-    daemon._daemon_loop()
+    daemon._analyse = _flaky
+    daemon._run()
 
     check(len(calls) >= 4,
           f"the loop survived two raising passes and kept going; {len(calls)} passes")
@@ -137,16 +141,14 @@ def test_a_failing_pass_reports_BLIND_rather_than_empty():
     _reset_cache()
     av.shared_optical_cache["camera_active"] = True
     av.shared_optical_cache["last_updated"] = time.time()
-    daemon = av.AmbientVisionDaemon(interval=0.01)
-    daemon.idle_interval = 0.01
+    daemon = _boom_daemon(av)
 
-    def _always_boom(cv2):
-        daemon.running = False
+    def _always_boom():
+        daemon._stop.set()
         raise _Boom("cv2 exploded")
 
-    daemon._one_pass = _always_boom
-    daemon.running = True
-    daemon._daemon_loop()
+    daemon._analyse = _always_boom
+    daemon._run()
 
     check(av.shared_optical_cache["camera_active"] is False,
           "a failed pass reports the camera as OFFLINE, not as seeing nothing")
@@ -158,39 +160,36 @@ def test_persistent_failure_stands_the_daemon_down_loudly():
     import ambient_vision as av
 
     _reset_cache()
-    daemon = av.AmbientVisionDaemon(interval=0.001)
-    daemon.idle_interval = 0.001
+    daemon = _boom_daemon(av)
     seen = []
 
-    def _always_boom(cv2):
+    def _always_boom():
         seen.append(1)
         raise _Boom("the camera is gone")
 
-    daemon._one_pass = _always_boom
-    daemon.running = True
-    daemon._daemon_loop()
+    daemon._analyse = _always_boom
+    daemon._run()
 
     check(len(seen) == 5, f"it gave up after five consecutive failures; {len(seen)}")
-    check(daemon.running is False, "and stopped rather than spinning")
+    check(daemon.health().state == "failed", "and stopped rather than spinning")
     check(av.shared_optical_cache.get("daemon_error") is not None,
           "recording WHY, so the state is diagnosable")
     _reset_cache()
 
 
 def test_a_dead_thread_can_be_restarted():
-    """`if not self.running` was a one-way door: the thread died with running
-    still True, so every later start() did nothing."""
+    """A thread that died must be revivable by start() (the supervisor's door)."""
     import ambient_vision as av
 
     _reset_cache()
     daemon = av.AmbientVisionDaemon(interval=0.01)
     passes = []
 
-    def _one(cv2):
+    def _one():
         passes.append(1)
-        daemon.running = False
+        daemon._stop.set()
 
-    daemon._one_pass = _one
+    daemon._analyse = _one
     daemon.start()
     for _ in range(200):                      # let the thread finish
         if daemon.thread and not daemon.thread.is_alive():
@@ -199,37 +198,26 @@ def test_a_dead_thread_can_be_restarted():
     check(daemon.thread is not None and not daemon.thread.is_alive(),
           "the first thread has exited")
 
-    daemon.running = True                     # the exact stuck state
     daemon.start()
     for _ in range(200):
         if len(passes) >= 2:
             break
         time.sleep(0.01)
-    daemon.running = False
+    daemon.stop()
     check(len(passes) >= 2, f"start() revived a dead thread; {len(passes)} passes")
     _reset_cache()
 
 
 # ── P3: the face crop ───────────────────────────────────────────────────────
 
-def test_the_face_crop_is_anchored_and_removed_in_a_finally():
-    """A cropped photo of whoever is in the room, written unencrypted. The path
-    was relative, so it followed whoever launched the process — the same defect
-    memory.py's CHROMA_PATH had, with a much worse payload."""
-    import ambient_vision as av
-
-    check(os.path.isabs(av._TEMP_DIR), "the temp directory is absolute")
-    check(pathlib.Path(av._TEMP_DIR).resolve() == HERE.resolve(),
-          "and anchored on the backend directory, not the CWD")
-
+def test_no_face_crop_is_ever_written():
+    """A cropped photo of whoever is in the room, written unencrypted, was the
+    original defect. WP-3.4 removed the file outright rather than guarding it:
+    identity is matched in memory (ONNX), so there is nothing to clean up."""
     src = (HERE / "ambient_vision.py").read_text(encoding="utf-8", errors="replace")
-    check('temp_path = "temp_ambient_face.jpg"' not in src,
-          "the bare relative path is gone")
-    check("_TEMP_DIR" in src and "os.path.join(_TEMP_DIR" in src,
-          "the write goes through the anchored directory")
-    block = src.split("temp_path = os.path.join(_TEMP_DIR", 1)[1]
-    check("finally:" in block.split("def ", 1)[0],
-          "and the removal is in a finally, not straight-line code")
+    for needle in ("temp_ambient_face", "_TEMP_DIR", "imwrite", "tempfile",
+                   "DeepFace", "deepface", "emotion_detector"):
+        check(needle not in src, f"ambient_vision.py holds no {needle!r}")
 
 
 def test_no_face_crop_is_left_lying_in_the_repo():

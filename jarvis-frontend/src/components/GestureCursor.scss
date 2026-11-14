@@ -1,0 +1,55 @@
+// WP-3.3 — HUD gesture reticle. Click-through, above the HUD, below the lock/auth
+// overlays. Position is driven by an inline transform from the cursor stream.
+
+$gc-cyan: #00e5ff;
+
+.gesture-cursor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 8500;
+  width: 40px;
+  height: 40px;
+  margin: -20px 0 0 -20px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  will-change: transform;
+
+  &.is-visible { opacity: 1; }
+
+  svg { display: block; overflow: visible; }
+
+  &__ring-bg {
+    fill: none;
+    stroke: rgba(0, 229, 255, 0.28);
+    stroke-width: 1.5;
+  }
+  &__ring {
+    fill: none;
+    stroke: $gc-cyan;
+    stroke-width: 3;
+    stroke-linecap: round;
+    filter: drop-shadow(0 0 4px rgba(0, 229, 255, 0.8));
+  }
+  &__dot { fill: $gc-cyan; }
+  &__tick {
+    stroke: rgba(0, 229, 255, 0.7);
+    stroke-width: 1.5;
+    fill: none;
+  }
+}
+
+// The widget control currently under the reticle.
+.is-gesture-hover {
+  outline: 2px solid rgba(0, 229, 255, 0.85);
+  outline-offset: 2px;
+  box-shadow: 0 0 14px rgba(0, 229, 255, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gesture-cursor {
+    transition: none;
+    &__ring { filter: none; }
+  }
+}

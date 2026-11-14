@@ -444,7 +444,7 @@ def _load_bridge(commit_calls):
 
     class FakeSpeaker:
         @staticmethod
-        async def speak_stream(it):
+        async def speak_stream(it, **_kw):
             out = []
             async for s in it:
                 spoke.append(s)

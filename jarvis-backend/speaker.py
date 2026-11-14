@@ -222,6 +222,8 @@ class _Utterance:
         self.cur_text = ""
         self.spoken: list[str] = []
         self.first_split = True
+        self.on_first_audio = None      # set by speak_stream; fired once, on the tts-play thread
+        self.first_audio_t = None       # time.monotonic() when the first clip started playing
 
     def stopped(self) -> bool:
         return _generation != self.gen
@@ -442,9 +444,12 @@ async def speak_text(text, *, priority=Priority.USER, utterance_id=None):
 
 
 async def speak_stream(sentences: AsyncIterator[str], *, priority=Priority.USER,
-                       utterance_id=None) -> str:
+                       utterance_id=None, on_first_audio=None) -> str:
     """Speak sentences as an async iterator yields them; returns what was actually
-    spoken (shorter than the input when stop_audio() cut it off)."""
+    spoken (shorter than the input when stop_audio() cut it off).
+
+    `on_first_audio()` (optional) is called exactly once, when the first clip of the
+    utterance starts playing (on the tts-play thread: keep it to recording a timestamp)."""
     global is_system_speaking
     gen = _generation
 
@@ -462,6 +467,7 @@ async def speak_stream(sentences: AsyncIterator[str], *, priority=Priority.USER,
         is_system_speaking = True
         stop_speaking_flag.clear()
         u = _begin_utterance(gen, priority, utterance_id)
+        u.on_first_audio = on_first_audio
         try:
             await _run_pieces(u, _guarded())
         except Exception as e:
@@ -533,6 +539,21 @@ async def _synth_clip(text: str, pitch: str, rate: str) -> _Clip:
     return _Clip(mp3, pcm, max(dur, 0.001))
 
 
+def _mark_first_audio(u: "_Utterance", t: float) -> None:
+    """Stamp the first moment audio plays and fire the caller's callback exactly once.
+    A callback fault never reaches playback."""
+    if u.first_audio_t is not None:
+        return
+    u.first_audio_t = t
+    cb = u.on_first_audio
+    if cb is None:
+        return
+    try:
+        cb()
+    except Exception as e:  # noqa: BLE001
+        _slog.warn("on_first_audio callback failed", err=f"{type(e).__name__}: {e}")
+
+
 def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
     """Runs on the `tts-play` thread. True = played to the end, False = stopped."""
     out = _get_output()
@@ -540,6 +561,7 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
         return False
     out.start(clip)
     t0 = time.monotonic()
+    _mark_first_audio(u, t0)
     pushed = 0
     last_level = 0.0
     n = len(clip.pcm) if clip.pcm is not None else 0

@@ -21,6 +21,7 @@ G4 capture UX:
 
 Run:   venv\Scripts\python.exe enroll_face.py            (camera, 12 samples)
        venv\Scripts\python.exe enroll_face.py --from-image known_faces\kaustav.jpg
+       ... --name MARIA     (WP-3.4) enrol a named person into models/identities/MARIA.npz
 Keys:  ESC abort · S save early (once >= 3 samples)
 Env:   JARVIS_CAM / JARVIS_CAM_RES / JARVIS_CAM_MIRROR — same as gesture_spike.py
        JARVIS_OWNER            owner name stamped into the db (default KAUSTAV)
@@ -42,7 +43,8 @@ try:  # standalone script — pull JARVIS_CAM etc. from .env like main.py does
 except ImportError:
     pass
 
-from modules.face_gate import DETECT_MODEL, OWNER_DB, RECOG_MODEL, cosine_best
+from modules.face_gate import (DETECT_MODEL, OWNER_DB, RECOG_MODEL, cosine_best,
+                               gallery_path, valid_identity_name)
 
 SAMPLES = 12
 GAP_S = 0.35        # min spacing so we don't grab 12 copies of one frame
@@ -146,17 +148,53 @@ def blur_var(rec, frame, face) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def save(feats, owner):
+def parse_name_arg(argv):
+    """Pull `--name NAME` / `--name=NAME` out of an argv list (without argv[0]).
+
+    Returns (name | None, remaining_args, error | None). The name is validated
+    here, before any camera or model is touched: letters, digits, `_`, `-`
+    only — no path separators, dots or traversal. Pure; harness-tested."""
+    rest, name, err, i = [], None, None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--name":
+            if i + 1 >= len(argv):
+                err = "--name needs a value"
+                break
+            name, i = argv[i + 1], i + 2
+            continue
+        if a.startswith("--name="):
+            name, i = a[len("--name="):], i + 1
+            continue
+        rest.append(a)
+        i += 1
+    if err is None and name is not None and not valid_identity_name(name):
+        err = (f"invalid name {name!r}: use 1-32 letters, digits, '_' or '-' "
+               "(no path separators)")
+    return (name.upper() if name and err is None else None), rest, err
+
+
+def save(feats, owner, path=None):
     import numpy as np
-    os.makedirs(os.path.dirname(OWNER_DB), exist_ok=True)
-    np.savez(OWNER_DB, embeddings=np.array(feats), name=owner)
-    print(f"saved {len(feats)} embeddings for {owner} -> {OWNER_DB}")
+    path = path or OWNER_DB
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    np.savez(path, embeddings=np.array(feats), name=owner)
+    print(f"saved {len(feats)} embeddings for {owner} -> {path}")
 
 
 def main() -> int:
     import cv2
 
-    owner = os.getenv("JARVIS_OWNER", "KAUSTAV").upper()
+    # WP-3.4: `--name NAME` enrols a named person into the gallery instead of
+    # the owner file. Without it nothing below changes.
+    gallery_name, rest, name_err = parse_name_arg(sys.argv[1:])
+    if name_err:
+        print(f"FAIL: {name_err}")
+        return 2
+    sys.argv = [sys.argv[0]] + rest
+    target_path = gallery_path(gallery_name) if gallery_name else None
+
+    owner = gallery_name or os.getenv("JARVIS_OWNER", "KAUSTAV").upper()
     min_frac = float(os.getenv("JARVIS_ENROLL_MIN_FRAC", "0.11"))
     min_score = float(os.getenv("JARVIS_ENROLL_MIN_SCORE", "0.85"))
     min_blur = float(os.getenv("JARVIS_ENROLL_BLUR", "45"))
@@ -173,7 +211,7 @@ def main() -> int:
             print("FAIL: no face found in the image")
             return 1
         feat = rec.feature(rec.alignCrop(img, face)).flatten()
-        save([feat], owner)
+        save([feat], owner, target_path)
         return 0
 
     from modules.gesture_camera import CameraError, make_frame_source, parse_sources
@@ -273,7 +311,7 @@ def main() -> int:
     for w in report["warnings"]:
         print(f"  WARNING: {w}")
 
-    save(feats, owner)
+    save(feats, owner, target_path)
     print("verify: hold your face to the camera and run the gesture daemon — "
           "the HUD chip should show OWNER.")
     return 0

@@ -476,6 +476,56 @@ def test_speak_stream_cut_returns_spoken_prefix():
     asyncio.run(go())
 
 
+# ── 8b. on_first_audio (PIN D) ───────────────────────────────────────────────
+def test_on_first_audio():
+    async def go():
+        with Rig() as rig:
+            hits = []
+
+            def cb():
+                hits.append((time.monotonic(), threading.current_thread().name, len(rig.out.starts)))
+
+            async def gen():
+                yield "First sentence of three."
+                yield "Second sentence of three."
+                yield "Third sentence of three."
+
+            await speaker.speak_stream(gen(), on_first_audio=cb)
+            check("on_first_audio fires exactly once for a 3-sentence utterance", len(hits) == 1, str(hits))
+            check("fires when the first clip starts (1 start so far), on the tts-play thread",
+                  hits and hits[0][2] == 1 and hits[0][1].startswith("tts-play"), str(hits))
+
+            # stopped before any audio: never fires
+            hits.clear()
+            rig.out.starts.clear()
+
+            async def slow():
+                await asyncio.sleep(0.5)
+                yield "Never heard sentence here."
+
+            task = asyncio.ensure_future(speaker.speak_stream(slow(), on_first_audio=cb))
+            await asyncio.sleep(0.05)
+            speaker.stop_audio()
+            await task
+            check("stopped before any audio: callback never fires", hits == [] and rig.out.starts == [], str(hits))
+
+            # a raising callback never breaks playback
+            rig.out.starts.clear()
+
+            def boom():
+                raise RuntimeError("callback fault")
+
+            spoken = await speaker.speak_stream(gen(), on_first_audio=boom)
+            check("callback exception does not break playback",
+                  len(rig.out.played) == 3 and spoken.count("sentence") == 3, str(rig.out.played))
+
+            # default-compatible: no callback at all
+            rig.out.starts.clear()
+            spoken = await speaker.speak_stream(gen())
+            check("omitting on_first_audio keeps the old behaviour", spoken.count("sentence") == 3, spoken)
+    asyncio.run(go())
+
+
 # ── 9. splitting + tags + sfx ────────────────────────────────────────────────
 def test_first_clause_split():
     f = speaker._split_first_clause
@@ -549,7 +599,7 @@ if __name__ == "__main__":
               test_reference_pcm_pushed, test_real_decoder_degrades_without_crashing,
               test_events_normal_and_interrupted, test_no_bus_degrades_silently,
               test_stop_audio_idempotent_and_threadsafe, test_guard_spoken_applied,
-              test_speak_stream_cut_returns_spoken_prefix, test_first_clause_split,
+              test_speak_stream_cut_returns_spoken_prefix, test_on_first_audio, test_first_clause_split,
               test_control_tags_and_prosody, test_sfx_through_output_owner, test_public_surface_kept):
         group(t)
     print(f"{passed}/{total} passed.")

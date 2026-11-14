@@ -12,6 +12,7 @@ import asyncio
 import pathlib
 import sys
 import threading
+import time
 import traceback
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -274,8 +275,9 @@ def _load_bridge(events_factory, speak_impl):
         calls = 0
 
         @staticmethod
-        async def speak_stream(it):
+        async def speak_stream(it, on_first_audio=None):
             FakeSpeaker.calls += 1
+            FakeSpeaker.on_first_audio = on_first_audio
             return await speak_impl(it)
 
     ns = {"asyncio": asyncio, "threading": threading, "speaker": FakeSpeaker,
@@ -357,9 +359,87 @@ def t_bridge():
           and res["mode"] == "spoken")
 
 
+def t_first_audio():
+    published = []
+
+    class _Bus:
+        def publish_threadsafe(self, ev):
+            published.append(ev.payload)
+
+    import modules.event_bus as _eb
+    saved = _eb.get_bus
+    _eb.get_bus = lambda: _Bus()
+    try:
+        async def send(d):
+            pass
+
+        def spoken_events(text, user, *, cancel):
+            yield ("sentence", "One.")
+            yield ("final", "One.")
+
+        async def speak_fires(it):
+            out = []
+            async for s in it:
+                out.append(s)
+                if len(out) == 1:
+                    ns_holder["sp"].on_first_audio()
+            return " ".join(out)
+
+        ns_holder = {}
+
+        async def case_spoken():
+            ns, sp = _load_bridge(spoken_events, speak_fires)
+            ns_holder["sp"] = sp
+            return await ns["_stream_voice_turn"]("hi", "KAUSTAV", send, endpoint_t=time.monotonic() - 0.5)
+        res = asyncio.run(case_spoken())
+        fa = published[-1].get("first_audio_ms") if published else None
+        check("first_audio_ms published, measured from endpoint_t",
+              isinstance(fa, (int, float)) and fa >= 500.0)
+        check("spoken turn still returns its text", res["mode"] == "spoken")
+
+        published.clear()
+
+        async def case_default():
+            ns, sp = _load_bridge(spoken_events, speak_fires)
+            ns_holder["sp"] = sp
+            return await ns["_stream_voice_turn"]("hi", "KAUSTAV", send)
+        asyncio.run(case_default())
+        fa = published[-1].get("first_audio_ms") if published else None
+        check("endpoint_t=None falls back to the turn start (>= 0)",
+              isinstance(fa, (int, float)) and fa >= 0)
+
+        published.clear()
+
+        async def silent_speak(it):
+            async for _ in it:
+                pass
+            return ""
+        async def case_unplayed():
+            ns, sp = _load_bridge(spoken_events, silent_speak)
+            return await ns["_stream_voice_turn"]("hi", "KAUSTAV", send, endpoint_t=time.monotonic())
+        asyncio.run(case_unplayed())
+        check("no audio ever played -> first_audio_ms absent",
+              bool(published) and "first_audio_ms" not in published[-1])
+
+        published.clear()
+
+        def action_events(text, user, *, cancel):
+            yield ("action", '{"actions": []}')
+            yield ("final", "")
+
+        async def case_action():
+            ns, sp = _load_bridge(action_events, _plain_speak)
+            return await ns["_stream_voice_turn"]("x", "KAUSTAV", send, endpoint_t=time.monotonic())
+        r = asyncio.run(case_action())
+        check("action turn: no VOICE_LATENCY first_audio_ms (None)",
+              r["mode"] == "action" and not any("first_audio_ms" in p for p in published))
+    finally:
+        _eb.get_bus = saved
+
+
 def t_source_pins():
     main_src = (HERE / "main.py").read_text(encoding="utf-8", errors="replace")
-    check("voice loop consumes the stream", "await _stream_voice_turn(command_text, active_user, safe_send)" in main_src)
+    check("voice loop consumes the stream", "await _stream_voice_turn(" in main_src and "command_text, active_user, safe_send, endpoint_t=_endpoint_t)" in main_src)
     check("remote channel keeps process_command", "asyncio.to_thread(process_command, command_text, user)" in main_src)
     check("stage stamps published as VOICE_LATENCY", "Ev.VOICE_LATENCY" in main_src)
     brain_src = (HERE / "brain.py").read_text(encoding="utf-8", errors="replace")
@@ -370,7 +450,7 @@ def t_source_pins():
 
 if __name__ == "__main__":
     for g in (t_fast_path, t_plain_reply, t_filler_and_cap, t_action, t_claims, t_persona_prompt,
-              t_bengali, t_cancel, t_reasoning_leak, t_failure_before_output, t_bridge, t_source_pins):
+              t_bengali, t_cancel, t_reasoning_leak, t_failure_before_output, t_bridge, t_first_audio, t_source_pins):
         group(g)
     passed = sum(_results)
     total = len(_results)

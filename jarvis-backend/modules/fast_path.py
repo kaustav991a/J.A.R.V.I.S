@@ -83,8 +83,8 @@ _RULES: list[tuple[re.Pattern, object]] = [
 
 def _gesture_toggle(on: bool) -> dict:
     try:
-        from gesture_daemon import gesture_daemon
-        gesture_daemon.set_gestures_enabled(on)
+        from gesture_daemon import active_daemon   # WP-3.2: thread daemon or P2 proxy
+        active_daemon().set_gestures_enabled(on)
         return {"say": f"Hand control {'engaged — show me your index finger to start' if on else 'off'}, Sir."}
     except Exception:
         return {"say": "Gesture system is not running, Sir."}
@@ -92,8 +92,8 @@ def _gesture_toggle(on: bool) -> dict:
 
 def _auto_lock_toggle(on: bool) -> dict:
     try:
-        from gesture_daemon import gesture_daemon
-        gesture_daemon.set_auto_lock(on)
+        from gesture_daemon import active_daemon
+        active_daemon().set_auto_lock(on)
         return {"say": f"Presence lock {'armed' if on else 'disarmed'}, Sir."}
     except Exception:
         return {"say": "Gesture system is not running, Sir."}

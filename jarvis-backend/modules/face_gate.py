@@ -190,7 +190,15 @@ class FaceGate:
                  owner_db: str = OWNER_DB,
                  threshold: float = COSINE_THRESHOLD,
                  max_faces: int = 3,
-                 uncertain_floor: float = UNCERTAIN_FLOOR):
+                 uncertain_floor: float = UNCERTAIN_FLOOR,
+                 gallery_dir: str | None = None):
+        import threading
+
+        self._gallery_dir = gallery_dir or GALLERY_DIR
+        self._gallery: dict = {}
+        self._gallery_sig = None
+        self._models_failed = False
+        self._ident_lock = threading.Lock()
         self.threshold = threshold
         self.max_faces = max_faces
         self.uncertain_floor = uncertain_floor
@@ -294,3 +302,200 @@ class FaceGate:
             # be handed a verdict that is not about the present moment, and it
             # must be able to know that.
             return self.last
+
+    # ------------------------------------------------------------------ #
+    # WP-3.4 — named identity gallery. Additive: check() above is untouched.
+
+    def _ensure_models(self) -> bool:
+        """Load detector + recogniser only (the owner file is optional here:
+        a gallery of named people is enough to identify)."""
+        if self._detector is not None and self._recognizer is not None:
+            return True
+        if self._models_failed:
+            return False
+        try:
+            import cv2
+
+            if not (os.path.exists(self._detect_model)
+                    and os.path.exists(self._recog_model)):
+                raise FileNotFoundError(
+                    f"face models missing ({self._detect_model} / {self._recog_model})")
+            self._detector = cv2.FaceDetectorYN_create(
+                self._detect_model, "", (320, 240), 0.7, 0.3, 5000)
+            self._recognizer = cv2.FaceRecognizerSF_create(self._recog_model, "")
+            return True
+        except Exception as e:  # noqa: BLE001 — identify degrades to "nobody"
+            self._models_failed = True
+            self._detector = self._recognizer = None
+            _log.warn("identify_unavailable", err=str(e))
+            return False
+
+    def _identities(self) -> dict:
+        """Owner file + gallery, reloaded when a file appears/changes/vanishes."""
+        sig = _gallery_signature(self._gallery_dir, self._owner_db)
+        if sig != self._gallery_sig:
+            self._gallery = load_gallery(self._gallery_dir, self._owner_db)
+            self._gallery_sig = sig
+        return self._gallery
+
+    def has_identities(self) -> bool:
+        try:
+            return bool(self._identities())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def identify(self, frame_bgr) -> list:
+        """Every face in the frame -> (name | None, (x, y, w, h) px, score).
+
+        name is None for a face that matches nobody enrolled (or when there is
+        no gallery at all). Never raises."""
+        try:
+            if not self._ensure_models():
+                return []
+            import numpy as np
+
+            identities = self._identities()
+            out = []
+            with self._ident_lock:
+                h, w = frame_bgr.shape[:2]
+                if self._size != (w, h):
+                    self._detector.setInputSize((w, h))
+                    self._size = (w, h)
+                _, faces = self._detector.detect(frame_bgr)
+                if faces is None or not len(faces):
+                    return []
+                faces = sorted(faces, key=lambda f: f[2] * f[3], reverse=True)
+                for f in faces[: self.max_faces]:
+                    box = tuple(float(v) for v in f[:4])
+                    best_name, best = None, -1.0
+                    if identities:
+                        feat = self._recognizer.feature(
+                            self._recognizer.alignCrop(frame_bgr, f)).flatten()
+                        nf = np.linalg.norm(feat) or 1e-9
+                        for name, feats in identities.items():
+                            for o in feats:
+                                s = float(np.dot(feat, o) / (nf * (np.linalg.norm(o) or 1e-9)))
+                                if s > best:
+                                    best, best_name = s, name
+                    out.append((best_name if best >= self.threshold else None, box, best))
+            return out
+        except Exception as e:  # noqa: BLE001
+            _log.warn("identify_fault", err=str(e))
+            return []
+
+
+# --------------------------------------------------------------------------- #
+# WP-3.4 — gallery on disk: models/identities/<NAME>.npz under BACKEND_DIR.
+
+import re as _re
+
+from modules.config import BACKEND_DIR
+from modules.jlog import get_logger as _get_logger
+
+_log = _get_logger("FACE-GATE")
+
+GALLERY_DIR = os.path.join(str(BACKEND_DIR), "models", "identities")
+_NAME_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+
+
+def valid_identity_name(name) -> bool:
+    """A name safe to use as a file stem: no separators, dots or traversal."""
+    return isinstance(name, str) and bool(_NAME_RE.fullmatch(name))
+
+
+def gallery_path(name: str, gallery_dir: str | None = None) -> str:
+    if not valid_identity_name(name):
+        raise ValueError(f"invalid identity name: {name!r}")
+    return os.path.join(gallery_dir or GALLERY_DIR, name.upper() + ".npz")
+
+
+def _gallery_signature(gallery_dir: str, owner_db: str) -> tuple:
+    sig = []
+    try:
+        names = sorted(os.listdir(gallery_dir)) if os.path.isdir(gallery_dir) else []
+    except OSError:
+        names = []
+    paths = [owner_db] + [os.path.join(gallery_dir, n) for n in names
+                          if n.lower().endswith(".npz")]
+    for p in paths:
+        try:
+            st = os.stat(p)
+            sig.append((p, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append((p, None, None))
+    return tuple(sig)
+
+
+def _read_embeddings(path: str):
+    """List of embedding vectors from one .npz, or None (logged) if unusable."""
+    try:
+        import numpy as np
+
+        with np.load(path, allow_pickle=False) as db:
+            emb = np.asarray(db["embeddings"], dtype="float32")
+            if emb.ndim != 2 or emb.shape[0] == 0 or not np.isfinite(emb).all():
+                raise ValueError(f"bad embeddings shape {emb.shape}")
+            name = str(db["name"]) if "name" in db.files else ""
+        return name, [row for row in emb]
+    except Exception as e:  # noqa: BLE001 — a bad file is skipped, never fatal
+        _log.warn("gallery_skip", file=os.path.basename(path), err=str(e))
+        return None
+
+
+def load_gallery(gallery_dir: str | None = None, owner_db: str | None = None) -> dict:
+    """{NAME: [embedding, ...]} from the owner file plus every gallery file.
+
+    Missing directory/file -> empty contribution. Corrupt file -> logged and
+    skipped. Never raises. A gallery file for the owner's name merges with it."""
+    gallery_dir = gallery_dir or GALLERY_DIR
+    out: dict = {}
+    if owner_db and os.path.isfile(owner_db):
+        got = _read_embeddings(owner_db)
+        if got is not None:
+            out.setdefault((got[0] or "OWNER").upper(), []).extend(got[1])
+    try:
+        files = sorted(os.listdir(gallery_dir)) if os.path.isdir(gallery_dir) else []
+    except OSError as e:
+        _log.warn("gallery_dir_unreadable", err=str(e))
+        files = []
+    for fn in files:
+        if not fn.lower().endswith(".npz"):
+            continue
+        stem = fn[:-4]
+        if not valid_identity_name(stem):
+            _log.warn("gallery_skip", file=fn, err="invalid name")
+            continue
+        got = _read_embeddings(os.path.join(gallery_dir, fn))
+        if got is not None:
+            out.setdefault(stem.upper(), []).extend(got[1])
+    return out
+
+
+_shared_gate = None
+_shared_gate_lock = None
+
+
+def _get_shared_gate() -> "FaceGate":
+    """Process-wide gate for identify() callers (ambient vision). Separate from
+    the gesture daemon's own FaceGate, so the two never share a detector."""
+    global _shared_gate, _shared_gate_lock
+    import threading
+
+    if _shared_gate_lock is None:
+        _shared_gate_lock = threading.Lock()
+    with _shared_gate_lock:
+        if _shared_gate is None:
+            _shared_gate = FaceGate(
+                detect_model=os.path.join(str(BACKEND_DIR), DETECT_MODEL),
+                recog_model=os.path.join(str(BACKEND_DIR), RECOG_MODEL),
+                owner_db=os.path.join(str(BACKEND_DIR), OWNER_DB))
+        return _shared_gate
+
+
+def identify(frame_bgr) -> list:
+    """Module-level convenience: list[(name | None, (x, y, w, h) px, score)]."""
+    return _get_shared_gate().identify(frame_bgr)
+
+
+def has_identities() -> bool:
+    return _get_shared_gate().has_identities()

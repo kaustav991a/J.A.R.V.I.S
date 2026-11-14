@@ -3,13 +3,31 @@
 # vision has its own __main__ for camera checks. See modules/utf8_stdout.py.
 import modules.utf8_stdout  # noqa: F401,E402
 import cv2
-# DeepFace (TensorFlow, ~295 MB measured) is EAGER here on purpose: making it lazy
-# was measured 2026-07-26 and reverted — every wake scans, so the RAM is not kept
-# saved, while the 5.35 s import lands on the first wake and risks GIL stalls
-# during the FaceAuthOverlay animation. Boot hides that cost; do not re-try this.
-from deepface import DeepFace
 import os
 import time
+
+# DeepFace pulls TensorFlow (~295 MB measured). LAZY since 2026-11-14 (MCU sprint,
+# owner's instruction): the main process does not carry it from boot.
+#
+# HISTORY — this is the SECOND time. Lazy was measured on 2026-07-26 and reverted
+# to eager, with the note "do not re-try this", for two reasons that still hold:
+#   * every wake scans, so the RAM is only saved until the FIRST wake — after that
+#     TensorFlow is loaded and stays;
+#   * the 5.35 s import now lands on that first wake's face scan and risks GIL
+#     stalls during the FaceAuthOverlay animation. Boot used to hide that cost.
+# So this change moves the cost; it does not remove it. What removes it is taking
+# `scan_for_faces` off DeepFace onto the ONNX `face_gate` (as ambient_vision was in
+# WP-3.4) — a change to the login match that needs the owner's sign-off.
+_DEEPFACE = None
+
+
+def _deepface():
+    """Import deepface once and cache the module's DeepFace class."""
+    global _DEEPFACE
+    if _DEEPFACE is None:
+        from deepface import DeepFace
+        _DEEPFACE = DeepFace
+    return _DEEPFACE
 
 # =========================
 # LOAD KNOWN IDENTITIES
@@ -229,7 +247,7 @@ def scan_for_faces(timeout=10, on_phase=None):
 
             for name, img_path in identities.items():
                 try:
-                    result = DeepFace.verify(
+                    result = _deepface().verify(
                         img1_path=temp_path,
                         img2_path=img_path,
                         model_name="OpenFace",          # 🔥 lightweight model

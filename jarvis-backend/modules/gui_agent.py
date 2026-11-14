@@ -1,4 +1,8 @@
 """
+DEPRECATED (WP-3.6): superseded by modules/human_gui_agent.py and the typed
+controllers in modules/controllers.py. Kept (with its harness) until the owner
+signs off on deletion; do not add new callers.
+
 Phase 9: GUI Automation Agent
 Provides true "Computer Use" capabilities via PyAutoGUI.
 Translates LLM intents into physical mouse/keyboard actions.
