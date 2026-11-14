@@ -36,6 +36,8 @@ import threading
 from modules.answer_provenance import answer_or_admission, refusal_sentence
 from brain import (
     process_command,
+    process_command_stream,
+    commit_stream_turn,
     synthesize_info,
     synthesize_info_gen,
     synthesize_briefing_gen,
@@ -789,6 +791,150 @@ def _sanitize_for_speech(atype: str, result: str) -> str | None:
 
 
 # =============================================================================
+# WP-2.6 — one queue-backed coroutine: process_command_stream -> speak_stream
+# The brain generator runs in a worker thread; every event crosses to the loop
+# with call_soon_threadsafe. Only the LOCAL voice door uses it — remote channels
+# (Telegram / app / bridge) keep process_command.
+# =============================================================================
+_STREAM_TURN_TASKS: set = set()
+
+
+async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
+                             speculation=None) -> dict:
+    """Run one streamed turn and speak it as it arrives.
+
+    `speculation` (WP-2.8) is a confirmed modules.speculative.Speculation: its buffered
+    events are replayed through the SAME sentence -> speak_stream path (and the same
+    action return) and the live remainder keeps flowing. The speculative stream wrote no
+    working memory, so a replayed turn commits it here via commit_stream_turn.
+
+    Returns {"mode": ..., ...}:
+      "action"   - the raw reply, to go through the existing governed dispatch
+      "spoken"   - sentences were spoken; "text" is what was actually said
+      "fallback" - the stream failed before the first sentence; use process_command
+    """
+    import time as _time
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    cancel = speculation.cancel if speculation is not None else threading.Event()
+    t0 = _time.monotonic()
+    stamps: dict = {}
+    seen: list = []          # every event consumed (the memory commit of a replay)
+
+    def _producer():
+        try:
+            for ev in process_command_stream(command_text, active_user_, cancel=cancel):
+                loop.call_soon_threadsafe(queue.put_nowait, ev)
+        except BaseException as exc:  # noqa: BLE001 - reported to the consumer
+            loop.call_soon_threadsafe(queue.put_nowait, ("error", repr(exc)))
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    producer = None
+    if speculation is not None:
+        def _sink(ev):
+            loop.call_soon_threadsafe(queue.put_nowait, ev)
+
+        _buffered, _finished = speculation.attach(_sink)
+        for _ev in _buffered:
+            queue.put_nowait(_ev)
+        if _finished:
+            queue.put_nowait(None)
+    else:
+        producer = asyncio.ensure_future(asyncio.to_thread(_producer))
+        _STREAM_TURN_TASKS.add(producer)
+        producer.add_done_callback(_STREAM_TURN_TASKS.discard)
+
+    async def _publish_latency() -> None:
+        try:
+            from modules.contracts import Ev, JarvisEvent, LatencyPayload, Source
+            from modules.event_bus import get_bus
+            payload = LatencyPayload(
+                first_sentence_ms=stamps.get("first_sentence_ms"),
+                first_audio_ms=stamps.get("first_audio_ms"),
+                speculative_hit=speculation is not None,
+            ).model_dump(mode="json", exclude_none=True)
+            print(f"[VOICE_LATENCY] {payload}", flush=True)
+            get_bus().publish_threadsafe(JarvisEvent(
+                type=Ev.VOICE_LATENCY, source=Source.BRAIN, payload=payload))
+        except Exception as _le:  # noqa: BLE001 - telemetry never breaks a turn
+            print(f"[VOICE_LATENCY] not published: {_le}", flush=True)
+
+    async def _drain_producer() -> None:
+        cancel.set()
+        if producer is None:
+            return
+        try:
+            await producer
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Peek the first meaningful event: an action (or an early failure) must not
+    # open an empty utterance on the speaker.
+    first_ev = None
+    while True:
+        ev = await queue.get()
+        if ev is None:
+            break
+        if ev[0] == "final" and first_ev is None:
+            continue
+        first_ev = ev
+        break
+
+    if first_ev is None and speculation is not None and not seen:
+        # The speculation turned out to be a turn the stream does not speculate
+        # (delegated / fast_path): it wrote and spoke nothing -- run it normally.
+        await _drain_producer()
+        return await _stream_voice_turn(command_text, active_user_, send_fn)
+
+    if first_ev is None or first_ev[0] == "error":
+        print(f"[VOICE] stream failed before the first sentence "
+              f"({first_ev[1] if first_ev else 'no events'}) — falling back.", flush=True)
+        await _drain_producer()
+        return {"mode": "fallback"}
+    if first_ev[0] == "action":
+        await _drain_producer()
+        if speculation is not None:
+            await asyncio.to_thread(commit_stream_turn, command_text,
+                                    [first_ev], active_user_)
+        return {"mode": "action", "raw": first_ev[1]}
+
+    final_text: dict = {"text": None}
+    shown: list = []
+
+    async def _sentences():
+        ev = first_ev
+        while ev is not None:
+            if interrupt_flag.is_set():
+                cancel.set()
+                break
+            kind, text = ev
+            seen.append(ev)
+            if kind == "sentence":
+                if "first_sentence_ms" not in stamps:
+                    stamps["first_sentence_ms"] = round((_time.monotonic() - t0) * 1000, 1)
+                shown.append(text)
+                await send_fn({"status": "speaking", "message": " ".join(shown)})
+                yield text
+            elif kind == "final":
+                final_text["text"] = text
+            elif kind == "error":
+                print(f"[VOICE] stream fault mid-reply: {text}", flush=True)
+                break
+            ev = await queue.get()
+
+    spoken = ""
+    try:
+        spoken = await speaker.speak_stream(_sentences())
+    finally:
+        await _drain_producer()
+    if speculation is not None:
+        await asyncio.to_thread(commit_stream_turn, command_text, seen, active_user_)
+    await _publish_latency()   # first_audio_ms stays None: the speaker owns that stamp
+    return {"mode": "spoken", "text": spoken or final_text["text"] or " ".join(shown)}
+
+
+# =============================================================================
 # LATENCY OPTIMISATION — Sentence-streaming synthesis + sequential TTS
 #
 # Architecture:
@@ -1031,6 +1177,7 @@ def _spawn_lifespan_task(coro, name=None):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global proactive_agent, overnight_worker, _BUS, _GOVERNOR, _DAEMON_SUPERVISOR, _ORCHESTRATOR
+    global _VOICE_SESSION
 
     set_app_loop(asyncio.get_running_loop())
 
@@ -1224,6 +1371,43 @@ async def lifespan(app: FastAPI):
     daemon_supervisor.adopt("overnight_worker", lambda: overnight_worker.start(),
                             _spawn_lifespan_task(overnight_worker.start(), "overnight_worker"))
 
+    # --- WP-2.7: the voice loop leaves the socket. The shared AudioHub +
+    #     KeywordSpotter (PIN B) come up first so the session's first capture
+    #     already reads the hub; then barge-in; then the VoiceSession itself as
+    #     a supervised task. Every step degrades to the legacy path, never a crash.
+    from modules import voice_session as _vs
+    _audio_stack = None
+    _session_cfg = get_settings()
+    speaker.USE_LEGACY_PIPELINE = _session_cfg.jarvis_tts_legacy   # PIN C
+    if _session_cfg.jarvis_voice_session:
+        try:
+            from modules import wake_kws as _wake_kws
+            import recorder as _recorder
+
+            def _hub_factory():
+                from modules.audio_hub import AudioHub
+                return AudioHub()
+
+            _audio_stack = await _vs.start_audio_stack(
+                hub_factory=_hub_factory, kws=_wake_kws, recorder=_recorder,
+                supervisor=daemon_supervisor)
+            if _session_cfg.jarvis_barge_in:
+                from modules.barge_in import BargeIn
+                _vs.start_barge_in(
+                    _audio_stack, barge_factory=BargeIn, bus=_BUS,
+                    stop_fn=speaker.stop_audio, interrupt_flag=interrupt_flag,
+                    set_state=_ORCHESTRATOR.set_voice_state, enabled=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[VOICE] audio stack skipped, legacy microphone path stays: {e}", flush=True)
+        try:
+            _VOICE_SESSION = _build_voice_session(_BUS, _ORCHESTRATOR)
+            _vsess_task = _VOICE_SESSION.start(_spawn_lifespan_task)
+            daemon_supervisor.adopt("voice_session", lambda: _VOICE_SESSION.run(), _vsess_task)
+            print("[VOICE] voice session running (no HUD required).", flush=True)
+        except Exception as e:  # noqa: BLE001
+            _VOICE_SESSION = None
+            print(f"[VOICE] voice session failed to start, socket-owned loop stays: {e}", flush=True)
+
     # Start the health-monitor last, after all daemons are adopted.
     _supervisor_task = _spawn_lifespan_task(daemon_supervisor.start(), "daemon_supervisor")
 
@@ -1319,6 +1503,10 @@ async def lifespan(app: FastAPI):
         _fd_stop = getattr(_fd_engine, "stop", None)
         if callable(_fd_stop):
             await _bounded(asyncio.to_thread(_fd_stop), "full_duplex")
+    if _VOICE_SESSION is not None:
+        await _bounded(_VOICE_SESSION.close(), "voice_session")
+    if _audio_stack is not None:
+        await _bounded(_vs.stop_audio_stack(_audio_stack), "audio_stack")
     await _bounded(asyncio.to_thread(ambient_vision_daemon.stop), "ambient")
     try:
         from gesture_daemon import gesture_daemon
@@ -3296,6 +3484,7 @@ async def backdoor_command(req: BackdoorRequest):
 # `modules/voice_loop.py`; read its docstring before changing any of this.
 from modules import voice_loop
 from modules.voice_loop import ownership as _voice_ownership
+from modules.config import get_settings  # WP-2.7 / WP-2.6 flags (read at use, not import)
 
 
 def _claim_voice_loop(websocket) -> bool:
@@ -3369,17 +3558,1257 @@ def _ws_origin_ok(websocket) -> bool:
         return False
 
 
+async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
+                           _weather_now, before_listen=None, speculator=None):
+    """STAGE 0 (wake/standby) -> face auth -> conversation loop. ONE copy.
+
+    WP-2.7: this body used to live inside `websocket_endpoint`. It is now run by
+    both owners -- `VoiceSession` (the default, no socket involved) and
+    `_legacy_socket_voice` (JARVIS_VOICE_SESSION=0). Every security branch below
+    (F-23 retry budget, F-27 override judgement, F-35 re-ask, F-43,
+    `_identify_from_speech`, governance/CONFIRM, `_DESK_PENDING`) is the code that
+    was in the handler, moved not rewritten. What differs per owner is injected:
+    `owns()` (still the microphone owner?), `wake_wait()` (blocking wake wait),
+    `safe_send`/`sync_status_update` (one socket vs broadcast), `_weather_now`.
+    """
+    global active_user, SYSTEM_ONLINE
+    while True:
+        if not owns():
+            # Lost between turns (our socket died, or we were judged dead).
+            break
+        # ==========================================
+        # STAGE 0: DEEP SLEEP & MEMORY WIPE
+        # ==========================================
+        SYSTEM_ONLINE = False
+        # Consolidate the just-ended session into a persistent digest BEFORE wiping,
+        # using the user whose session is ending (active_user is reset below).
+        try:
+            await asyncio.to_thread(memory.consolidate_working_memory, active_user)
+        except Exception as _e:
+            print(f"[MEMORY] STAGE 0 consolidation skipped: {_e}")
+        memory.clear_working_memory()
+        active_user = "KAUSTAV" # Default back to Admin when asleep
+        
+        await safe_send({"status": "offline", "message": "SYSTEM OFFLINE // STANDBY FOR VOICE INPUT"})
+        
+        wake_phrase = await wake_wait()
+        if not owns():
+            # The wait returned because a newer connection took the loop,
+            # not because anyone spoke. Let go of the microphone.
+            print("[VOICE] stood down from the wake-word loop.", flush=True)
+            break
+        if not wake_phrase:
+            continue
+
+        # ==========================================
+        # STAGE 1A: ADMIN OVERRIDE
+        # ==========================================
+        # F-27. The attempt and the authorisation are separate questions, and
+        # conflating them is what made a substring into an identity.
+        _override_attempt = "admin override" in wake_phrase.lower()
+        _override_ok, _override_why = (
+            _admin_override_granted(wake_phrase) if _override_attempt
+            else (False, "")
+        )
+        if _override_attempt:
+            print(f"[SECURITY] F-27: spoken admin override "
+                  f"{'GRANTED' if _override_ok else 'REFUSED'} — {_override_why}",
+                  flush=True)
+        if _override_attempt and not _override_ok:
+            # Refused, and then sent to the only other door. That door may
+            # itself be broken (F-23, F-25) — which is an argument for fixing
+            # it, never for leaving this one open.
+            _refusal = ("That phrase alone does not authorise anything, Sir. "
+                        "Complete the face scan, or say it with the code.")
+            await safe_send({"status": "security_locked", "message": _refusal})
+            await speaker.speak_text(_refusal)
+
+        if _override_ok:
+            active_user = "KAUSTAV"
+            await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN OVERRIDE ACCEPTED. INITIATING BOOT...", "user": active_user})
+            await asyncio.sleep(1.0)
+            briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
+            await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
+            await speaker.speak_text(briefing_text)
+
+        # ==========================================
+        # STAGE 1B: BIOMETRIC & GUEST BOOT 
+        # ==========================================
+        else:
+            # --- OPTICAL SCANNER ACTIVATION (G6.1 synced face-auth contract) ---
+            from modules import auth_status
+            # Legacy frame kept: it drives the security barrier and is the
+            # fallback for an un-updated frontend. The auth_face_* frames drive
+            # the new synced FaceAuthOverlay.
+            await safe_send({"status": "security_locked", "message": "ACTIVATING OPTICAL SENSORS..."})
+            await safe_send(auth_status.face_frame("start"))
+
+            # Fire and forget speech so he talks while the camera boots up
+            asyncio.create_task(speaker.speak_text("Scanning biometrics."))
+
+            # The overlay HOLDS on this stage until success/fail arrives, so
+            # the animation never outruns the real (up to 10s) scan.
+            await safe_send(auth_status.face_frame("scanning"))
+
+            # Real mid-scan progress (G6.1 follow-up): scan_for_faces calls
+            # this from its worker thread the moment a face box is found and
+            # recognition starts, so the overlay lifts off the idle scan loop
+            # onto a "MATCHING" state with the actual box drawn over the live
+            # feed — instead of animating blind for the whole window.
+            # schedule_ui_update is the thread-safe leg (same one the gesture
+            # daemon uses); box arrives in pixels and travels normalised.
+            def _face_phase(stage, box=None, frame_size=None):
+                from socket_manager import schedule_ui_update
+                nbox = (auth_status.normalise_box(box, frame_size[0], frame_size[1])
+                        if box and frame_size else None)
+                schedule_ui_update(auth_status.face_frame(stage, box=nbox))
+
+            # Turn on the IP stream for up to 10 seconds to look for a face
+            detected_face = await asyncio.to_thread(
+                vision.scan_for_faces, 10, _face_phase)
+            
+            # --- BIOMETRIC SUCCESS BRANCHES ---
+            if detected_face == "KAUSTAV":
+                active_user = "KAUSTAV"
+                await safe_send(auth_status.face_frame("success", user="KAUSTAV"))
+                welcome_msg = "Facial biometrics recognized. Welcome back, Sir. All primary systems online."
+                await safe_send({"status": "security_locked", "message": welcome_msg})
+                await speaker.speak_text(welcome_msg)
+                
+                await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                await asyncio.sleep(1.0)
+                briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
+                await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
+                await speaker.speak_text(briefing_text)
+                
+            elif detected_face == "KINSHUK":
+                active_user = "KINSHUK"
+                await safe_send(auth_status.face_frame("success", user="KINSHUK"))
+                success_msg = "Biometric match. A very warm welcome to you, Mr. Kinshuk. Master Kaustav mentioned you would be logging in today. It is a distinct privilege to serve the Administrator's brother. I am unlocking the interface for you now, Sir."
+                
+                await safe_send({"status": "security_locked", "message": success_msg})
+                await speaker.speak_text(success_msg)
+                await asyncio.to_thread(memory.remember_fact, "Family", "Kinshuk is your brother. Level 2 Access.")
+                
+                await safe_send({"status": "booting", "message": "[SYSTEM] ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                await asyncio.sleep(1.0)
+                await safe_send({"status": "waking", "message": "UI UNLOCKED.", "user": active_user})
+                
+            elif detected_face == "MOUSUMI":
+                active_user = "MOUSUMI"
+                await safe_send(auth_status.face_frame("success", user="MOUSUMI"))
+                # --- CINEMATIC INTRODUCTION CEREMONY ---
+                await safe_send({"status": "security_locked", "message": "Biometric match confirmed. Initiating V.I.P. Protocol..."})
+                await speaker.speak_text("Biometric match confirmed.")
+                await asyncio.sleep(0.5)
+                
+                # Trigger the cinematic overlay
+                await safe_send({"status": "introduction_ceremony", "message": "INITIATING V.I.P. PROTOCOL...", "user": active_user})
+                await asyncio.sleep(5.0)
+                
+                intro_speech = (
+                    "Initiating V.I.P. Protocol. "
+                    "[pause:1200] "
+                    "Good evening, Miss Mousumi. "
+                    "[pause:800] "
+                    "My name is J.A.R.V.I.S. — Just A Rather Very Intelligent System. "
+                    "[pause:600] "
+                    "I serve as the primary artificial intelligence governing this household's digital infrastructure, "
+                    "security protocols, and environmental controls. "
+                    "[pause:1000] "
+                    "I have heard a great deal about you from Sir. "
+                    "[pause:400] "
+                    "And I must say, it is a genuine privilege, to finally welcome the most important person in his life, "
+                    "into our home. "
+                    "[pause:800] "
+                    "From this moment forward, consider me entirely at your service. "
+                    "[pause:400] "
+                    "Whatever you need, whenever you need it, I shall be here. "
+                    "[pause:600] "
+                    "Welcome home, Miss Mousumi."
+                )
+                
+                await safe_send({"status": "speaking", "message": intro_speech, "user": active_user})
+                await speaker.speak_text(intro_speech)
+                
+                await asyncio.sleep(1.5)
+                await safe_send({"status": "introduction_complete", "message": "V.I.P. PROTOCOL COMPLETE.", "user": active_user})
+                await asyncio.sleep(1.0)
+                await safe_send({"status": "waking", "message": "SYSTEMS ONLINE. WELCOME, MISS MOUSUMI.", "user": active_user})
+
+            # --- FALLBACK: VOICE PROTOCOL ---
+            else:
+                await safe_send(auth_status.face_frame("fail", reason="no_match"))
+                challenge_msg = "Optical scan inconclusive. Please state your name."
+                await safe_send({"status": "security_locked", "message": challenge_msg})
+                await speaker.speak_text(challenge_msg)
+                
+                await asyncio.sleep(0.8) # Hardware Breath
+
+                # F-23. Asked up to `_IDENTITY_ATTEMPTS` times, because the
+                # failure this path exists to recover from is a transcriber
+                # ending the turn inside "my name is …". One attempt made a
+                # false camera reject into a lockout.
+                #
+                # `_claimed` is what the loop resolves to: a registered name,
+                # or None meaning nobody was named in the attempts he had.
+                _claimed = None
+                _heard_nothing = False
+                for _try in range(1, _IDENTITY_ATTEMPTS + 1):
+                    await safe_send({"status": "security_listening",
+                                     "message": "AWAITING IDENTIFICATION..."})
+                    name_input = await asyncio.to_thread(listen_to_mic, None)
+
+                    _silent = (not name_input) or name_input in ["TIMEOUT", "UNKNOWN"]
+                    _claimed = None if _silent else _identify_from_speech(name_input)
+                    if _claimed:
+                        break
+
+                    if _try >= _IDENTITY_ATTEMPTS:
+                        # Budget spent. `_heard_nothing` decides whether he
+                        # gets "I could not hear you" or the denial — telling
+                        # a silent room it has been refused access is theatre,
+                        # and telling a person who spoke that nothing was
+                        # heard is a lie.
+                        _heard_nothing = _silent
+                        break
+
+                    # Three different reasons, three different sentences. The
+                    # old code had one, and used it on all of them.
+                    if _silent:
+                        _again = ("I did not catch that, Sir. Your name, "
+                                  "please.")
+                        _why = "nothing transcribed"
+                    elif _is_only_a_leadin(name_input):
+                        # The exact failure of 2026-08-08: the words arrived,
+                        # the name did not.
+                        _again = ("I caught only the beginning of that. "
+                                  "Just the name, please.")
+                        _why = f"lead-in only ({name_input!r})"
+                    else:
+                        _again = ("That name is not one I hold, Sir. Once "
+                                  "more, please.")
+                        _why = f"unrecognised ({name_input!r})"
+                    print(f"[SECURITY] F-23: identification attempt "
+                          f"{_try}/{_IDENTITY_ATTEMPTS} — {_why}; re-asking.",
+                          flush=True)
+                    await safe_send({"status": "security_locked", "message": _again})
+                    await speaker.speak_text(_again)
+                    await asyncio.sleep(0.6)
+
+                if not _claimed and _heard_nothing:
+                    cancel_msg = "I did not hear a response. Returning to standby."
+                    await safe_send({"status": "offline", "message": cancel_msg})
+                    await speaker.speak_text(cancel_msg)
+                    continue
+
+                # --- BRANCH A: KAUSTAV ---
+                if _claimed == "KAUSTAV":
+                    active_user = "KAUSTAV"
+                    welcome_msg = "Voice print recognized. Welcome back, Sir. All primary systems online."
+                    await safe_send({"status": "security_locked", "message": welcome_msg})
+                    await speaker.speak_text(welcome_msg)
+                    
+                    await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                    await asyncio.sleep(1.0)
+                    briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
+                    await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
+                    await speaker.speak_text(briefing_text)
+
+                # --- BRANCH B: KINSHUK PROTOCOL ---
+                elif _claimed == "KINSHUK":
+                    
+                    msg_rel = "Acknowledged. State your relation to the Administrator."
+                    await safe_send({"status": "security_locked", "message": msg_rel})
+                    await speaker.speak_text(msg_rel)
+                    await asyncio.sleep(0.8)
+                    
+                    # F-23, same class, second site: this challenge also had
+                    # exactly one attempt and terminated on a miss. The word
+                    # it wants is one the transcriber already renders as
+                    # "bother" and "rather" often enough to be in the alias
+                    # list, which is the argument for a retry rather than
+                    # against one.
+                    brother_aliases = ["brother", "bother", "rather", "bro"]
+                    rel_input = None
+                    for _rtry in range(1, 3):
+                        await safe_send({"status": "security_listening",
+                                         "message": "AWAITING RELATION..."})
+                        rel_input = await asyncio.to_thread(listen_to_mic, None)
+                        if rel_input and any(b in rel_input.lower() for b in brother_aliases):
+                            break
+                        if _rtry < 2:
+                            print(f"[SECURITY] F-23: relation attempt {_rtry}/2 "
+                                  f"unmatched ({rel_input!r}); re-asking.", flush=True)
+                            _r_again = "I did not catch that. Your relation to the Administrator?"
+                            await safe_send({"status": "security_locked", "message": _r_again})
+                            await speaker.speak_text(_r_again)
+                            await asyncio.sleep(0.6)
+
+                    if rel_input and any(b in rel_input.lower() for b in brother_aliases):
+                        msg_pass = "Relation verified. System challenge: Provide the authentication passkey."
+                        await safe_send({"status": "security_locked", "message": msg_pass})
+                        await speaker.speak_text(msg_pass)
+                        await asyncio.sleep(0.8)
+                        
+                        # F-23, third site. A passkey is a thing you can
+                        # mis-say, and every alias in this list exists
+                        # because the transcriber already did.
+                        passkey_aliases = ["brotherhood", "brother hood", "rather hood", "bother hood", "brother would", "brother good"]
+                        pass_input = None
+                        for _ptry in range(1, 3):
+                            await safe_send({"status": "security_listening",
+                                             "message": "AWAITING PASSKEY..."})
+                            pass_input = await asyncio.to_thread(listen_to_mic, None)
+                            if pass_input and any(p in pass_input.lower() for p in passkey_aliases):
+                                break
+                            if _ptry < 2:
+                                print(f"[SECURITY] F-23: passkey attempt {_ptry}/2 "
+                                      f"unmatched; re-asking.", flush=True)
+                                _p_again = "That is not the passkey I hold. Once more."
+                                await safe_send({"status": "security_locked", "message": _p_again})
+                                await speaker.speak_text(_p_again)
+                                await asyncio.sleep(0.6)
+
+                        if pass_input and any(p in pass_input.lower() for p in passkey_aliases):
+                            active_user = "KINSHUK" 
+                            
+                            success_msg = "Passkey accepted. A very warm welcome to you, Mr. Kinshuk. Master Kaustav mentioned you would be logging in today for your inaugural session. It is a distinct privilege to serve the Administrator's brother. Please, make yourself entirely comfortable while I unlock the interface for you, Sir."
+                            
+                            await safe_send({"status": "security_locked", "message": success_msg})
+                            await speaker.speak_text(success_msg)
+                            await asyncio.to_thread(memory.remember_fact, "Family", "Kinshuk is your brother. Level 2 Access.")
+                            
+                            await safe_send({"status": "booting", "message": "[SYSTEM] ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
+                            await asyncio.sleep(1.0)
+                            await safe_send({"status": "waking", "message": "UI UNLOCKED.", "user": active_user})
+                        else:
+                            await speaker.speak_text("Invalid passkey. Access Denied. Interaction terminated.")
+                            continue
+                    else:
+                        await speaker.speak_text("Relation mismatch. Access Denied. Interaction terminated.")
+                        continue
+
+                # --- BRANCH C: MOUSUMI (CINEMATIC CEREMONY) ---
+                elif _claimed == "MOUSUMI":
+                    active_user = "MOUSUMI"
+                    await safe_send({"status": "security_locked", "message": "Voice print accepted. Initiating V.I.P. Protocol..."})
+                    await speaker.speak_text("Voice print accepted.")
+                    await asyncio.sleep(0.5)
+                    
+                    # Trigger the cinematic overlay
+                    await safe_send({"status": "introduction_ceremony", "message": "INITIATING V.I.P. PROTOCOL...", "user": active_user})
+                    await asyncio.sleep(5.0)
+                    
+                    intro_speech = (
+                        "Initiating V.I.P. Protocol. "
+                        "[pause:1200] "
+                        "Good evening, Miss Mousumi. "
+                        "[pause:800] "
+                        "My name is J.A.R.V.I.S. — Just A Rather Very Intelligent System. "
+                        "[pause:600] "
+                        "I serve as the primary artificial intelligence governing this household's digital infrastructure, "
+                        "security protocols, and environmental controls. "
+                        "[pause:1000] "
+                        "I have heard a great deal about you from Sir. "
+                        "[pause:400] "
+                        "And I must say, it is a genuine privilege, to finally welcome the most important person in his life, "
+                        "into our home. "
+                        "[pause:800] "
+                        "From this moment forward, consider me entirely at your service. "
+                        "[pause:400] "
+                        "Whatever you need, whenever you need it, I shall be here. "
+                        "[pause:600] "
+                        "Welcome home, Miss Mousumi."
+                    )
+                    
+                    await safe_send({"status": "speaking", "message": intro_speech, "user": active_user})
+                    await speaker.speak_text(intro_speech)
+                    
+                    await asyncio.sleep(1.5)
+                    await safe_send({"status": "introduction_complete", "message": "V.I.P. PROTOCOL COMPLETE.", "user": active_user})
+                    await asyncio.sleep(1.0)
+                    await safe_send({"status": "waking", "message": "SYSTEMS ONLINE. WELCOME, MISS MOUSUMI.", "user": active_user})
+
+                # --- BRANCH D: UNKNOWN ---
+                # Reached only after `_IDENTITY_ATTEMPTS` tries, each of which
+                # said what was wrong with the last one. It is a refusal now
+                # rather than a coin toss on one cut-off sentence — and it
+                # names the way back, because the owner has stood here.
+                else:
+                    print(f"[SECURITY] F-23: identification refused after "
+                          f"{_IDENTITY_ATTEMPTS} attempts.", flush=True)
+                    final_denial = ("I'm afraid I cannot grant you access. "
+                                    "Security protocols have been engaged. "
+                                    "If you are Sir, face the camera and say "
+                                    "the wake word again.")
+                    await safe_send({"status": "security_locked", "message": final_denial})
+                    await speaker.speak_text(final_denial)
+                    continue
+
+        # ==========================================
+        # STAGE 2: THE CONTINUOUS J.A.R.V.I.S. LOOP
+        # ==========================================
+        SYSTEM_ONLINE = True
+        # Sleep/wake continuity: re-seed fresh working memory with the last
+        # session's digest so JARVIS retains immediate context of what we were doing.
+        try:
+            await asyncio.to_thread(memory.seed_from_last_digest, active_user)
+        except Exception as _e:
+            print(f"[MEMORY] Wake seed skipped: {_e}")
+        # Report Overnight Worker results finished while away (Roadmap §1.1)
+        try:
+            if overnight_worker:
+                await overnight_worker.report_pending(active_user)
+        except Exception as _e:
+            print(f"[WORKER] Wake report skipped: {_e}")
+        session_active = True
+        first_run = True # Tracks if he just booted up
+        
+        while session_active:
+            await safe_send({"status": "online", "message": "SYSTEM ONLINE // STANDBY", "user": active_user})
+            
+            # Only wait for the wake word if it's not the first run
+            if first_run:
+                jarvis_called = True
+            else:
+                jarvis_called = await asyncio.to_thread(wait_for_jarvis)
+                
+            if jarvis_called:
+                # §1.3 Full-duplex: if the user talked OVER J.A.R.V.I.S., that captured
+                # utterance IS the command — use it directly and skip the "Yes sir?".
+                _fd_pending = pop_pending_utterance()
+                # Do not say "Yes sir" right after the morning briefing, or when the
+                # user already spoke a full-duplex command.
+                if not first_run and not _fd_pending:
+                    if active_user == "MOUSUMI":
+                        await speaker.speak_text("Yes, Madam?")
+                    else:
+                        await speaker.speak_text("Yes, sir?")
+                first_run = False
+
+                # F-35: how many times the current authorisation prompt has
+                # been re-asked after an unintelligible answer. Reset on
+                # every understood turn so it can never accumulate across a
+                # session and mute a later prompt.
+                _confirm_reasks = 0
+                # ...and which prompt it is counting. The budget belongs to
+                # the PROMPT, not to the turn — see the reset below.
+                _confirm_reask_cid = None
+
+                while True:
+                    if _fd_pending:
+                        command_text = _fd_pending
+                        _fd_pending = None
+                        print(f"[FULL-DUPLEX] Using captured over-talk as command: '{command_text}'", flush=True)
+                    else:
+                        await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
+                        # WP-2.7: with barge-in on the hub no longer waits for his speech to end;
+                        # the session holds the capture until he is quiet (no-op on the legacy door).
+                        if before_listen is not None:
+                            await before_listen()
+                        command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
+                    
+                    # --- SEAMLESS CONVERSATION LOGIC ---
+                    if command_text in ["UNKNOWN", "ERROR"]:
+                        # He heard a noise but couldn't make it out.
+                        # Live-gate F-35: silence is the right answer to a
+                        # cough and the wrong one to an answered question.
+                        # An authorisation prompt that goes unintelligible
+                        # gets asked again — the owner has already spoken
+                        # once and is owed the knowledge that it did not
+                        # land. Two re-asks, then stop badgering him.
+                        if _DESK_PENDING["cid"] is not None and _confirm_reasks < 2:
+                            _confirm_reasks += 1
+                            _t = "Madam" if active_user == "MOUSUMI" else "Sir"
+                            _re_ask = (f"I didn't catch that, {_t}. "
+                                       f"Confirm, or cancel?")
+                            print(f"[GOVERNANCE] F-35: unintelligible answer to a "
+                                  f"pending confirmation — re-asking "
+                                  f"({_confirm_reasks}/2).", flush=True)
+                            await safe_send({"status": "pending_confirmation",
+                                             "action": "reask", "result": _re_ask})
+                            await speaker.speak_text(_re_ask)
+                        continue
+
+                    if command_text == "TIMEOUT" or not command_text:
+                        # Total silence for 5 seconds. User walked away or is done.
+                        # F-35: never walk away from a live authorisation
+                        # in silence. The prompt outlives the session
+                        # otherwise — governance expires it on a TTL, but
+                        # between now and then the owner believes he was
+                        # asked a question that is still open, and the desk
+                        # still holds a pinned id it could resolve later
+                        # against a turn he never connected to it.
+                        if _DESK_PENDING["cid"] is not None:
+                            governance_manager.cancel_pending(_DESK_PENDING["cid"])
+                            _DESK_PENDING["cid"] = None
+                            _t = "Madam" if active_user == "MOUSUMI" else "Sir"
+                            _lapsed = (f"The authorisation request has lapsed, {_t}. "
+                                       f"Nothing was done.")
+                            print("[GOVERNANCE] F-35: pending confirmation cancelled — "
+                                  "the session went to standby unanswered.", flush=True)
+                            await safe_send({"status": "complete", "result": _lapsed})
+                            await speaker.speak_text(_lapsed)
+                        await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
+                        break
+
+                    # If he heard an actual command, process it
+                    if command_text:
+                        command_lower = command_text.lower().strip()
+                        # F-35 reset it here on every landed turn, which was
+                        # right while the only re-ask came from a FAILED
+                        # transcription — those `continue` above this line
+                        # and never reach it. The F-43 branch below breaks
+                        # that: a non-answer to a live prompt is itself a
+                        # landed turn, so an unconditional reset here would
+                        # zero the budget on every pass and re-ask forever.
+                        # The budget belongs to the prompt, so it is keyed to
+                        # the prompt's id and survives until that changes.
+                        if _DESK_PENDING["cid"] != _confirm_reask_cid:
+                            _confirm_reask_cid = _DESK_PENDING["cid"]
+                            _confirm_reasks = 0
+
+                        # ── Barge-in (voice path): cut JARVIS off mid-speech ──
+                        # Only fires when he is actually speaking, so a bare "stop"/
+                        # "cancel" can still serve as a governance denial otherwise.
+                        _barge_words = {"stop", "quiet", "shut up", "cancel", "enough", "silence"}
+                        if command_lower.rstrip(".!?") in _barge_words:
+                            if speaker.is_system_speaking or interrupt_flag.is_set():
+                                print("[WS] Barge-in command intercepted.", flush=True)
+                                interrupt_flag.set()
+                                speaker.stop_audio()
+                                await safe_send({"status": "online", "user": active_user})
+                                continue
+
+                        # ── Phase 6: GOVERNANCE CONFIRMATION INTERCEPT (voice / WS path) ──
+                        # Armed on the desk's own pinned id, never on
+                        # `has_pending()` — see the same fix on the /api/backdoor
+                        # path above (review finding R1). A spoken "yes" must
+                        # resolve the prompt the speaker was shown, not whatever
+                        # Telegram or the overnight worker staged a moment ago.
+                        if _DESK_PENDING["cid"] is not None:
+                            _answer = _read_confirmation_answer(command_text)
+                            _is_approval = _answer == "approve"
+                            if _answer is not None:
+                                if _is_approval:
+                                    # By id, always. Never `None`.
+                                    approved_payload = governance_manager.consume_pending(_DESK_PENDING["cid"])
+                                    _DESK_PENDING["cid"] = None
+                                    if approved_payload:
+                                        atype = approved_payload.get("action_type", "unknown")
+                                        print(f"[GOVERNANCE] ✅ User approved '{atype}' — executing now.", flush=True)
+                                        await safe_send({"status": "processing_llm", "message": f"Executing authorised action: {atype}…"})
+                                        trace_id = engine.new_trace_id()
+                                        exec_meta = await engine.execute_with_retry(
+                                            approved_payload,
+                                            True,
+                                            trace_id,
+                                            governance_bypass=True,
+                                        )
+                                        result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
+                                        result_str = str(result)
+                                        await safe_send({"status": "complete", "result": result_str})
+                                        spoken = _sanitize_for_speech(atype, result_str) or result_str
+                                        asyncio.create_task(speaker.speak_text(spoken))
+                                    else:
+                                        msg = "No pending action to authorise, Sir."
+                                        await safe_send({"status": "complete", "result": msg})
+                                        asyncio.create_task(speaker.speak_text(msg))
+                                else:
+                                    _partner_note_denial(_DESK_PENDING["cid"])
+                                    governance_manager.cancel_pending(_DESK_PENDING["cid"])
+                                    _DESK_PENDING["cid"] = None
+                                    msg = "Action cancelled, Sir. Standing by."
+                                    await safe_send({"status": "complete", "result": msg})
+                                    asyncio.create_task(speaker.speak_text(msg))
+                                continue
+                            else:
+                                # F-43: the missing else, and the whole
+                                # reason row 4.1 could not pass. While a
+                                # prompt is open the next utterance is an
+                                # ANSWER — approve, deny, or not understood.
+                                # There was no third branch: an utterance
+                                # that was none of those fell straight
+                                # through and ran as a command WITH THE
+                                # PROMPT STILL ARMED. He was never told his
+                                # answer had not landed, and the pinned id
+                                # sat there for a stray "yes" minutes later
+                                # to resolve out of context.
+                                #
+                                # A failed transcription is already handled
+                                # above ("I didn't catch that"). This is the
+                                # other kind: heard perfectly, not an answer.
+                                # Both draw on one budget, so the total
+                                # badgering per prompt stays capped at two.
+                                _t = "Madam" if active_user == "MOUSUMI" else "Sir"
+                                if _confirm_reasks < 2:
+                                    _confirm_reasks += 1
+                                    _re_ask = (f"That wasn't a yes or a no, {_t}. "
+                                               f"Confirm, or cancel?")
+                                    print(f"[GOVERNANCE] F-43: a live confirmation got a "
+                                          f"non-answer — re-asking "
+                                          f"({_confirm_reasks}/2).", flush=True)
+                                    await safe_send({"status": "pending_confirmation",
+                                                     "action": "reask", "result": _re_ask})
+                                    await speaker.speak_text(_re_ask)
+                                    continue
+                                # Budget spent. Cancel it, SAY SO, and then
+                                # act on what he actually said — which is
+                                # what the remote door does, and it is the
+                                # only reading that leaves nothing armed.
+                                #
+                                # NOT `_partner_note_denial`: that records a
+                                # TERMINAL refusal and is documented for
+                                # explicit denials only. He never refused —
+                                # he said something that was not an answer.
+                                governance_manager.cancel_pending(_DESK_PENDING["cid"])
+                                _DESK_PENDING["cid"] = None
+                                _dropped = (f"I've cancelled the action I was waiting on, "
+                                            f"{_t}. Acting on what you just said.")
+                                print("[GOVERNANCE] F-43: re-ask budget spent — pending "
+                                      "cancelled, and the utterance is treated as a "
+                                      "command.", flush=True)
+                                await safe_send({"status": "complete", "result": _dropped})
+                                await speaker.speak_text(_dropped)
+                                # deliberately NO `continue`: fall through
+
+                        sleep_phrases = ["go to sleep", "shut down", "lock the system", "sleep now", "stand down", "power down"]
+                        if any(x in command_lower for x in sleep_phrases) or command_lower == "sleep":
+                            await safe_send({"status": "close_search", "message": "CLEARING DISPLAY."})
+                            await safe_send({"status": "toggle_browser", "visible": False})
+                            await safe_send({"status": "offline", "message": "SYSTEM OFFLINE."})
+                            
+                            # --- Phase 4: Save episodic memory before sleeping ---
+                            asyncio.create_task(asyncio.to_thread(episodic_memory.save_session, groq_client))
+                            
+                            if active_user == "MOUSUMI":
+                                await speaker.speak_text("Very well, Madam. Entering sleep mode. Do let me know if you require anything else.")
+                            else:
+                                await speaker.speak_text("Very well, sir. Entering sleep mode. Do let me know if you require anything else.")
+                            session_active = False
+                            break
+
+                        # --- Chat transcript panel toggle (UI-only; default hidden) ---
+                        if any(p in command_lower for p in _CHAT_HIDE_PHRASES):
+                            await safe_send({"status": "toggle_chat", "visible": False})
+                            asyncio.create_task(speaker.speak_text("Transcript hidden, Sir."))
+                            continue
+                        if any(p in command_lower for p in _CHAT_SHOW_PHRASES):
+                            await safe_send({"status": "toggle_chat", "visible": True})
+                            asyncio.create_task(speaker.speak_text("Transcript on the HUD, Sir."))
+                            continue
+
+                        # --- Background-queue status report (voice) ---
+                        if any(p in command_lower for p in _QUEUE_STATUS_PHRASES):
+                            report = await asyncio.to_thread(task_queue.spoken_status_report)
+                            await safe_send({"status": "complete", "result": report})
+                            asyncio.create_task(speaker.speak_text(report))
+                            continue
+
+                        # --- PROTOCOL OVERRIDE (LOCKDOWN) ---
+                        lockdown_phrases = ["initiate lockdown", "house party protocol", "clean slate protocol", "security override"]
+                        if any(phrase in command_text.lower() for phrase in lockdown_phrases):
+                            await safe_send({"status": "security_override", "message": "SECURITY OVERRIDE ACCEPTED. INITIATING PROTOCOL."})
+                            # Review finding R4, 2026-08-16. This used to say
+                            # "All external ports have been secured, sir." No
+                            # firewall call, no engine action, no state change
+                            # — the branch ends in `continue`. The comment
+                            # below described state that did not exist.
+                            #
+                            # It is not a harmless flourish: the same
+                            # `security_override` frame is raised for a real
+                            # intruder by background_monitor, so in context
+                            # the sentence reads as a report rather than as
+                            # theatre. A security control the owner believes
+                            # is in force and is not is worse than no control.
+                            #
+                            # Says what it does: the display changes.
+                            lockdown_msg = ("Security override accepted, sir. "
+                                            "Lockdown display engaged. I have "
+                                            "not changed any firewall or "
+                                            "network setting — say the word "
+                                            "and I will tell you what I can "
+                                            "actually do here.")
+                            await asyncio.sleep(0.5)
+                            asyncio.create_task(speaker.speak_text(lockdown_msg))
+                            continue
+
+                        # --- INTRODUCTION CEREMONY: Natural Voice Trigger ---
+                        intro_phrases = [
+                            "introduce mousumi", "introduce her", "introduction ceremony", "vip protocol",
+                            "meet mousumi", "this is mousumi", "say hello to mousumi",
+                            "introduce my girlfriend", "introduce my wife", "meet my girlfriend",
+                            "meet her", "say hi to her", "welcome mousumi", "welcome her"
+                        ]
+                        if any(phrase in command_text.lower() for phrase in intro_phrases):
+                            await safe_send({"status": "introduction_ceremony", "message": "INITIATING V.I.P. PROTOCOL...", "user": "MOUSUMI"})
+                            await asyncio.sleep(5.0)
+                            
+                            intro_speech = (
+                                "Initiating V.I.P. Protocol. "
+                                "[pause:1200] "
+                                "Good evening, Miss Mousumi. "
+                                "[pause:800] "
+                                "My name is J.A.R.V.I.S. — Just A Rather Very Intelligent System. "
+                                "[pause:600] "
+                                "I serve as the primary artificial intelligence governing this household's digital infrastructure, "
+                                "security protocols, and environmental controls. "
+                                "[pause:1000] "
+                                "I have heard a great deal about you from Sir. "
+                                "[pause:400] "
+                                "And I must say, it is a genuine privilege, to finally welcome the most important person in his life, "
+                                "into our home. "
+                                "[pause:800] "
+                                "From this moment forward, consider me entirely at your service. "
+                                "[pause:400] "
+                                "Whatever you need, whenever you need it, I shall be here. "
+                                "[pause:600] "
+                                "Welcome home, Miss Mousumi."
+                            )
+                            
+                            await safe_send({"status": "speaking", "message": intro_speech, "user": "MOUSUMI"})
+                            await speaker.speak_text(intro_speech)
+                            
+                            await asyncio.sleep(1.5)
+                            await safe_send({"status": "introduction_complete", "message": "V.I.P. PROTOCOL COMPLETE.", "user": "MOUSUMI"})
+                            await asyncio.sleep(1.0)
+                            active_user = "MOUSUMI"
+                            await safe_send({"status": "online", "message": "SYSTEMS ONLINE. WELCOME, MISS MOUSUMI.", "user": active_user})
+                            continue
+
+                        # --- INTRODUCE YOURSELF PROTOCOL ---
+                        self_intro_phrases = ["introduce yourself", "who are you", "what is your name"]
+                        command_lower = command_text.lower().strip()
+                        if any(phrase in command_lower for phrase in self_intro_phrases) or command_lower == "what are you":
+                            await safe_send({"status": "introduce_yourself", "message": "INITIATING SELF-INTRODUCTION..."})
+                            intro_text = "Allow me to introduce myself. I am J.A.R.V.I.S., the virtual artificial intelligence. I am here to assist you with a variety of tasks as best I can. 24 hours a day, 7 days a week. Importing all preferences from home interface. Systems are now fully operational."
+                            await asyncio.sleep(1.0)
+                            asyncio.create_task(speaker.speak_text(intro_text))
+                            
+                            # Let the backend go to sleep immediately. 
+                            # The frontend's onComplete timer will transition the UI to offline when the animation finishes.
+                            session_active = False
+                            break
+
+                        # --- PENDING NOTEPAD/SAVE DECISION INTERCEPT (voice path) ---
+                        _ws_cmd_lower = command_text.lower().strip()
+                        _ws_looks_like_decision = (
+                            any(w in _ws_cmd_lower.split() for w in _decision_words)
+                            and not any(w in _ws_cmd_lower for w in _jarvis_command_words)
+                            and len(_ws_cmd_lower) < 50
+                        )
+
+                        if engine._pending_notepad_decision is not None:
+                            if _ws_looks_like_decision:
+                                result_msg = await asyncio.to_thread(engine.resolve_pending_notepad_decision, command_text)
+                                await safe_send({"status": "complete", "result": result_msg})
+                                asyncio.create_task(speaker.speak_text(result_msg))
+                                continue
+                            else:
+                                print(f"[WS] Cleared stale pending notepad decision.")
+                                engine._pending_notepad_decision = None
+
+                        if engine._pending_save_decision is not None:
+                            if _ws_looks_like_decision:
+                                result_msg = await asyncio.to_thread(engine.resolve_pending_save, command_text)
+                                await safe_send({"status": "complete", "result": result_msg})
+                                asyncio.create_task(speaker.speak_text(result_msg))
+                                continue
+                            else:
+                                print(f"[WS] Cleared stale pending save decision.")
+                                engine._pending_save_decision = None
+
+                        # New valid command — clear any prior barge-in signal.
+                        interrupt_flag.clear()
+                        await safe_send({"status": "processing_llm", "message": command_text})
+
+                        try:
+                            # --- NEW: FIRE AUTONOMOUS BACKGROUND MEMORY EXTRACTION ---
+                            asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, active_user))
+                            
+                            # --- Phase 4: Log turn to episodic memory ---
+                            episodic_memory.log_turn("user", command_text, active_user)
+                            
+                            # WP-2.6: the local voice door streams — sentences
+                            # reach the speaker as they finish. An action reply
+                            # comes back raw and takes the unchanged governed
+                            # path below; a failure before the first sentence
+                            # falls back to the one-shot process_command.
+                            _streamed_spoken = None
+                            # WP-2.8: a confirmed speculation (same transcript) is
+                            # replayed; otherwise take() discards it and we run fresh.
+                            _hit = speculator.take(command_text) if speculator is not None else None
+                            if get_settings().jarvis_stream_turn:
+                                if _hit is None:
+                                    _turn = await _stream_voice_turn(command_text, active_user, safe_send)
+                                else:
+                                    _turn = await _stream_voice_turn(
+                                        command_text, active_user, safe_send, speculation=_hit)
+                            else:
+                                _turn = {"mode": "fallback"}  # JARVIS_STREAM_TURN=0: one-shot process_command
+                            if _turn["mode"] == "action":
+                                llm_response = _turn["raw"]
+                            elif _turn["mode"] == "spoken":
+                                _streamed_spoken = _turn["text"] or ""
+                                llm_response = _streamed_spoken
+                            else:
+                                llm_response = await asyncio.to_thread(process_command, command_text, active_user)
+
+                            # Unified parse spine — one tolerant extractor for
+                            # every dispatch path (fences, prose, bare/singular/
+                            # array shapes, trailing commas, truncation).
+                            _parsed = action_parser.parse(llm_response)
+                            clean_response = _parsed.preamble or action_parser.strip_fences(llm_response).strip()
+                            # The THIRD site, and the one that matters most: this
+                            # is the voice loop — the door he actually uses. The
+                            # other two got the guard when F-49 was fixed and this
+                            # one did not, so `speak_text` stripped the monologue
+                            # from the AUDIO while the HUD frame below rendered it
+                            # raw, and `episodic_memory.log_turn` further down
+                            # STORED it. Root cause #4, found by the harness that
+                            # exists to find exactly this.
+                            clean_response = reasoning_guard.guard_spoken(
+                                clean_response, fallback="")
+                            if not clean_response or clean_response.lstrip().startswith(("{", "[")):
+                                # Leftover raw JSON (e.g. empty actions) — never speak it.
+                                clean_response = ""
+                            json_match = _parsed.is_action
+
+                            if json_match:
+                                try:
+                                    actions = _normalize_os_control_batch(
+                                        _parsed.actions, command_text
+                                    )
+
+                                    # Row 10.9, same guard, second door.
+                                    if not actions:
+                                        _said = answer_or_admission(_parsed.preamble)
+                                        print(f"[MAIN] empty action list — "
+                                              f"answering rather than going "
+                                              f"quiet: {_said[:60]}", flush=True)
+                                        await safe_send({"status": "speaking",
+                                                         "message": _said})
+                                        asyncio.create_task(speaker.speak_text(_said))
+
+                                    if _parsed.preamble:
+                                        print(
+                                            f"[MAIN] Silence protocol: dropped JSON-adjacent preamble "
+                                            f"({len(_parsed.preamble)} chars)",
+                                            flush=True,
+                                        )
+
+                                    if _actions_include_satellite(actions):
+                                        await safe_send(
+                                            {"status": "satellite_uplink", "message": "ESTABLISHING SATELLITE LINK…", "result": ""}
+                                        )
+                                    else:
+                                        await safe_send({"status": "close_search", "message": "Clearing satellite display."})
+
+                                    # (uses module-level DATA_ACTIONS)
+                                    batched_data = []
+                                    has_web_search = False
+                                    for _idx, intent_json in enumerate(actions):   # F-34
+                                        atype = intent_json.get("action_type", "")
+
+                                        if atype == "read_screen":
+                                            await safe_send({"status": "scanning_screen", "message": "SCANNING OPTICAL FEED..."})
+                                            await asyncio.sleep(1.0)
+                                            
+                                        trace_id = engine.new_trace_id()
+                                        await safe_send({"status": "executing", "intent": intent_json, "trace_id": trace_id})
+                                        exec_meta = await engine.execute_with_retry(intent_json, True, trace_id)
+                                        result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
+
+                                        # ── DEEP MEMORY INTERCEPT ──────────────────────────────────────────
+                                        if atype == "memory_recall":
+                                            result_str = str(result)
+                                            if result_str and result_str.strip().startswith("[DEEP_MEMORY_DATA]"):
+                                                print("[MAIN] Intercepted DEEP_MEMORY_DATA. Routing to Deep Memory Synthesis...", flush=True)
+                                                deep_payload = result_str.strip()[len("[DEEP_MEMORY_DATA]"):].strip()
+                                                await _stream_deep_memory_speak(deep_payload, active_user, safe_send)
+                                            else:
+                                                # Phase 8.6.5: Route plain recall facts through the LLM synthesis
+                                                # pipeline instead of dumping raw semicolon-separated rows to TTS.
+                                                # Appending to batched_data lets _stream_synthesize_speak deduplicate
+                                                # and narrate the retrieved facts as a single, natural sentence.
+                                                print("[MAIN] Plain memory_recall result — routing to synthesis pipeline.", flush=True)
+                                                batched_data.append(("memory_recall", result_str))
+
+                                        elif atype in DATA_ACTIONS:
+                                            if atype == "web_search": has_web_search = True
+                                            batched_data.append((atype, result))
+                                        elif isinstance(result, str) and result.startswith("GOVERNANCE_BLOCKED:"):
+                                            blocked_action = result.split(":", 1)[1] if ":" in result else "unknown"
+                                            title = "Madam" if active_user == "MOUSUMI" else "Sir"
+                                            # F-74b, same distinction on the
+                                            # websocket door.
+                                            msg = refusal_sentence(
+                                                blocked_action,
+                                                governance_manager.is_known(blocked_action),
+                                                title)
+                                            await safe_send({"status": "complete", "result": msg})
+                                            asyncio.create_task(speaker.speak_text(msg))
+                                        elif isinstance(result, str) and result.startswith("GOVERNANCE_CONFIRM:"):
+                                            parts = result.split(":", 2)
+                                            conf_action = parts[1] if len(parts) > 1 else "unknown"
+                                            # Phase 4 item 4: pin the desk's confirmation id.
+                                            # Falls back to asking governance directly if the
+                                            # sentinel arrived without one — the approval path
+                                            # resolves BY ID ONLY now (finding R1), so an unset
+                                            # id would leave this prompt unapprovable.
+                                            _DESK_PENDING["cid"] = (
+                                                parts[2] if len(parts) > 2 and parts[2]
+                                                else governance_manager.pending_id())
+                                            title = "Madam" if active_user == "MOUSUMI" else "Sir"
+                                            _what = _confirm_disclosure(conf_action, _DESK_PENDING["cid"])
+                                            msg = _partner_confirm_text(conf_action, _DESK_PENDING["cid"], title) or (
+                                                f"Authorisation required, {title}. I would like to execute ‘{conf_action}’"
+                                                + (f" — {_what}" if _what else "")
+                                                + f". Do you authorise this action? Please say ‘confirm’ or ‘cancel’."
+                                            )
+                                            await safe_send({"status": "pending_confirmation", "action": conf_action, "result": msg})
+                                            asyncio.create_task(speaker.speak_text(msg))
+                                            # F-34: the plan stops here — this is
+                                            # the door the finding was found on.
+                                            _dropped = len(actions) - _idx - 1
+                                            if _dropped > 0:
+                                                _note = _dropped_plan_note(_dropped, title)
+                                                print(f"[VOICE] F-34: plan suspended at "
+                                                      f"'{conf_action}' — {_dropped} later "
+                                                      f"action(s) dropped: "
+                                                      f"{[a.get('action_type') for a in actions[_idx + 1:]]}",
+                                                      flush=True)
+                                                await safe_send({"status": "complete", "result": _note})
+                                                asyncio.create_task(speaker.speak_text(_note))
+                                            break
+                                        elif atype == "web_search_image":
+                                            if isinstance(result, dict) and result.get("success"):
+                                                await safe_send({"status": "search_result_image", "url": result["url"], "title": result["title"]})
+                                                asyncio.create_task(speaker.speak_text("Visual data retrieved."))
+                                            else:
+                                                asyncio.create_task(speaker.speak_text("Unable to retrieve image."))
+                                        elif atype == "close_display" or atype == "sleep_protocol":
+                                            await safe_send({"status": "close_search", "message": "CLEARING DISPLAY."})
+                                            await safe_send({"status": "toggle_browser", "visible": False})
+                                            
+                                            if atype == "sleep_protocol":
+                                                asyncio.create_task(speaker.speak_text("Displays cleared and media paused. Goodnight, sir."))
+                                            else:
+                                                asyncio.create_task(speaker.speak_text("Display cleared."))
+                                        elif atype == "open_sticky_note":
+                                            await safe_send({"status": "toggle_notepad", "visible": True})
+                                            asyncio.create_task(speaker.speak_text("Sticky note opened, sir."))
+                                        elif atype == "close_sticky_note":
+                                            await safe_send({"status": "toggle_notepad", "visible": False})
+                                            asyncio.create_task(speaker.speak_text("Sticky note closed."))
+                                        elif atype == "open_browser":
+                                            await safe_send({"status": "toggle_browser", "visible": True})
+                                            asyncio.create_task(speaker.speak_text("Browser widget opened, sir."))
+                                        elif atype == "close_browser":
+                                            await safe_send({"status": "toggle_browser", "visible": False})
+                                            asyncio.create_task(speaker.speak_text("Browser widget closed."))
+                                        elif atype == "open_calculator":
+                                            await safe_send({"status": "toggle_calculator", "visible": True})
+                                            asyncio.create_task(speaker.speak_text("Calculator opened, sir."))
+                                        elif atype == "close_calculator":
+                                            await safe_send({"status": "toggle_calculator", "visible": False})
+                                            asyncio.create_task(speaker.speak_text("Calculator closed."))
+                                        elif atype == "close_app" and result == "HUD_MEDIA_CLOSE_REQUEST":
+                                            await safe_send({"status": "close_search", "message": "Clearing HUD media."})
+                                            await safe_send({"status": "toggle_browser", "visible": False})
+                                            msg = "Stopped HUD playback, sir."
+                                            await safe_send({"status": "complete", "result": msg})
+                                            asyncio.create_task(speaker.speak_text(msg))
+                                        elif atype == "enable_focus_mode":
+                                            if proactive_agent:
+                                                from modules.routines import RoutineEngine
+                                                routine_engine = RoutineEngine(safe_send, speaker.speak_text)
+                                                await routine_engine.enable_focus_mode(proactive_agent)
+                                            else:
+                                                await safe_send({"status": "complete", "result": str(result)})
+                                                asyncio.create_task(speaker.speak_text(str(result)))
+                                        elif atype == "disable_focus_mode":
+                                            if proactive_agent:
+                                                from modules.routines import RoutineEngine
+                                                routine_engine = RoutineEngine(safe_send, speaker.speak_text)
+                                                await routine_engine.disable_focus_mode(proactive_agent)
+                                            else:
+                                                await safe_send({"status": "complete", "result": str(result)})
+                                                asyncio.create_task(speaker.speak_text(str(result)))
+                                        else:
+                                            if isinstance(result, dict) and result.get("action_type") == "hud_open_widget":
+                                                w = result.get("widget", "vitals")
+                                                await safe_send({"type": "ui_state", "open_widget": w})
+                                                msg = _hud_open_widget_message(w)
+                                                await safe_send({"status": "complete", "result": msg})
+                                                asyncio.create_task(speaker.speak_text(msg))
+                                            elif isinstance(result, dict) and result.get("action_type") == "hud_close_widget":
+                                                w = result.get("widget", "vitals")
+                                                await safe_send({"type": "ui_state", "close_widget": w})
+                                                msg = "Panel dismissed, sir."
+                                                await safe_send({"status": "complete", "result": msg})
+                                                asyncio.create_task(speaker.speak_text(msg))
+                                            elif isinstance(result, dict) and result.get("action_type") == "play_youtube":
+                                                await safe_send({"status": "play_youtube", "url": result["url"]})
+                                                msg = "Playing via YouTube embed on the HUD, sir."
+                                                await safe_send({"status": "complete", "result": msg})
+                                                asyncio.create_task(speaker.speak_text(msg))
+                                            elif atype in SILENT_PIPELINE_ACTIONS:
+                                                # Intermediate pipeline step — stay silent.
+                                                print(f"[JARVIS] Silent pipeline ({atype}): {result}")
+                                            else:
+                                                result_str = str(result)
+                                                # ── Phase 8.8: HUD DATA PAYLOAD INTERCEPT ────────────
+                                                # Detect structured JSON from list_directory /
+                                                # list_processes. Dual-route:
+                                                #   Route 1 → synthesize_info_gen (Rule 10 audio)
+                                                #   Route 2 → send_ui_update (React HUD data table)
+                                                _ui_action_payload = None
+                                                if result_str.startswith("{"):
+                                                    try:
+                                                        _parsed_result = json.loads(result_str)
+                                                        _ua = _parsed_result.get("ui_action", "")
+                                                        if _ua in ("render_file_list", "render_process_list"):
+                                                            _ui_action_payload = _parsed_result
+                                                    except (json.JSONDecodeError, AttributeError):
+                                                        pass
+
+                                                if _ui_action_payload is not None:
+                                                    print(
+                                                        f"[MAIN] HUD payload intercepted: ui_action='{_ui_action_payload.get('ui_action')}' "
+                                                        f"({len(_ui_action_payload.get('data', []))} items)",
+                                                        flush=True,
+                                                    )
+                                                    # Route 2: broadcast raw JSON to React HUD
+                                                    await send_ui_update(_ui_action_payload)
+                                                    # Route 1: synthesize audio (Rule 10 → 'displayed on screen')
+                                                    _spoken_display = await _stream_synthesize_speak(
+                                                        command_text, result_str, active_user,
+                                                        safe_send, False, sass_index=get_last_sass_index()
+                                                    )
+                                                # ── BRIEFING SYNTHESIS INTERCEPT ──────────────────────
+                                                elif result_str.startswith("[BRIEFING_DATA]"):
+                                                    await _stream_briefing_speak(
+                                                        command_text, result_str, active_user, safe_send
+                                                    )
+                                                elif result_str.startswith("[DEEP_MEMORY_DATA]"):
+                                                    deep_payload = result_str[len("[DEEP_MEMORY_DATA]"):].strip()
+                                                    await _stream_deep_memory_speak(deep_payload, active_user, safe_send)
+                                                else:
+                                                    await safe_send({"status": "complete", "result": result_str})
+                                                    # Live-gate F-37: this door spoke the engine's
+                                                    # raw return value. Its twin on the desk socket
+                                                    # has run everything through the sanitiser for a
+                                                    # long time; the VOICE door — the one actually
+                                                    # used — never did, so the owner heard
+                                                    # "Format: 'filepath|file content'. Pipe
+                                                    # separates path from content." out loud. Every
+                                                    # refusal, path leak and internal error reaches
+                                                    # TTS through here.
+                                                    spoken = _sanitize_for_speech(atype, result_str)
+                                                    if spoken is None:
+                                                        spoken = result_str
+                                                    asyncio.create_task(speaker.speak_text(spoken))
+                                        await asyncio.sleep(0.1)
+                                    # --- SYNTHESIZE ALL BATCHED DATA (STREAMING) ---
+                                    if batched_data:
+                                        combined_raw = "\n---\n".join(f"[{at}]: {str(d)}" for at, d in batched_data)
+                                        # Goal 1, row 10.4 - the same gate, on
+                                        # the third door, before the stream.
+                                        try:
+                                            from modules.answer_provenance import provenance_note
+                                            _prov = provenance_note(
+                                                command_text,
+                                                [a.get("action_type") for a in actions])
+                                        except Exception as _e:  # noqa: BLE001
+                                            _prov = None
+                                            print(f"[PROVENANCE] check failed: {_e}", flush=True)
+                                        if _prov:
+                                            print(f"[PROVENANCE] {_prov}", flush=True)
+                                            await safe_send({"status": "speaking", "message": _prov})
+                                            await speaker.speak_text(_prov)
+                                        # Phase 8.7: read sass_index from the most recent classify_intent() call
+                                        _sass = get_last_sass_index()
+                                        final_answer = await _stream_synthesize_speak(
+                                            command_text, combined_raw, active_user,
+                                            safe_send, has_web_search, sass_index=_sass
+                                        )
+                                        if not has_web_search:
+                                            await safe_send({"status": "complete", "result": final_answer})
+                                except json.JSONDecodeError:
+                                    # Row 10.9, same guard, second door.
+                                    _said = answer_or_admission(clean_response)
+                                    await safe_send({"status": "speaking", "message": _said})
+                                    asyncio.create_task(speaker.speak_text(_said))
+                            elif _streamed_spoken is not None:
+                                # Already spoken sentence by sentence (HUD frames
+                                # were sent as each one went out) — do not repeat
+                                # it through speak_text.
+                                if not _streamed_spoken.strip() and not interrupt_flag.is_set():
+                                    _said = answer_or_admission(clean_response)
+                                    await safe_send({"status": "speaking", "message": _said})
+                                    asyncio.create_task(speaker.speak_text(_said))
+                            else:
+                                _said = answer_or_admission(clean_response)
+                                await safe_send({"status": "speaking", "message": _said})
+                                asyncio.create_task(speaker.speak_text(_said))
+
+                            # --- Phase 4: Log assistant response to episodic memory (skip JSON actions) ---
+                            if not json_match:
+                                episodic_memory.log_turn("assistant", clean_response, active_user)
+                        except Exception as e:
+                            await safe_send({"status": "error", "message": f"EXECUTION FAULT: {e}"})
+                            print(f"[ERROR] WS EXECUTION FAULT: {e}", flush=True)
+                            import traceback
+                            try:
+                                with open("error.log", "a", encoding="utf-8") as errf:
+                                    errf.write(traceback.format_exc() + "\n")
+                            except Exception:
+                                pass
+                            _fault_title = "Madam" if active_user == "MOUSUMI" else "Sir"
+                            asyncio.create_task(speaker.speak_text(f"I encountered an execution fault, {_fault_title}."))
+                    # No else needed here, the loop naturally continues to `AWAITING INPUT...`
+
+
+async def _legacy_socket_voice(websocket, gone, safe_send, sync_status_update, _weather_now):
+    """The pre-WP-2.7 socket-owned voice loop (JARVIS_VOICE_SESSION=0, one release).
+
+    Claim the microphone for THIS connection (with the R5 retry), then run the shared
+    turn loop with this socket's frame writers. The caller's `finally` releases.
+    """
+    # One microphone, one wake-word loop. A second HUD (or a reloaded page
+    # whose old socket has not closed yet) stays connected and keeps
+    # receiving broadcasts, but does not start a rival listener.
+    #
+    # R5: the claim RETRIES. The common case for losing it is not a second
+    # HUD, it is the previous incarnation of this one — and that socket is
+    # already dead, it just cannot be seen to be dead until the watcher
+    # above reads the disconnect. One attempt meant a reload cost you the
+    # microphone until the backend was restarted.
+    if not _claim_voice_loop(websocket):
+        print("[VOICE] wake-word loop already owned by another HUD "
+              "connection — this one is view-only for now.", flush=True)
+        await safe_send({"status": "offline",
+                         "message": "SYSTEM OFFLINE // STANDBY FOR VOICE INPUT"})
+        while not _claim_voice_loop(websocket):
+            try:
+                await asyncio.wait_for(gone.wait(), timeout=voice_loop.CLAIM_RETRY_S)
+            except asyncio.TimeoutError:
+                pass
+            if gone.is_set():
+                # Our own client left while we were waiting our turn. The
+                # finally below unregisters; nothing else to do.
+                return
+        print("[VOICE] wake-word loop handed over to this connection.", flush=True)
+
+    # The token is ours; the DEVICE may not be yet. The outgoing owner
+    # stands down within one listen window — opening the microphone before
+    # it has is how F-11 comes back.
+    if not await asyncio.to_thread(_voice_ownership.wait_for_mic_release):
+        print("[VOICE] previous listener has not released the microphone "
+              "in time — starting anyway.", flush=True)
+    await _voice_turn_loop(
+        owns=lambda: _owns_voice_loop(websocket),
+        wake_wait=lambda: asyncio.to_thread(_wake_word_for, websocket),
+        safe_send=safe_send, sync_status_update=sync_status_update,
+        _weather_now=_weather_now)
+
+    # Reached only by standing down from the loop above. The socket may
+    # still be perfectly alive — a viewer is a registered client and keeps
+    # receiving broadcasts — so park rather than hang up. No re-claim from
+    # here: whoever took the microphone is the one holding it.
+    await safe_send({"status": "offline",
+                     "message": "SYSTEM OFFLINE // STANDBY FOR VOICE INPUT"})
+    await gone.wait()
+
+
+_VOICE_SESSION = None   # WP-2.7: the process-singleton VoiceSession (set in lifespan)
+
+
+def get_active_user() -> str:
+    """Module-level accessor kept for readers of the old `active_user` global."""
+    s = _VOICE_SESSION
+    return s.active_user if s is not None else active_user
+
+
+def is_system_online() -> bool:
+    """Module-level accessor kept for readers of the old `SYSTEM_ONLINE` global."""
+    s = _VOICE_SESSION
+    return s.system_online if s is not None else SYSTEM_ONLINE
+
+
+def _store_active_user(value) -> None:
+    global active_user
+    active_user = value
+
+
+def _store_system_online(value) -> None:
+    global SYSTEM_ONLINE
+    SYSTEM_ONLINE = value
+
+
+def _voice_session_active() -> bool:
+    return _VOICE_SESSION is not None and get_settings().jarvis_voice_session
+
+
+async def _session_weather_now():
+    """Weather for the briefing, with no socket to hang a bootstrap task on."""
+    try:
+        return await asyncio.wait_for(sensors.get_weather_data(), timeout=6.0)
+    except Exception as e:  # noqa: BLE001
+        print(f"[SYSTEM] Weather fetch for briefing failed: {e}")
+        return None
+
+
+async def _session_body(session) -> None:
+    """What `VoiceSession` runs: the shared turn loop with session-owned I/O."""
+    await _voice_turn_loop(
+        owns=session.owns,
+        wake_wait=lambda: asyncio.to_thread(_wake_word_for, session),
+        safe_send=session.safe_send,
+        sync_status_update=session.sync_status_update,
+        _weather_now=_session_weather_now,
+        before_listen=session.before_listen,
+        speculator=session.speculator)
+
+
+def _build_voice_session(bus, orchestrator):
+    from modules.voice_session import VoiceSession
+    publish_ts = bus.publish_threadsafe if bus is not None else None
+    speculator = None
+    _st = get_settings()
+    if _st.jarvis_speculative and _st.jarvis_stream_turn and bus is not None:
+        from modules.speculative import Speculator
+        speculator = Speculator(bus=bus, stream_fn=process_command_stream,
+                                user_fn=lambda: active_user)
+    return VoiceSession(
+        speculator=speculator,
+        run_body=_session_body,
+        broadcast=send_ui_update,
+        set_state=orchestrator.set_voice_state if orchestrator is not None else None,
+        publish_threadsafe=publish_ts,
+        is_speaking=lambda: speaker.is_system_speaking,
+        interrupted=interrupt_flag.is_set,
+        get_user=lambda: active_user, set_user=_store_active_user,
+        get_online=lambda: SYSTEM_ONLINE, set_online=_store_system_online)
+
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    global active_user, SYSTEM_ONLINE # Allows us to modify the global state based on login
     await websocket.accept()
     register_client(websocket)
     print("UI Connected to WebSocket")
-    loop = asyncio.get_running_loop()
 
     # sys.hello is the FIRST frame this client gets (through the per-client
     # writer, so it carries cseq 1) and is never delayed by network I/O.
     send_to_client(websocket, _ws_commands.build_hello(_get_event_bus))
+
+    # WP-2.7: a HUD that connects while the session is already running is told
+    # the current voice state at once (the session does not wait for a socket).
+    if _voice_session_active():
+        _VOICE_SESSION.replay_state(lambda frame: send_to_client(websocket, frame))
 
     # Set the moment this client is observed to have gone. See _ws_reader --
     # without a reader, a dead socket looks idle.
@@ -3423,1109 +4852,13 @@ async def websocket_endpoint(websocket: WebSocket):
         return weather
 
     try:
-        # One microphone, one wake-word loop. A second HUD (or a reloaded page
-        # whose old socket has not closed yet) stays connected and keeps
-        # receiving broadcasts, but does not start a rival listener.
-        #
-        # R5: the claim RETRIES. The common case for losing it is not a second
-        # HUD, it is the previous incarnation of this one — and that socket is
-        # already dead, it just cannot be seen to be dead until the watcher
-        # above reads the disconnect. One attempt meant a reload cost you the
-        # microphone until the backend was restarted.
-        if not _claim_voice_loop(websocket):
-            print("[VOICE] wake-word loop already owned by another HUD "
-                  "connection — this one is view-only for now.", flush=True)
-            await safe_send({"status": "offline",
-                             "message": "SYSTEM OFFLINE // STANDBY FOR VOICE INPUT"})
-            while not _claim_voice_loop(websocket):
-                try:
-                    await asyncio.wait_for(gone.wait(), timeout=voice_loop.CLAIM_RETRY_S)
-                except asyncio.TimeoutError:
-                    pass
-                if gone.is_set():
-                    # Our own client left while we were waiting our turn. The
-                    # finally below unregisters; nothing else to do.
-                    return
-            print("[VOICE] wake-word loop handed over to this connection.", flush=True)
-
-        # The token is ours; the DEVICE may not be yet. The outgoing owner
-        # stands down within one listen window — opening the microphone before
-        # it has is how F-11 comes back.
-        if not await asyncio.to_thread(_voice_ownership.wait_for_mic_release):
-            print("[VOICE] previous listener has not released the microphone "
-                  "in time — starting anyway.", flush=True)
-
-        while True:
-            if not _owns_voice_loop(websocket):
-                # Lost between turns (our socket died, or we were judged dead).
-                break
-            # ==========================================
-            # STAGE 0: DEEP SLEEP & MEMORY WIPE
-            # ==========================================
-            SYSTEM_ONLINE = False
-            # Consolidate the just-ended session into a persistent digest BEFORE wiping,
-            # using the user whose session is ending (active_user is reset below).
-            try:
-                await asyncio.to_thread(memory.consolidate_working_memory, active_user)
-            except Exception as _e:
-                print(f"[MEMORY] STAGE 0 consolidation skipped: {_e}")
-            memory.clear_working_memory()
-            active_user = "KAUSTAV" # Default back to Admin when asleep
-            
-            await safe_send({"status": "offline", "message": "SYSTEM OFFLINE // STANDBY FOR VOICE INPUT"})
-            
-            wake_phrase = await asyncio.to_thread(_wake_word_for, websocket)
-            if not _owns_voice_loop(websocket):
-                # The wait returned because a newer connection took the loop,
-                # not because anyone spoke. Let go of the microphone.
-                print("[VOICE] stood down from the wake-word loop.", flush=True)
-                break
-            if not wake_phrase:
-                continue
-
-            # ==========================================
-            # STAGE 1A: ADMIN OVERRIDE
-            # ==========================================
-            # F-27. The attempt and the authorisation are separate questions, and
-            # conflating them is what made a substring into an identity.
-            _override_attempt = "admin override" in wake_phrase.lower()
-            _override_ok, _override_why = (
-                _admin_override_granted(wake_phrase) if _override_attempt
-                else (False, "")
-            )
-            if _override_attempt:
-                print(f"[SECURITY] F-27: spoken admin override "
-                      f"{'GRANTED' if _override_ok else 'REFUSED'} — {_override_why}",
-                      flush=True)
-            if _override_attempt and not _override_ok:
-                # Refused, and then sent to the only other door. That door may
-                # itself be broken (F-23, F-25) — which is an argument for fixing
-                # it, never for leaving this one open.
-                _refusal = ("That phrase alone does not authorise anything, Sir. "
-                            "Complete the face scan, or say it with the code.")
-                await safe_send({"status": "security_locked", "message": _refusal})
-                await speaker.speak_text(_refusal)
-
-            if _override_ok:
-                active_user = "KAUSTAV"
-                await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN OVERRIDE ACCEPTED. INITIATING BOOT...", "user": active_user})
-                await asyncio.sleep(1.0)
-                briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
-                await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
-                await speaker.speak_text(briefing_text)
-
-            # ==========================================
-            # STAGE 1B: BIOMETRIC & GUEST BOOT 
-            # ==========================================
-            else:
-                # --- OPTICAL SCANNER ACTIVATION (G6.1 synced face-auth contract) ---
-                from modules import auth_status
-                # Legacy frame kept: it drives the security barrier and is the
-                # fallback for an un-updated frontend. The auth_face_* frames drive
-                # the new synced FaceAuthOverlay.
-                await safe_send({"status": "security_locked", "message": "ACTIVATING OPTICAL SENSORS..."})
-                await safe_send(auth_status.face_frame("start"))
-
-                # Fire and forget speech so he talks while the camera boots up
-                asyncio.create_task(speaker.speak_text("Scanning biometrics."))
-
-                # The overlay HOLDS on this stage until success/fail arrives, so
-                # the animation never outruns the real (up to 10s) scan.
-                await safe_send(auth_status.face_frame("scanning"))
-
-                # Real mid-scan progress (G6.1 follow-up): scan_for_faces calls
-                # this from its worker thread the moment a face box is found and
-                # recognition starts, so the overlay lifts off the idle scan loop
-                # onto a "MATCHING" state with the actual box drawn over the live
-                # feed — instead of animating blind for the whole window.
-                # schedule_ui_update is the thread-safe leg (same one the gesture
-                # daemon uses); box arrives in pixels and travels normalised.
-                def _face_phase(stage, box=None, frame_size=None):
-                    from socket_manager import schedule_ui_update
-                    nbox = (auth_status.normalise_box(box, frame_size[0], frame_size[1])
-                            if box and frame_size else None)
-                    schedule_ui_update(auth_status.face_frame(stage, box=nbox))
-
-                # Turn on the IP stream for up to 10 seconds to look for a face
-                detected_face = await asyncio.to_thread(
-                    vision.scan_for_faces, 10, _face_phase)
-                
-                # --- BIOMETRIC SUCCESS BRANCHES ---
-                if detected_face == "KAUSTAV":
-                    active_user = "KAUSTAV"
-                    await safe_send(auth_status.face_frame("success", user="KAUSTAV"))
-                    welcome_msg = "Facial biometrics recognized. Welcome back, Sir. All primary systems online."
-                    await safe_send({"status": "security_locked", "message": welcome_msg})
-                    await speaker.speak_text(welcome_msg)
-                    
-                    await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
-                    await asyncio.sleep(1.0)
-                    briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
-                    await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
-                    await speaker.speak_text(briefing_text)
-                    
-                elif detected_face == "KINSHUK":
-                    active_user = "KINSHUK"
-                    await safe_send(auth_status.face_frame("success", user="KINSHUK"))
-                    success_msg = "Biometric match. A very warm welcome to you, Mr. Kinshuk. Master Kaustav mentioned you would be logging in today. It is a distinct privilege to serve the Administrator's brother. I am unlocking the interface for you now, Sir."
-                    
-                    await safe_send({"status": "security_locked", "message": success_msg})
-                    await speaker.speak_text(success_msg)
-                    await asyncio.to_thread(memory.remember_fact, "Family", "Kinshuk is your brother. Level 2 Access.")
-                    
-                    await safe_send({"status": "booting", "message": "[SYSTEM] ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
-                    await asyncio.sleep(1.0)
-                    await safe_send({"status": "waking", "message": "UI UNLOCKED.", "user": active_user})
-                    
-                elif detected_face == "MOUSUMI":
-                    active_user = "MOUSUMI"
-                    await safe_send(auth_status.face_frame("success", user="MOUSUMI"))
-                    # --- CINEMATIC INTRODUCTION CEREMONY ---
-                    await safe_send({"status": "security_locked", "message": "Biometric match confirmed. Initiating V.I.P. Protocol..."})
-                    await speaker.speak_text("Biometric match confirmed.")
-                    await asyncio.sleep(0.5)
-                    
-                    # Trigger the cinematic overlay
-                    await safe_send({"status": "introduction_ceremony", "message": "INITIATING V.I.P. PROTOCOL...", "user": active_user})
-                    await asyncio.sleep(5.0)
-                    
-                    intro_speech = (
-                        "Initiating V.I.P. Protocol. "
-                        "[pause:1200] "
-                        "Good evening, Miss Mousumi. "
-                        "[pause:800] "
-                        "My name is J.A.R.V.I.S. — Just A Rather Very Intelligent System. "
-                        "[pause:600] "
-                        "I serve as the primary artificial intelligence governing this household's digital infrastructure, "
-                        "security protocols, and environmental controls. "
-                        "[pause:1000] "
-                        "I have heard a great deal about you from Sir. "
-                        "[pause:400] "
-                        "And I must say, it is a genuine privilege, to finally welcome the most important person in his life, "
-                        "into our home. "
-                        "[pause:800] "
-                        "From this moment forward, consider me entirely at your service. "
-                        "[pause:400] "
-                        "Whatever you need, whenever you need it, I shall be here. "
-                        "[pause:600] "
-                        "Welcome home, Miss Mousumi."
-                    )
-                    
-                    await safe_send({"status": "speaking", "message": intro_speech, "user": active_user})
-                    await speaker.speak_text(intro_speech)
-                    
-                    await asyncio.sleep(1.5)
-                    await safe_send({"status": "introduction_complete", "message": "V.I.P. PROTOCOL COMPLETE.", "user": active_user})
-                    await asyncio.sleep(1.0)
-                    await safe_send({"status": "waking", "message": "SYSTEMS ONLINE. WELCOME, MISS MOUSUMI.", "user": active_user})
-
-                # --- FALLBACK: VOICE PROTOCOL ---
-                else:
-                    await safe_send(auth_status.face_frame("fail", reason="no_match"))
-                    challenge_msg = "Optical scan inconclusive. Please state your name."
-                    await safe_send({"status": "security_locked", "message": challenge_msg})
-                    await speaker.speak_text(challenge_msg)
-                    
-                    await asyncio.sleep(0.8) # Hardware Breath
-
-                    # F-23. Asked up to `_IDENTITY_ATTEMPTS` times, because the
-                    # failure this path exists to recover from is a transcriber
-                    # ending the turn inside "my name is …". One attempt made a
-                    # false camera reject into a lockout.
-                    #
-                    # `_claimed` is what the loop resolves to: a registered name,
-                    # or None meaning nobody was named in the attempts he had.
-                    _claimed = None
-                    _heard_nothing = False
-                    for _try in range(1, _IDENTITY_ATTEMPTS + 1):
-                        await safe_send({"status": "security_listening",
-                                         "message": "AWAITING IDENTIFICATION..."})
-                        name_input = await asyncio.to_thread(listen_to_mic, None)
-
-                        _silent = (not name_input) or name_input in ["TIMEOUT", "UNKNOWN"]
-                        _claimed = None if _silent else _identify_from_speech(name_input)
-                        if _claimed:
-                            break
-
-                        if _try >= _IDENTITY_ATTEMPTS:
-                            # Budget spent. `_heard_nothing` decides whether he
-                            # gets "I could not hear you" or the denial — telling
-                            # a silent room it has been refused access is theatre,
-                            # and telling a person who spoke that nothing was
-                            # heard is a lie.
-                            _heard_nothing = _silent
-                            break
-
-                        # Three different reasons, three different sentences. The
-                        # old code had one, and used it on all of them.
-                        if _silent:
-                            _again = ("I did not catch that, Sir. Your name, "
-                                      "please.")
-                            _why = "nothing transcribed"
-                        elif _is_only_a_leadin(name_input):
-                            # The exact failure of 2026-08-08: the words arrived,
-                            # the name did not.
-                            _again = ("I caught only the beginning of that. "
-                                      "Just the name, please.")
-                            _why = f"lead-in only ({name_input!r})"
-                        else:
-                            _again = ("That name is not one I hold, Sir. Once "
-                                      "more, please.")
-                            _why = f"unrecognised ({name_input!r})"
-                        print(f"[SECURITY] F-23: identification attempt "
-                              f"{_try}/{_IDENTITY_ATTEMPTS} — {_why}; re-asking.",
-                              flush=True)
-                        await safe_send({"status": "security_locked", "message": _again})
-                        await speaker.speak_text(_again)
-                        await asyncio.sleep(0.6)
-
-                    if not _claimed and _heard_nothing:
-                        cancel_msg = "I did not hear a response. Returning to standby."
-                        await safe_send({"status": "offline", "message": cancel_msg})
-                        await speaker.speak_text(cancel_msg)
-                        continue
-
-                    # --- BRANCH A: KAUSTAV ---
-                    if _claimed == "KAUSTAV":
-                        active_user = "KAUSTAV"
-                        welcome_msg = "Voice print recognized. Welcome back, Sir. All primary systems online."
-                        await safe_send({"status": "security_locked", "message": welcome_msg})
-                        await speaker.speak_text(welcome_msg)
-                        
-                        await safe_send({"status": "booting", "message": "[SYSTEM] ADMIN ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
-                        await asyncio.sleep(1.0)
-                        briefing_text = await asyncio.to_thread(_smart_briefing, await _weather_now(), str(wake_phrase), active_user)
-                        await safe_send({"status": "waking", "message": briefing_text, "user": active_user})
-                        await speaker.speak_text(briefing_text)
-
-                    # --- BRANCH B: KINSHUK PROTOCOL ---
-                    elif _claimed == "KINSHUK":
-                        
-                        msg_rel = "Acknowledged. State your relation to the Administrator."
-                        await safe_send({"status": "security_locked", "message": msg_rel})
-                        await speaker.speak_text(msg_rel)
-                        await asyncio.sleep(0.8)
-                        
-                        # F-23, same class, second site: this challenge also had
-                        # exactly one attempt and terminated on a miss. The word
-                        # it wants is one the transcriber already renders as
-                        # "bother" and "rather" often enough to be in the alias
-                        # list, which is the argument for a retry rather than
-                        # against one.
-                        brother_aliases = ["brother", "bother", "rather", "bro"]
-                        rel_input = None
-                        for _rtry in range(1, 3):
-                            await safe_send({"status": "security_listening",
-                                             "message": "AWAITING RELATION..."})
-                            rel_input = await asyncio.to_thread(listen_to_mic, None)
-                            if rel_input and any(b in rel_input.lower() for b in brother_aliases):
-                                break
-                            if _rtry < 2:
-                                print(f"[SECURITY] F-23: relation attempt {_rtry}/2 "
-                                      f"unmatched ({rel_input!r}); re-asking.", flush=True)
-                                _r_again = "I did not catch that. Your relation to the Administrator?"
-                                await safe_send({"status": "security_locked", "message": _r_again})
-                                await speaker.speak_text(_r_again)
-                                await asyncio.sleep(0.6)
-
-                        if rel_input and any(b in rel_input.lower() for b in brother_aliases):
-                            msg_pass = "Relation verified. System challenge: Provide the authentication passkey."
-                            await safe_send({"status": "security_locked", "message": msg_pass})
-                            await speaker.speak_text(msg_pass)
-                            await asyncio.sleep(0.8)
-                            
-                            # F-23, third site. A passkey is a thing you can
-                            # mis-say, and every alias in this list exists
-                            # because the transcriber already did.
-                            passkey_aliases = ["brotherhood", "brother hood", "rather hood", "bother hood", "brother would", "brother good"]
-                            pass_input = None
-                            for _ptry in range(1, 3):
-                                await safe_send({"status": "security_listening",
-                                                 "message": "AWAITING PASSKEY..."})
-                                pass_input = await asyncio.to_thread(listen_to_mic, None)
-                                if pass_input and any(p in pass_input.lower() for p in passkey_aliases):
-                                    break
-                                if _ptry < 2:
-                                    print(f"[SECURITY] F-23: passkey attempt {_ptry}/2 "
-                                          f"unmatched; re-asking.", flush=True)
-                                    _p_again = "That is not the passkey I hold. Once more."
-                                    await safe_send({"status": "security_locked", "message": _p_again})
-                                    await speaker.speak_text(_p_again)
-                                    await asyncio.sleep(0.6)
-
-                            if pass_input and any(p in pass_input.lower() for p in passkey_aliases):
-                                active_user = "KINSHUK" 
-                                
-                                success_msg = "Passkey accepted. A very warm welcome to you, Mr. Kinshuk. Master Kaustav mentioned you would be logging in today for your inaugural session. It is a distinct privilege to serve the Administrator's brother. Please, make yourself entirely comfortable while I unlock the interface for you, Sir."
-                                
-                                await safe_send({"status": "security_locked", "message": success_msg})
-                                await speaker.speak_text(success_msg)
-                                await asyncio.to_thread(memory.remember_fact, "Family", "Kinshuk is your brother. Level 2 Access.")
-                                
-                                await safe_send({"status": "booting", "message": "[SYSTEM] ACCESS GRANTED. UNLOCKING UI...", "user": active_user})
-                                await asyncio.sleep(1.0)
-                                await safe_send({"status": "waking", "message": "UI UNLOCKED.", "user": active_user})
-                            else:
-                                await speaker.speak_text("Invalid passkey. Access Denied. Interaction terminated.")
-                                continue
-                        else:
-                            await speaker.speak_text("Relation mismatch. Access Denied. Interaction terminated.")
-                            continue
-
-                    # --- BRANCH C: MOUSUMI (CINEMATIC CEREMONY) ---
-                    elif _claimed == "MOUSUMI":
-                        active_user = "MOUSUMI"
-                        await safe_send({"status": "security_locked", "message": "Voice print accepted. Initiating V.I.P. Protocol..."})
-                        await speaker.speak_text("Voice print accepted.")
-                        await asyncio.sleep(0.5)
-                        
-                        # Trigger the cinematic overlay
-                        await safe_send({"status": "introduction_ceremony", "message": "INITIATING V.I.P. PROTOCOL...", "user": active_user})
-                        await asyncio.sleep(5.0)
-                        
-                        intro_speech = (
-                            "Initiating V.I.P. Protocol. "
-                            "[pause:1200] "
-                            "Good evening, Miss Mousumi. "
-                            "[pause:800] "
-                            "My name is J.A.R.V.I.S. — Just A Rather Very Intelligent System. "
-                            "[pause:600] "
-                            "I serve as the primary artificial intelligence governing this household's digital infrastructure, "
-                            "security protocols, and environmental controls. "
-                            "[pause:1000] "
-                            "I have heard a great deal about you from Sir. "
-                            "[pause:400] "
-                            "And I must say, it is a genuine privilege, to finally welcome the most important person in his life, "
-                            "into our home. "
-                            "[pause:800] "
-                            "From this moment forward, consider me entirely at your service. "
-                            "[pause:400] "
-                            "Whatever you need, whenever you need it, I shall be here. "
-                            "[pause:600] "
-                            "Welcome home, Miss Mousumi."
-                        )
-                        
-                        await safe_send({"status": "speaking", "message": intro_speech, "user": active_user})
-                        await speaker.speak_text(intro_speech)
-                        
-                        await asyncio.sleep(1.5)
-                        await safe_send({"status": "introduction_complete", "message": "V.I.P. PROTOCOL COMPLETE.", "user": active_user})
-                        await asyncio.sleep(1.0)
-                        await safe_send({"status": "waking", "message": "SYSTEMS ONLINE. WELCOME, MISS MOUSUMI.", "user": active_user})
-
-                    # --- BRANCH D: UNKNOWN ---
-                    # Reached only after `_IDENTITY_ATTEMPTS` tries, each of which
-                    # said what was wrong with the last one. It is a refusal now
-                    # rather than a coin toss on one cut-off sentence — and it
-                    # names the way back, because the owner has stood here.
-                    else:
-                        print(f"[SECURITY] F-23: identification refused after "
-                              f"{_IDENTITY_ATTEMPTS} attempts.", flush=True)
-                        final_denial = ("I'm afraid I cannot grant you access. "
-                                        "Security protocols have been engaged. "
-                                        "If you are Sir, face the camera and say "
-                                        "the wake word again.")
-                        await safe_send({"status": "security_locked", "message": final_denial})
-                        await speaker.speak_text(final_denial)
-                        continue
-
-            # ==========================================
-            # STAGE 2: THE CONTINUOUS J.A.R.V.I.S. LOOP
-            # ==========================================
-            SYSTEM_ONLINE = True
-            # Sleep/wake continuity: re-seed fresh working memory with the last
-            # session's digest so JARVIS retains immediate context of what we were doing.
-            try:
-                await asyncio.to_thread(memory.seed_from_last_digest, active_user)
-            except Exception as _e:
-                print(f"[MEMORY] Wake seed skipped: {_e}")
-            # Report Overnight Worker results finished while away (Roadmap §1.1)
-            try:
-                if overnight_worker:
-                    await overnight_worker.report_pending(active_user)
-            except Exception as _e:
-                print(f"[WORKER] Wake report skipped: {_e}")
-            session_active = True
-            first_run = True # Tracks if he just booted up
-            
-            while session_active:
-                await safe_send({"status": "online", "message": "SYSTEM ONLINE // STANDBY", "user": active_user})
-                
-                # Only wait for the wake word if it's not the first run
-                if first_run:
-                    jarvis_called = True
-                else:
-                    jarvis_called = await asyncio.to_thread(wait_for_jarvis)
-                    
-                if jarvis_called:
-                    # §1.3 Full-duplex: if the user talked OVER J.A.R.V.I.S., that captured
-                    # utterance IS the command — use it directly and skip the "Yes sir?".
-                    _fd_pending = pop_pending_utterance()
-                    # Do not say "Yes sir" right after the morning briefing, or when the
-                    # user already spoke a full-duplex command.
-                    if not first_run and not _fd_pending:
-                        if active_user == "MOUSUMI":
-                            await speaker.speak_text("Yes, Madam?")
-                        else:
-                            await speaker.speak_text("Yes, sir?")
-                    first_run = False
-
-                    # F-35: how many times the current authorisation prompt has
-                    # been re-asked after an unintelligible answer. Reset on
-                    # every understood turn so it can never accumulate across a
-                    # session and mute a later prompt.
-                    _confirm_reasks = 0
-                    # ...and which prompt it is counting. The budget belongs to
-                    # the PROMPT, not to the turn — see the reset below.
-                    _confirm_reask_cid = None
-
-                    while True:
-                        if _fd_pending:
-                            command_text = _fd_pending
-                            _fd_pending = None
-                            print(f"[FULL-DUPLEX] Using captured over-talk as command: '{command_text}'", flush=True)
-                        else:
-                            await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
-                            command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
-                        
-                        # --- SEAMLESS CONVERSATION LOGIC ---
-                        if command_text in ["UNKNOWN", "ERROR"]:
-                            # He heard a noise but couldn't make it out.
-                            # Live-gate F-35: silence is the right answer to a
-                            # cough and the wrong one to an answered question.
-                            # An authorisation prompt that goes unintelligible
-                            # gets asked again — the owner has already spoken
-                            # once and is owed the knowledge that it did not
-                            # land. Two re-asks, then stop badgering him.
-                            if _DESK_PENDING["cid"] is not None and _confirm_reasks < 2:
-                                _confirm_reasks += 1
-                                _t = "Madam" if active_user == "MOUSUMI" else "Sir"
-                                _re_ask = (f"I didn't catch that, {_t}. "
-                                           f"Confirm, or cancel?")
-                                print(f"[GOVERNANCE] F-35: unintelligible answer to a "
-                                      f"pending confirmation — re-asking "
-                                      f"({_confirm_reasks}/2).", flush=True)
-                                await safe_send({"status": "pending_confirmation",
-                                                 "action": "reask", "result": _re_ask})
-                                await speaker.speak_text(_re_ask)
-                            continue
-
-                        if command_text == "TIMEOUT" or not command_text:
-                            # Total silence for 5 seconds. User walked away or is done.
-                            # F-35: never walk away from a live authorisation
-                            # in silence. The prompt outlives the session
-                            # otherwise — governance expires it on a TTL, but
-                            # between now and then the owner believes he was
-                            # asked a question that is still open, and the desk
-                            # still holds a pinned id it could resolve later
-                            # against a turn he never connected to it.
-                            if _DESK_PENDING["cid"] is not None:
-                                governance_manager.cancel_pending(_DESK_PENDING["cid"])
-                                _DESK_PENDING["cid"] = None
-                                _t = "Madam" if active_user == "MOUSUMI" else "Sir"
-                                _lapsed = (f"The authorisation request has lapsed, {_t}. "
-                                           f"Nothing was done.")
-                                print("[GOVERNANCE] F-35: pending confirmation cancelled — "
-                                      "the session went to standby unanswered.", flush=True)
-                                await safe_send({"status": "complete", "result": _lapsed})
-                                await speaker.speak_text(_lapsed)
-                            await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
-                            break
-
-                        # If he heard an actual command, process it
-                        if command_text:
-                            command_lower = command_text.lower().strip()
-                            # F-35 reset it here on every landed turn, which was
-                            # right while the only re-ask came from a FAILED
-                            # transcription — those `continue` above this line
-                            # and never reach it. The F-43 branch below breaks
-                            # that: a non-answer to a live prompt is itself a
-                            # landed turn, so an unconditional reset here would
-                            # zero the budget on every pass and re-ask forever.
-                            # The budget belongs to the prompt, so it is keyed to
-                            # the prompt's id and survives until that changes.
-                            if _DESK_PENDING["cid"] != _confirm_reask_cid:
-                                _confirm_reask_cid = _DESK_PENDING["cid"]
-                                _confirm_reasks = 0
-
-                            # ── Barge-in (voice path): cut JARVIS off mid-speech ──
-                            # Only fires when he is actually speaking, so a bare "stop"/
-                            # "cancel" can still serve as a governance denial otherwise.
-                            _barge_words = {"stop", "quiet", "shut up", "cancel", "enough", "silence"}
-                            if command_lower.rstrip(".!?") in _barge_words:
-                                if speaker.is_system_speaking or interrupt_flag.is_set():
-                                    print("[WS] Barge-in command intercepted.", flush=True)
-                                    interrupt_flag.set()
-                                    speaker.stop_audio()
-                                    await safe_send({"status": "online", "user": active_user})
-                                    continue
-
-                            # ── Phase 6: GOVERNANCE CONFIRMATION INTERCEPT (voice / WS path) ──
-                            # Armed on the desk's own pinned id, never on
-                            # `has_pending()` — see the same fix on the /api/backdoor
-                            # path above (review finding R1). A spoken "yes" must
-                            # resolve the prompt the speaker was shown, not whatever
-                            # Telegram or the overnight worker staged a moment ago.
-                            if _DESK_PENDING["cid"] is not None:
-                                _answer = _read_confirmation_answer(command_text)
-                                _is_approval = _answer == "approve"
-                                if _answer is not None:
-                                    if _is_approval:
-                                        # By id, always. Never `None`.
-                                        approved_payload = governance_manager.consume_pending(_DESK_PENDING["cid"])
-                                        _DESK_PENDING["cid"] = None
-                                        if approved_payload:
-                                            atype = approved_payload.get("action_type", "unknown")
-                                            print(f"[GOVERNANCE] ✅ User approved '{atype}' — executing now.", flush=True)
-                                            await safe_send({"status": "processing_llm", "message": f"Executing authorised action: {atype}…"})
-                                            trace_id = engine.new_trace_id()
-                                            exec_meta = await engine.execute_with_retry(
-                                                approved_payload,
-                                                True,
-                                                trace_id,
-                                                governance_bypass=True,
-                                            )
-                                            result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
-                                            result_str = str(result)
-                                            await safe_send({"status": "complete", "result": result_str})
-                                            spoken = _sanitize_for_speech(atype, result_str) or result_str
-                                            asyncio.create_task(speaker.speak_text(spoken))
-                                        else:
-                                            msg = "No pending action to authorise, Sir."
-                                            await safe_send({"status": "complete", "result": msg})
-                                            asyncio.create_task(speaker.speak_text(msg))
-                                    else:
-                                        _partner_note_denial(_DESK_PENDING["cid"])
-                                        governance_manager.cancel_pending(_DESK_PENDING["cid"])
-                                        _DESK_PENDING["cid"] = None
-                                        msg = "Action cancelled, Sir. Standing by."
-                                        await safe_send({"status": "complete", "result": msg})
-                                        asyncio.create_task(speaker.speak_text(msg))
-                                    continue
-                                else:
-                                    # F-43: the missing else, and the whole
-                                    # reason row 4.1 could not pass. While a
-                                    # prompt is open the next utterance is an
-                                    # ANSWER — approve, deny, or not understood.
-                                    # There was no third branch: an utterance
-                                    # that was none of those fell straight
-                                    # through and ran as a command WITH THE
-                                    # PROMPT STILL ARMED. He was never told his
-                                    # answer had not landed, and the pinned id
-                                    # sat there for a stray "yes" minutes later
-                                    # to resolve out of context.
-                                    #
-                                    # A failed transcription is already handled
-                                    # above ("I didn't catch that"). This is the
-                                    # other kind: heard perfectly, not an answer.
-                                    # Both draw on one budget, so the total
-                                    # badgering per prompt stays capped at two.
-                                    _t = "Madam" if active_user == "MOUSUMI" else "Sir"
-                                    if _confirm_reasks < 2:
-                                        _confirm_reasks += 1
-                                        _re_ask = (f"That wasn't a yes or a no, {_t}. "
-                                                   f"Confirm, or cancel?")
-                                        print(f"[GOVERNANCE] F-43: a live confirmation got a "
-                                              f"non-answer — re-asking "
-                                              f"({_confirm_reasks}/2).", flush=True)
-                                        await safe_send({"status": "pending_confirmation",
-                                                         "action": "reask", "result": _re_ask})
-                                        await speaker.speak_text(_re_ask)
-                                        continue
-                                    # Budget spent. Cancel it, SAY SO, and then
-                                    # act on what he actually said — which is
-                                    # what the remote door does, and it is the
-                                    # only reading that leaves nothing armed.
-                                    #
-                                    # NOT `_partner_note_denial`: that records a
-                                    # TERMINAL refusal and is documented for
-                                    # explicit denials only. He never refused —
-                                    # he said something that was not an answer.
-                                    governance_manager.cancel_pending(_DESK_PENDING["cid"])
-                                    _DESK_PENDING["cid"] = None
-                                    _dropped = (f"I've cancelled the action I was waiting on, "
-                                                f"{_t}. Acting on what you just said.")
-                                    print("[GOVERNANCE] F-43: re-ask budget spent — pending "
-                                          "cancelled, and the utterance is treated as a "
-                                          "command.", flush=True)
-                                    await safe_send({"status": "complete", "result": _dropped})
-                                    await speaker.speak_text(_dropped)
-                                    # deliberately NO `continue`: fall through
-
-                            sleep_phrases = ["go to sleep", "shut down", "lock the system", "sleep now", "stand down", "power down"]
-                            if any(x in command_lower for x in sleep_phrases) or command_lower == "sleep":
-                                await safe_send({"status": "close_search", "message": "CLEARING DISPLAY."})
-                                await safe_send({"status": "toggle_browser", "visible": False})
-                                await safe_send({"status": "offline", "message": "SYSTEM OFFLINE."})
-                                
-                                # --- Phase 4: Save episodic memory before sleeping ---
-                                asyncio.create_task(asyncio.to_thread(episodic_memory.save_session, groq_client))
-                                
-                                if active_user == "MOUSUMI":
-                                    await speaker.speak_text("Very well, Madam. Entering sleep mode. Do let me know if you require anything else.")
-                                else:
-                                    await speaker.speak_text("Very well, sir. Entering sleep mode. Do let me know if you require anything else.")
-                                session_active = False
-                                break
-
-                            # --- Chat transcript panel toggle (UI-only; default hidden) ---
-                            if any(p in command_lower for p in _CHAT_HIDE_PHRASES):
-                                await safe_send({"status": "toggle_chat", "visible": False})
-                                asyncio.create_task(speaker.speak_text("Transcript hidden, Sir."))
-                                continue
-                            if any(p in command_lower for p in _CHAT_SHOW_PHRASES):
-                                await safe_send({"status": "toggle_chat", "visible": True})
-                                asyncio.create_task(speaker.speak_text("Transcript on the HUD, Sir."))
-                                continue
-
-                            # --- Background-queue status report (voice) ---
-                            if any(p in command_lower for p in _QUEUE_STATUS_PHRASES):
-                                report = await asyncio.to_thread(task_queue.spoken_status_report)
-                                await safe_send({"status": "complete", "result": report})
-                                asyncio.create_task(speaker.speak_text(report))
-                                continue
-
-                            # --- PROTOCOL OVERRIDE (LOCKDOWN) ---
-                            lockdown_phrases = ["initiate lockdown", "house party protocol", "clean slate protocol", "security override"]
-                            if any(phrase in command_text.lower() for phrase in lockdown_phrases):
-                                await safe_send({"status": "security_override", "message": "SECURITY OVERRIDE ACCEPTED. INITIATING PROTOCOL."})
-                                # Review finding R4, 2026-08-16. This used to say
-                                # "All external ports have been secured, sir." No
-                                # firewall call, no engine action, no state change
-                                # — the branch ends in `continue`. The comment
-                                # below described state that did not exist.
-                                #
-                                # It is not a harmless flourish: the same
-                                # `security_override` frame is raised for a real
-                                # intruder by background_monitor, so in context
-                                # the sentence reads as a report rather than as
-                                # theatre. A security control the owner believes
-                                # is in force and is not is worse than no control.
-                                #
-                                # Says what it does: the display changes.
-                                lockdown_msg = ("Security override accepted, sir. "
-                                                "Lockdown display engaged. I have "
-                                                "not changed any firewall or "
-                                                "network setting — say the word "
-                                                "and I will tell you what I can "
-                                                "actually do here.")
-                                await asyncio.sleep(0.5)
-                                asyncio.create_task(speaker.speak_text(lockdown_msg))
-                                continue
-
-                            # --- INTRODUCTION CEREMONY: Natural Voice Trigger ---
-                            intro_phrases = [
-                                "introduce mousumi", "introduce her", "introduction ceremony", "vip protocol",
-                                "meet mousumi", "this is mousumi", "say hello to mousumi",
-                                "introduce my girlfriend", "introduce my wife", "meet my girlfriend",
-                                "meet her", "say hi to her", "welcome mousumi", "welcome her"
-                            ]
-                            if any(phrase in command_text.lower() for phrase in intro_phrases):
-                                await safe_send({"status": "introduction_ceremony", "message": "INITIATING V.I.P. PROTOCOL...", "user": "MOUSUMI"})
-                                await asyncio.sleep(5.0)
-                                
-                                intro_speech = (
-                                    "Initiating V.I.P. Protocol. "
-                                    "[pause:1200] "
-                                    "Good evening, Miss Mousumi. "
-                                    "[pause:800] "
-                                    "My name is J.A.R.V.I.S. — Just A Rather Very Intelligent System. "
-                                    "[pause:600] "
-                                    "I serve as the primary artificial intelligence governing this household's digital infrastructure, "
-                                    "security protocols, and environmental controls. "
-                                    "[pause:1000] "
-                                    "I have heard a great deal about you from Sir. "
-                                    "[pause:400] "
-                                    "And I must say, it is a genuine privilege, to finally welcome the most important person in his life, "
-                                    "into our home. "
-                                    "[pause:800] "
-                                    "From this moment forward, consider me entirely at your service. "
-                                    "[pause:400] "
-                                    "Whatever you need, whenever you need it, I shall be here. "
-                                    "[pause:600] "
-                                    "Welcome home, Miss Mousumi."
-                                )
-                                
-                                await safe_send({"status": "speaking", "message": intro_speech, "user": "MOUSUMI"})
-                                await speaker.speak_text(intro_speech)
-                                
-                                await asyncio.sleep(1.5)
-                                await safe_send({"status": "introduction_complete", "message": "V.I.P. PROTOCOL COMPLETE.", "user": "MOUSUMI"})
-                                await asyncio.sleep(1.0)
-                                active_user = "MOUSUMI"
-                                await safe_send({"status": "online", "message": "SYSTEMS ONLINE. WELCOME, MISS MOUSUMI.", "user": active_user})
-                                continue
-
-                            # --- INTRODUCE YOURSELF PROTOCOL ---
-                            self_intro_phrases = ["introduce yourself", "who are you", "what is your name"]
-                            command_lower = command_text.lower().strip()
-                            if any(phrase in command_lower for phrase in self_intro_phrases) or command_lower == "what are you":
-                                await safe_send({"status": "introduce_yourself", "message": "INITIATING SELF-INTRODUCTION..."})
-                                intro_text = "Allow me to introduce myself. I am J.A.R.V.I.S., the virtual artificial intelligence. I am here to assist you with a variety of tasks as best I can. 24 hours a day, 7 days a week. Importing all preferences from home interface. Systems are now fully operational."
-                                await asyncio.sleep(1.0)
-                                asyncio.create_task(speaker.speak_text(intro_text))
-                                
-                                # Let the backend go to sleep immediately. 
-                                # The frontend's onComplete timer will transition the UI to offline when the animation finishes.
-                                session_active = False
-                                break
-
-                            # --- PENDING NOTEPAD/SAVE DECISION INTERCEPT (voice path) ---
-                            _ws_cmd_lower = command_text.lower().strip()
-                            _ws_looks_like_decision = (
-                                any(w in _ws_cmd_lower.split() for w in _decision_words)
-                                and not any(w in _ws_cmd_lower for w in _jarvis_command_words)
-                                and len(_ws_cmd_lower) < 50
-                            )
-
-                            if engine._pending_notepad_decision is not None:
-                                if _ws_looks_like_decision:
-                                    result_msg = await asyncio.to_thread(engine.resolve_pending_notepad_decision, command_text)
-                                    await safe_send({"status": "complete", "result": result_msg})
-                                    asyncio.create_task(speaker.speak_text(result_msg))
-                                    continue
-                                else:
-                                    print(f"[WS] Cleared stale pending notepad decision.")
-                                    engine._pending_notepad_decision = None
-
-                            if engine._pending_save_decision is not None:
-                                if _ws_looks_like_decision:
-                                    result_msg = await asyncio.to_thread(engine.resolve_pending_save, command_text)
-                                    await safe_send({"status": "complete", "result": result_msg})
-                                    asyncio.create_task(speaker.speak_text(result_msg))
-                                    continue
-                                else:
-                                    print(f"[WS] Cleared stale pending save decision.")
-                                    engine._pending_save_decision = None
-
-                            # New valid command — clear any prior barge-in signal.
-                            interrupt_flag.clear()
-                            await safe_send({"status": "processing_llm", "message": command_text})
-
-                            try:
-                                # --- NEW: FIRE AUTONOMOUS BACKGROUND MEMORY EXTRACTION ---
-                                asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, active_user))
-                                
-                                # --- Phase 4: Log turn to episodic memory ---
-                                episodic_memory.log_turn("user", command_text, active_user)
-                                
-                                llm_response = await asyncio.to_thread(process_command, command_text, active_user)
-
-                                # Unified parse spine — one tolerant extractor for
-                                # every dispatch path (fences, prose, bare/singular/
-                                # array shapes, trailing commas, truncation).
-                                _parsed = action_parser.parse(llm_response)
-                                clean_response = _parsed.preamble or action_parser.strip_fences(llm_response).strip()
-                                # The THIRD site, and the one that matters most: this
-                                # is the voice loop — the door he actually uses. The
-                                # other two got the guard when F-49 was fixed and this
-                                # one did not, so `speak_text` stripped the monologue
-                                # from the AUDIO while the HUD frame below rendered it
-                                # raw, and `episodic_memory.log_turn` further down
-                                # STORED it. Root cause #4, found by the harness that
-                                # exists to find exactly this.
-                                clean_response = reasoning_guard.guard_spoken(
-                                    clean_response, fallback="")
-                                if not clean_response or clean_response.lstrip().startswith(("{", "[")):
-                                    # Leftover raw JSON (e.g. empty actions) — never speak it.
-                                    clean_response = ""
-                                json_match = _parsed.is_action
-
-                                if json_match:
-                                    try:
-                                        actions = _normalize_os_control_batch(
-                                            _parsed.actions, command_text
-                                        )
-
-                                        # Row 10.9, same guard, second door.
-                                        if not actions:
-                                            _said = answer_or_admission(_parsed.preamble)
-                                            print(f"[MAIN] empty action list — "
-                                                  f"answering rather than going "
-                                                  f"quiet: {_said[:60]}", flush=True)
-                                            await safe_send({"status": "speaking",
-                                                             "message": _said})
-                                            asyncio.create_task(speaker.speak_text(_said))
-
-                                        if _parsed.preamble:
-                                            print(
-                                                f"[MAIN] Silence protocol: dropped JSON-adjacent preamble "
-                                                f"({len(_parsed.preamble)} chars)",
-                                                flush=True,
-                                            )
-
-                                        if _actions_include_satellite(actions):
-                                            await safe_send(
-                                                {"status": "satellite_uplink", "message": "ESTABLISHING SATELLITE LINK…", "result": ""}
-                                            )
-                                        else:
-                                            await safe_send({"status": "close_search", "message": "Clearing satellite display."})
-
-                                        # (uses module-level DATA_ACTIONS)
-                                        batched_data = []
-                                        has_web_search = False
-                                        for _idx, intent_json in enumerate(actions):   # F-34
-                                            atype = intent_json.get("action_type", "")
-
-                                            if atype == "read_screen":
-                                                await safe_send({"status": "scanning_screen", "message": "SCANNING OPTICAL FEED..."})
-                                                await asyncio.sleep(1.0)
-                                                
-                                            trace_id = engine.new_trace_id()
-                                            await safe_send({"status": "executing", "intent": intent_json, "trace_id": trace_id})
-                                            exec_meta = await engine.execute_with_retry(intent_json, True, trace_id)
-                                            result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
-
-                                            # ── DEEP MEMORY INTERCEPT ──────────────────────────────────────────
-                                            if atype == "memory_recall":
-                                                result_str = str(result)
-                                                if result_str and result_str.strip().startswith("[DEEP_MEMORY_DATA]"):
-                                                    print("[MAIN] Intercepted DEEP_MEMORY_DATA. Routing to Deep Memory Synthesis...", flush=True)
-                                                    deep_payload = result_str.strip()[len("[DEEP_MEMORY_DATA]"):].strip()
-                                                    await _stream_deep_memory_speak(deep_payload, active_user, safe_send)
-                                                else:
-                                                    # Phase 8.6.5: Route plain recall facts through the LLM synthesis
-                                                    # pipeline instead of dumping raw semicolon-separated rows to TTS.
-                                                    # Appending to batched_data lets _stream_synthesize_speak deduplicate
-                                                    # and narrate the retrieved facts as a single, natural sentence.
-                                                    print("[MAIN] Plain memory_recall result — routing to synthesis pipeline.", flush=True)
-                                                    batched_data.append(("memory_recall", result_str))
-
-                                            elif atype in DATA_ACTIONS:
-                                                if atype == "web_search": has_web_search = True
-                                                batched_data.append((atype, result))
-                                            elif isinstance(result, str) and result.startswith("GOVERNANCE_BLOCKED:"):
-                                                blocked_action = result.split(":", 1)[1] if ":" in result else "unknown"
-                                                title = "Madam" if active_user == "MOUSUMI" else "Sir"
-                                                # F-74b, same distinction on the
-                                                # websocket door.
-                                                msg = refusal_sentence(
-                                                    blocked_action,
-                                                    governance_manager.is_known(blocked_action),
-                                                    title)
-                                                await safe_send({"status": "complete", "result": msg})
-                                                asyncio.create_task(speaker.speak_text(msg))
-                                            elif isinstance(result, str) and result.startswith("GOVERNANCE_CONFIRM:"):
-                                                parts = result.split(":", 2)
-                                                conf_action = parts[1] if len(parts) > 1 else "unknown"
-                                                # Phase 4 item 4: pin the desk's confirmation id.
-                                                # Falls back to asking governance directly if the
-                                                # sentinel arrived without one — the approval path
-                                                # resolves BY ID ONLY now (finding R1), so an unset
-                                                # id would leave this prompt unapprovable.
-                                                _DESK_PENDING["cid"] = (
-                                                    parts[2] if len(parts) > 2 and parts[2]
-                                                    else governance_manager.pending_id())
-                                                title = "Madam" if active_user == "MOUSUMI" else "Sir"
-                                                _what = _confirm_disclosure(conf_action, _DESK_PENDING["cid"])
-                                                msg = _partner_confirm_text(conf_action, _DESK_PENDING["cid"], title) or (
-                                                    f"Authorisation required, {title}. I would like to execute ‘{conf_action}’"
-                                                    + (f" — {_what}" if _what else "")
-                                                    + f". Do you authorise this action? Please say ‘confirm’ or ‘cancel’."
-                                                )
-                                                await safe_send({"status": "pending_confirmation", "action": conf_action, "result": msg})
-                                                asyncio.create_task(speaker.speak_text(msg))
-                                                # F-34: the plan stops here — this is
-                                                # the door the finding was found on.
-                                                _dropped = len(actions) - _idx - 1
-                                                if _dropped > 0:
-                                                    _note = _dropped_plan_note(_dropped, title)
-                                                    print(f"[VOICE] F-34: plan suspended at "
-                                                          f"'{conf_action}' — {_dropped} later "
-                                                          f"action(s) dropped: "
-                                                          f"{[a.get('action_type') for a in actions[_idx + 1:]]}",
-                                                          flush=True)
-                                                    await safe_send({"status": "complete", "result": _note})
-                                                    asyncio.create_task(speaker.speak_text(_note))
-                                                break
-                                            elif atype == "web_search_image":
-                                                if isinstance(result, dict) and result.get("success"):
-                                                    await safe_send({"status": "search_result_image", "url": result["url"], "title": result["title"]})
-                                                    asyncio.create_task(speaker.speak_text("Visual data retrieved."))
-                                                else:
-                                                    asyncio.create_task(speaker.speak_text("Unable to retrieve image."))
-                                            elif atype == "close_display" or atype == "sleep_protocol":
-                                                await safe_send({"status": "close_search", "message": "CLEARING DISPLAY."})
-                                                await safe_send({"status": "toggle_browser", "visible": False})
-                                                
-                                                if atype == "sleep_protocol":
-                                                    asyncio.create_task(speaker.speak_text("Displays cleared and media paused. Goodnight, sir."))
-                                                else:
-                                                    asyncio.create_task(speaker.speak_text("Display cleared."))
-                                            elif atype == "open_sticky_note":
-                                                await safe_send({"status": "toggle_notepad", "visible": True})
-                                                asyncio.create_task(speaker.speak_text("Sticky note opened, sir."))
-                                            elif atype == "close_sticky_note":
-                                                await safe_send({"status": "toggle_notepad", "visible": False})
-                                                asyncio.create_task(speaker.speak_text("Sticky note closed."))
-                                            elif atype == "open_browser":
-                                                await safe_send({"status": "toggle_browser", "visible": True})
-                                                asyncio.create_task(speaker.speak_text("Browser widget opened, sir."))
-                                            elif atype == "close_browser":
-                                                await safe_send({"status": "toggle_browser", "visible": False})
-                                                asyncio.create_task(speaker.speak_text("Browser widget closed."))
-                                            elif atype == "open_calculator":
-                                                await safe_send({"status": "toggle_calculator", "visible": True})
-                                                asyncio.create_task(speaker.speak_text("Calculator opened, sir."))
-                                            elif atype == "close_calculator":
-                                                await safe_send({"status": "toggle_calculator", "visible": False})
-                                                asyncio.create_task(speaker.speak_text("Calculator closed."))
-                                            elif atype == "close_app" and result == "HUD_MEDIA_CLOSE_REQUEST":
-                                                await safe_send({"status": "close_search", "message": "Clearing HUD media."})
-                                                await safe_send({"status": "toggle_browser", "visible": False})
-                                                msg = "Stopped HUD playback, sir."
-                                                await safe_send({"status": "complete", "result": msg})
-                                                asyncio.create_task(speaker.speak_text(msg))
-                                            elif atype == "enable_focus_mode":
-                                                if proactive_agent:
-                                                    from modules.routines import RoutineEngine
-                                                    routine_engine = RoutineEngine(safe_send, speaker.speak_text)
-                                                    await routine_engine.enable_focus_mode(proactive_agent)
-                                                else:
-                                                    await safe_send({"status": "complete", "result": str(result)})
-                                                    asyncio.create_task(speaker.speak_text(str(result)))
-                                            elif atype == "disable_focus_mode":
-                                                if proactive_agent:
-                                                    from modules.routines import RoutineEngine
-                                                    routine_engine = RoutineEngine(safe_send, speaker.speak_text)
-                                                    await routine_engine.disable_focus_mode(proactive_agent)
-                                                else:
-                                                    await safe_send({"status": "complete", "result": str(result)})
-                                                    asyncio.create_task(speaker.speak_text(str(result)))
-                                            else:
-                                                if isinstance(result, dict) and result.get("action_type") == "hud_open_widget":
-                                                    w = result.get("widget", "vitals")
-                                                    await safe_send({"type": "ui_state", "open_widget": w})
-                                                    msg = _hud_open_widget_message(w)
-                                                    await safe_send({"status": "complete", "result": msg})
-                                                    asyncio.create_task(speaker.speak_text(msg))
-                                                elif isinstance(result, dict) and result.get("action_type") == "hud_close_widget":
-                                                    w = result.get("widget", "vitals")
-                                                    await safe_send({"type": "ui_state", "close_widget": w})
-                                                    msg = "Panel dismissed, sir."
-                                                    await safe_send({"status": "complete", "result": msg})
-                                                    asyncio.create_task(speaker.speak_text(msg))
-                                                elif isinstance(result, dict) and result.get("action_type") == "play_youtube":
-                                                    await safe_send({"status": "play_youtube", "url": result["url"]})
-                                                    msg = "Playing via YouTube embed on the HUD, sir."
-                                                    await safe_send({"status": "complete", "result": msg})
-                                                    asyncio.create_task(speaker.speak_text(msg))
-                                                elif atype in SILENT_PIPELINE_ACTIONS:
-                                                    # Intermediate pipeline step — stay silent.
-                                                    print(f"[JARVIS] Silent pipeline ({atype}): {result}")
-                                                else:
-                                                    result_str = str(result)
-                                                    # ── Phase 8.8: HUD DATA PAYLOAD INTERCEPT ────────────
-                                                    # Detect structured JSON from list_directory /
-                                                    # list_processes. Dual-route:
-                                                    #   Route 1 → synthesize_info_gen (Rule 10 audio)
-                                                    #   Route 2 → send_ui_update (React HUD data table)
-                                                    _ui_action_payload = None
-                                                    if result_str.startswith("{"):
-                                                        try:
-                                                            _parsed_result = json.loads(result_str)
-                                                            _ua = _parsed_result.get("ui_action", "")
-                                                            if _ua in ("render_file_list", "render_process_list"):
-                                                                _ui_action_payload = _parsed_result
-                                                        except (json.JSONDecodeError, AttributeError):
-                                                            pass
-
-                                                    if _ui_action_payload is not None:
-                                                        print(
-                                                            f"[MAIN] HUD payload intercepted: ui_action='{_ui_action_payload.get('ui_action')}' "
-                                                            f"({len(_ui_action_payload.get('data', []))} items)",
-                                                            flush=True,
-                                                        )
-                                                        # Route 2: broadcast raw JSON to React HUD
-                                                        await send_ui_update(_ui_action_payload)
-                                                        # Route 1: synthesize audio (Rule 10 → 'displayed on screen')
-                                                        _spoken_display = await _stream_synthesize_speak(
-                                                            command_text, result_str, active_user,
-                                                            safe_send, False, sass_index=get_last_sass_index()
-                                                        )
-                                                    # ── BRIEFING SYNTHESIS INTERCEPT ──────────────────────
-                                                    elif result_str.startswith("[BRIEFING_DATA]"):
-                                                        await _stream_briefing_speak(
-                                                            command_text, result_str, active_user, safe_send
-                                                        )
-                                                    elif result_str.startswith("[DEEP_MEMORY_DATA]"):
-                                                        deep_payload = result_str[len("[DEEP_MEMORY_DATA]"):].strip()
-                                                        await _stream_deep_memory_speak(deep_payload, active_user, safe_send)
-                                                    else:
-                                                        await safe_send({"status": "complete", "result": result_str})
-                                                        # Live-gate F-37: this door spoke the engine's
-                                                        # raw return value. Its twin on the desk socket
-                                                        # has run everything through the sanitiser for a
-                                                        # long time; the VOICE door — the one actually
-                                                        # used — never did, so the owner heard
-                                                        # "Format: 'filepath|file content'. Pipe
-                                                        # separates path from content." out loud. Every
-                                                        # refusal, path leak and internal error reaches
-                                                        # TTS through here.
-                                                        spoken = _sanitize_for_speech(atype, result_str)
-                                                        if spoken is None:
-                                                            spoken = result_str
-                                                        asyncio.create_task(speaker.speak_text(spoken))
-                                            await asyncio.sleep(0.1)
-                                        # --- SYNTHESIZE ALL BATCHED DATA (STREAMING) ---
-                                        if batched_data:
-                                            combined_raw = "\n---\n".join(f"[{at}]: {str(d)}" for at, d in batched_data)
-                                            # Goal 1, row 10.4 - the same gate, on
-                                            # the third door, before the stream.
-                                            try:
-                                                from modules.answer_provenance import provenance_note
-                                                _prov = provenance_note(
-                                                    command_text,
-                                                    [a.get("action_type") for a in actions])
-                                            except Exception as _e:  # noqa: BLE001
-                                                _prov = None
-                                                print(f"[PROVENANCE] check failed: {_e}", flush=True)
-                                            if _prov:
-                                                print(f"[PROVENANCE] {_prov}", flush=True)
-                                                await safe_send({"status": "speaking", "message": _prov})
-                                                await speaker.speak_text(_prov)
-                                            # Phase 8.7: read sass_index from the most recent classify_intent() call
-                                            _sass = get_last_sass_index()
-                                            final_answer = await _stream_synthesize_speak(
-                                                command_text, combined_raw, active_user,
-                                                safe_send, has_web_search, sass_index=_sass
-                                            )
-                                            if not has_web_search:
-                                                await safe_send({"status": "complete", "result": final_answer})
-                                    except json.JSONDecodeError:
-                                        # Row 10.9, same guard, second door.
-                                        _said = answer_or_admission(clean_response)
-                                        await safe_send({"status": "speaking", "message": _said})
-                                        asyncio.create_task(speaker.speak_text(_said))
-                                else:
-                                    _said = answer_or_admission(clean_response)
-                                    await safe_send({"status": "speaking", "message": _said})
-                                    asyncio.create_task(speaker.speak_text(_said))
-                                
-                                # --- Phase 4: Log assistant response to episodic memory (skip JSON actions) ---
-                                if not json_match:
-                                    episodic_memory.log_turn("assistant", clean_response, active_user)
-                            except Exception as e:
-                                await safe_send({"status": "error", "message": f"EXECUTION FAULT: {e}"})
-                                print(f"[ERROR] WS EXECUTION FAULT: {e}", flush=True)
-                                import traceback
-                                try:
-                                    with open("error.log", "a", encoding="utf-8") as errf:
-                                        errf.write(traceback.format_exc() + "\n")
-                                except Exception:
-                                    pass
-                                _fault_title = "Madam" if active_user == "MOUSUMI" else "Sir"
-                                asyncio.create_task(speaker.speak_text(f"I encountered an execution fault, {_fault_title}."))
-                        # No else needed here, the loop naturally continues to `AWAITING INPUT...`
-
-        # Reached only by standing down from the loop above. The socket may
-        # still be perfectly alive — a viewer is a registered client and keeps
-        # receiving broadcasts — so park rather than hang up. No re-claim from
-        # here: whoever took the microphone is the one holding it.
-        await safe_send({"status": "offline",
-                         "message": "SYSTEM OFFLINE // STANDBY FOR VOICE INPUT"})
-        await gone.wait()
-
+        if _voice_session_active():
+            # Session mode: the voice loop is not ours. Stay registered, receive
+            # every broadcast, and wait for the client to go.
+            await gone.wait()
+        else:
+            await _legacy_socket_voice(websocket, gone, safe_send,
+                                       sync_status_update, _weather_now)
     except WebSocketDisconnect:
         print("UI Disconnected.")
     except asyncio.CancelledError:

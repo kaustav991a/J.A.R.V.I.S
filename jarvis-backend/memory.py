@@ -43,11 +43,32 @@ working_memory = []
 # The LLM summarize call is made OUTSIDE the lock so it never stalls other threads.
 _wm_lock = threading.RLock()
 
+def _publish_memory_write(tier, role, content) -> None:
+    """WP-2.9: tell the bus a memory write happened. Payload is EXACTLY
+    {tier, role, chars} - the text itself is never put on the bus. Writers may be
+    off-loop, so this goes through publish_threadsafe. A silent no-op when there
+    is no bus or its loop is not running; never raises into the write path."""
+    try:
+        from modules.contracts import Ev, JarvisEvent, Source
+        from modules.event_bus import get_bus
+        bus = get_bus()                       # RuntimeError when not initialised
+        loop = getattr(bus, "_loop", None)
+        if loop is not None and not loop.is_running():
+            return
+        bus.publish_threadsafe(JarvisEvent(
+            type=Ev.MEMORY_WRITE, source=Source.MEMORY,
+            payload={"tier": str(tier), "role": str(role), "chars": len(str(content))},
+        ))
+    except Exception:  # noqa: BLE001 - observability must not break a memory write
+        pass
+
+
 def add_to_working_memory(role, content):
     """Adds a message to the short-term memory queue (keeps the last 30 messages)."""
     with _wm_lock:
         working_memory.append({"role": role, "content": content})
         over = len(working_memory) > 30
+    _publish_memory_write("working", role, content)   # never raises, never leaks content
     if over:
         _compress_oldest_memories()   # self-locking; the LLM call runs unlocked
 

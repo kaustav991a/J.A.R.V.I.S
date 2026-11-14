@@ -26,6 +26,7 @@ Both contracts are pinned, because they pull in opposite directions:
   * a DEAD owner must NOT keep it                    (R5)
 """
 
+import modules.utf8_stdout  # noqa: F401
 import ast
 import pathlib
 import sys
@@ -425,11 +426,16 @@ def _calls_named(node, name):
                and c.func.id == name for c in ast.walk(node))
 
 
+# WP-2.7: the claim/retry/wake-wait of the SOCKET-owned path now live in
+# `_legacy_socket_voice` (JARVIS_VOICE_SESSION=0). The endpoint keeps the finally.
 def test_the_endpoint_actually_claims_before_listening():
     ep = _node("websocket_endpoint")
+    legacy = _node("_legacy_socket_voice")
     check(ep is not None, "websocket_endpoint found in main.py")
-    check(ep is not None and _calls_named(ep, "_claim_voice_loop"),
-          "the endpoint calls _claim_voice_loop — without this the guard is dead code")
+    check(legacy is not None and _calls_named(legacy, "_claim_voice_loop"),
+          "the legacy socket handler calls _claim_voice_loop — without this the guard is dead code")
+    check(ep is not None and _calls_named(ep, "_legacy_socket_voice"),
+          "and the endpoint still dispatches to it when the session flag is off")
 
 
 def test_the_endpoint_releases_in_a_finally():
@@ -445,7 +451,7 @@ def test_the_endpoint_releases_in_a_finally():
 
 def test_the_endpoint_retries_the_claim():
     """R5's other half. A single attempt is what left the reloaded HUD deaf."""
-    ep = _node("websocket_endpoint")
+    ep = _node("_legacy_socket_voice")
     retried = False
     for n in ast.walk(ep) if ep else []:
         if isinstance(n, ast.While) and _calls_named(n.test, "_claim_voice_loop"):
@@ -496,8 +502,10 @@ def test_the_endpoint_scopes_the_wake_wait_to_its_ownership():
     ep = _node("websocket_endpoint")
     wrapper = _node("_wake_word_for")
     check(wrapper is not None, "_wake_word_for exists")
-    check(ep is not None and not _calls_named(ep, "wait_for_wake_word"),
-          "the endpoint no longer calls the bare wait_for_wake_word")
+    loop_fn = _node("_voice_turn_loop")
+    check(ep is not None and not _calls_named(ep, "wait_for_wake_word")
+          and loop_fn is not None and not _calls_named(loop_fn, "wait_for_wake_word"),
+          "neither the endpoint nor the shared turn loop calls the bare wait_for_wake_word")
     args = [a.arg for c in ast.walk(wrapper) if isinstance(c, ast.Call)
             for a in c.keywords] if wrapper else []
     check("should_abort" in args,
@@ -505,6 +513,22 @@ def test_the_endpoint_scopes_the_wake_wait_to_its_ownership():
     check(wrapper is not None and _calls_named(wrapper, "mic_session") or (
           wrapper is not None and "mic_session" in ast.dump(wrapper)),
           "and holds the hand-over interlock while it blocks")
+
+
+def test_session_mode_has_no_socket_microphone_handover():
+    """WP-2.7: ownership is a process singleton claimed by the VoiceSession, not by a socket."""
+    ep = _node("websocket_endpoint")
+    check(ep is not None and not _calls_named(ep, "_claim_voice_loop"),
+          "websocket_endpoint itself never claims the microphone")
+    vs = (HERE / "modules" / "voice_session.py").read_text(encoding="utf-8")
+    check("ownership.claim(self)" in vs or "_ownership.claim(self)" in vs,
+          "the VoiceSession claims the singleton for itself")
+    check(socket_is_live(object()) is True, "a non-socket owner (the session) reads as live")
+    o = _fresh()
+    sess = object()
+    check(o.claim(sess) is True and o.owns(sess), "a session object can hold the token")
+    check(o.claim(_FakeSocket("hud")) is False,
+          "a HUD socket connecting later cannot take the microphone from the session")
 
 
 TESTS = sorted(
@@ -519,9 +543,14 @@ def main():
     print("voice-loop ownership harness (F-11 + R5)")
     print("=" * 60)
     for t in TESTS:
-        t()
+        try:
+            t()
+        except Exception as exc:  # noqa: BLE001 -- one broken group is one failed check, not a crash
+            import traceback
+            traceback.print_exc(file=sys.stdout)
+            check(False, f"{t.__name__} raised {exc!r}")
     print("-" * 60)
-    print(f"{_passed} passed, {_failed} failed")
+    print(f"{_passed}/{_passed + _failed} passed.")
     return 0 if _failed == 0 else 1
 
 

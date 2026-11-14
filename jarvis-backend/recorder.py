@@ -89,10 +89,279 @@ def _get_local_stt():
         _local_stt_instance = get_stt()
     return _local_stt_instance
 
+# ==========================================
+# HUB CAPTURE (WP-2.3) — frames come from the AudioHub, not a private microphone.
+# ==========================================
+# The hub is the single owner of the mic (blueprint 2.1). Capture taps its frame
+# queue, seeds a 300 ms pre-roll from the ring so the first syllable after the
+# wake word is not clipped, and uses `hub.noise_floor()` for the energy threshold
+# — there is no per-turn calibration and so no 0.5 s delay between turns.
+#
+# F-33 floor: end-of-utterance silence is `jarvis_stt_pause_s`, the limit is
+# `jarvis_stt_phrase_limit_s`, the start timeout is `jarvis_stt_start_timeout_s`,
+# all read from settings. `jarvis_stt_provisional_s` only fires a callback so
+# speculative work can START; it never ends the capture.
+HUB_RATE = 16000
+HUB_FRAME_S = 0.02
+PREROLL_S = 0.3
+ONSET_FRAMES = 3
+ONSET_DB = 9.0
+_hub_override = None
+
+
+def set_hub(hub) -> None:
+    """Install the AudioHub capture reads from (None -> legacy sr.Microphone path)."""
+    global _hub_override
+    _hub_override = hub
+
+
+_preroll_provider = None
+
+
+def set_preroll_provider(fn) -> None:
+    """WP-2.5: one-shot hand-off. `fn(hub) -> int16 samples|None`, consumed by the next capture
+    so audio spoken right after a barge-in trigger ("jarvis stop - open the terminal") is kept."""
+    global _preroll_provider
+    _preroll_provider = fn
+
+
+def _take_preroll(hub, fsz: int, thr: float):
+    """Frames from the first onset of the handed-off audio, or None."""
+    global _preroll_provider
+    fn, _preroll_provider = _preroll_provider, None
+    if fn is None:
+        return None
+    try:
+        pcm = fn(hub)
+    except Exception:  # noqa: BLE001
+        return None
+    if pcm is None or len(pcm) < fsz * ONSET_FRAMES:
+        return None
+    frames = [pcm[i:i + fsz] for i in range(0, len(pcm) - fsz + 1, fsz)]
+    run = 0
+    for i, fr in enumerate(frames):
+        run = run + 1 if _frame_rms(fr) > thr else 0
+        if run >= ONSET_FRAMES:
+            return frames[max(0, i - ONSET_FRAMES + 1 - int(PREROLL_S / HUB_FRAME_S)):]
+    return None
+
+
+def _get_hub():
+    hub = _hub_override
+    if hub is None:
+        try:
+            from modules import audio_hub
+            getter = getattr(audio_hub, "get_hub", None)
+            hub = getter() if callable(getter) else None
+        except Exception:  # noqa: BLE001
+            hub = None
+    if hub is None:
+        return None
+    return hub if getattr(hub, "state", "running") == "running" else None
+
+
+def _frame_rms(frame) -> float:
+    import numpy as np
+    x = np.asarray(frame, dtype=np.float32)
+    if x.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(x * x))) / 32768.0
+
+
+def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeout_s: float,
+                      provisional_s: float, energy_floor: float = 0.0, stt=None,
+                      on_partial=None, on_provisional=None, tap_name: str = "capture",
+                      idle_timeout_s: float = 3.0):
+    """Read hub frames until the utterance ends. Returns `(AudioData|None, reason)`.
+
+    reason: "ok" (ended on pause_s of silence), "limit" (phrase limit), "timeout"
+    (no speech began within start_timeout_s), "dead" (hub stopped delivering frames).
+    Time is measured in frames (20 ms each), so it is exact and testable.
+    """
+    import queue as _q
+    from collections import deque
+    import numpy as np
+
+    thr = max(hub.noise_floor() * (10.0 ** (ONSET_DB / 20.0)), energy_floor)
+    roll = deque(maxlen=int(round(PREROLL_S / HUB_FRAME_S)) + ONSET_FRAMES)
+    fsz = int(HUB_RATE * HUB_FRAME_S)
+    q = hub.tap(tap_name)
+    try:
+        seed = hub.recent(PREROLL_S)
+        for i in range(0, len(seed) - fsz + 1, fsz):
+            roll.append(seed[i:i + fsz])
+        if stt is not None:
+            try:
+                stt.reset()
+            except Exception:  # noqa: BLE001
+                pass
+        frames: list = []
+        started = False
+        run = silent = n = speech_n = 0
+        provisional_fired = False
+        last_partial = ""
+        reason = "ok"
+        handed = _take_preroll(hub, fsz, thr)
+        if handed:                              # WP-2.5: speech already under way
+            started = True
+            frames = list(handed)
+            speech_n = len(frames)
+            if stt is not None:
+                try:
+                    for f in frames:
+                        stt.accept(np.asarray(f, dtype=np.int16).tobytes())
+                except Exception:  # noqa: BLE001
+                    pass
+        while True:
+            try:
+                fr = q.get(timeout=idle_timeout_s)
+            except _q.Empty:
+                reason = "dead"
+                break
+            n += 1
+            loud = _frame_rms(fr) > thr
+            if not started:
+                roll.append(fr)
+                run = run + 1 if loud else 0
+                if run >= ONSET_FRAMES:
+                    started = True
+                    frames = list(roll)
+                    speech_n = ONSET_FRAMES
+                    if stt is not None:
+                        try:
+                            for f in frames:
+                                stt.accept(np.asarray(f, dtype=np.int16).tobytes())
+                        except Exception:  # noqa: BLE001
+                            pass
+                elif n * HUB_FRAME_S >= start_timeout_s:
+                    reason = "timeout"
+                    break
+                continue
+            frames.append(fr)
+            speech_n += 1
+            if stt is not None:
+                try:
+                    r = stt.accept(np.asarray(fr, dtype=np.int16).tobytes())
+                    last_partial = r.get("partial") or r.get("final") or last_partial
+                    if on_partial and r.get("partial"):
+                        on_partial(r["partial"])
+                except Exception:  # noqa: BLE001
+                    pass
+            if loud:
+                silent = 0
+                provisional_fired = False
+            else:
+                silent += 1
+                if (not provisional_fired and on_provisional
+                        and silent * HUB_FRAME_S >= provisional_s):
+                    provisional_fired = True
+                    try:
+                        on_provisional(last_partial)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if silent * HUB_FRAME_S >= pause_s:
+                    break
+            if speech_n * HUB_FRAME_S >= phrase_limit_s:
+                reason = "limit"
+                break
+        if not started:
+            return None, reason
+        pcm = np.concatenate([np.asarray(f, dtype=np.int16) for f in frames]).tobytes()
+        return sr.AudioData(pcm, HUB_RATE, 2), reason
+    finally:
+        try:
+            hub.untap(tap_name)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _publish_partial(text: str, provisional: bool) -> None:
+    try:
+        from modules.contracts import Ev, Source, TranscriptPayload, make_event
+        from modules.event_bus import get_bus
+        get_bus().publish_threadsafe(make_event(
+            Ev.VOICE_PARTIAL, Source.VOICE,
+            TranscriptPayload(text=text, final=False, engine="vosk", provisional=provisional)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _listen_hub(hub, status_callback=None):
+    from modules.config import get_settings
+    st = get_settings()
+    stt = None
+    try:
+        from modules.streaming_stt import get_streaming_stt
+        cand = get_streaming_stt()
+        stt = cand if cand.is_available() else None
+    except Exception:  # noqa: BLE001
+        stt = None
+
+    if status_callback: status_callback("listening", "Listening... (Speak clearly)")
+    print("[EARS] Listening... (Speak clearly into your microphone)")
+    try:
+        from modules.sfx_manager import play_sfx
+        play_sfx("listening")
+    except Exception:
+        pass
+
+    audio, reason = capture_utterance(
+        hub,
+        pause_s=st.jarvis_stt_pause_s,
+        phrase_limit_s=st.jarvis_stt_phrase_limit_s,
+        start_timeout_s=st.jarvis_stt_start_timeout_s,
+        provisional_s=st.jarvis_stt_provisional_s,
+        energy_floor=ENERGY_FLOOR / 32768.0,
+        stt=stt,
+        on_partial=lambda t: _publish_partial(t, False),
+        on_provisional=lambda t: _publish_partial(t, True) if t else None)
+    if audio is None:
+        if reason == "dead":
+            print("[EARS WARNING] Audio hub stopped delivering frames.")
+            time.sleep(2)
+        return "TIMEOUT"
+
+    if status_callback: status_callback("processing_llm", "Processing speech...")
+    print("[EARS] Processing speech...")
+    try:
+        from modules.sfx_manager import play_sfx
+        play_sfx("processing")
+    except Exception:
+        pass
+    from modules.stt_route import transcribe as _route
+    text, _engine = _route(sr.Recognizer(), audio, cloud_timeout=7,
+                           prefer_local=USE_LOCAL_STT, tag="EARS")
+    if not text or len(text.strip()) < 2:
+        print("[EARS] Speech not understood — no transcript.")
+        return "UNKNOWN"
+    if _is_filler(text):
+        print(f"[EARS] Filler/noise ignored: '{text}'")
+        return "UNKNOWN"
+    print(f"\n🗣️ You said: '{text}' [{_engine.upper()} STT]")
+    return text
+
+
 def listen_to_mic(status_callback=None):
+    """Public entry. Hub capture when an AudioHub is running, else the legacy mic."""
+    from modules.config import get_settings  # WP-2.5: deafen only without barge-in
+    if speaker.is_system_speaking and not get_settings().jarvis_barge_in:
+        while speaker.is_system_speaking:
+            time.sleep(0.1)
+    hub = _get_hub()
+    if hub is not None:
+        try:
+            return _listen_hub(hub, status_callback)
+        except Exception as e:  # noqa: BLE001
+            print(f"[EARS WARNING] Hub capture failed ({e}) — using the legacy microphone.")
+    return _listen_legacy(status_callback)
+
+
+def _listen_legacy(status_callback=None):
     # --- THE DEAFEN LOOP ---
     # If J.A.R.V.I.S. is actively speaking, trap the script here.
     # It checks every 100ms and only opens the mic once he finishes.
+    # WP-2.5: the legacy microphone has no hub, no AEC and no stop grammar, so
+    # barge-in cannot work here; it deafens regardless of `jarvis_barge_in`.
     if speaker.is_system_speaking:
         while speaker.is_system_speaking:
             time.sleep(0.1)

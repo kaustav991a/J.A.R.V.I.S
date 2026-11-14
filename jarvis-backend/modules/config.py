@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     jarvis_barge_in: bool = True
     jarvis_aec: bool = True
     jarvis_speculative: bool = False
+    jarvis_tts_legacy: bool = False                        # True = speaker.USE_LEGACY_PIPELINE at startup
+    jarvis_voice_session: bool = True                      # WP-2.7: False = socket-owned voice loop (one release)
+    jarvis_stream_turn: bool = True                        # WP-2.6: False = one-shot process_command on the voice door
     jarvis_tts_voice: str = "en-GB-RyanNeural"
     jarvis_audio_in_device: str = ""                       # empty = system default
     # eyes

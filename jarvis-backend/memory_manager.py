@@ -970,3 +970,123 @@ def extract_and_persist(user_text: str, user: str = "KAUSTAV",
             flush=True,
         )
     return saved
+
+
+# =============================================================================
+# MEMORY CONTRACT ADAPTER (WP-2.9) - read-only view as `contracts.MemoryEntry`
+# =============================================================================
+#
+# ADDITIVE. Nothing above is changed and nothing here writes: no schema change,
+# no migration, no new on-disk byte. The adapter reads the existing (encrypted)
+# rows through the same decrypt path as every other reader and presents them in
+# the shape the rest of the MCU architecture speaks.
+#
+# Expiry lives HERE, in the view only. A row that says "I am at the office" is
+# not durable, but the table has no expiry column and adding one needs the
+# owner's sign-off plus backup_memory.py. So the TTL is applied at conversion
+# time from the category and is never persisted.
+
+#: Seconds a time-bound claim stays live after it was written.
+TIME_BOUND_TTL_S: dict = {
+    "location": 6 * 3600.0,
+    "mood": 2 * 3600.0,
+    "availability": 4 * 3600.0,
+}
+
+_DIGEST_TABLE_NAME = "session_digest"
+_DIGEST_COLUMN_NAME = "digest"
+
+#: Tiers this store can actually serve. `fact` = the memories table, `digest` =
+#: the session_digest table. working/episodic/semantic live elsewhere (RAM,
+#: Chroma) and are not rows of this database.
+ENTRY_TIERS = ("fact", "digest")
+
+
+def _row_created_ts(stamp, utc: bool = True) -> float:
+    """ISO timestamp string -> epoch seconds. Falls back to now on junk."""
+    import time as _time
+    try:
+        parsed = datetime.datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return _time.time()
+    if parsed.tzinfo is None:
+        if utc:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        else:
+            return parsed.timestamp()          # naive local time
+    return parsed.timestamp()
+
+
+def to_entry(row: dict, tier: str = "fact", user: Optional[str] = None):
+    """One decrypted row dict -> a valid `contracts.MemoryEntry`.
+
+    `row` is what the existing readers return (id, category, content, timestamp,
+    source[, user]). Pure: no I/O, writes nothing. Categories named in
+    TIME_BOUND_TTL_S (case-insensitive) get `expires_ts = created_ts + ttl`;
+    everything else stays permanent.
+    """
+    from modules.contracts import MemoryEntry
+
+    category = row.get("category")
+    created = _row_created_ts(row.get("timestamp"), utc=(tier != "digest"))
+    ttl = TIME_BOUND_TTL_S.get(str(category or "").strip().casefold())
+    source = _row_source(row.get("source")) if tier == "fact" else "desk"
+    return MemoryEntry(
+        id=f"{tier}:{row.get('id', '')}" if row.get("id") is not None else f"{tier}:{created}",
+        tier=tier,  # type: ignore[arg-type]
+        user=str(row.get("user") or user or "KAUSTAV").upper(),
+        content=str(row.get("content") or ""),
+        category=category,
+        source=source if source in ("desk", "cloud") else "desk",
+        created_ts=created,
+        expires_ts=(created + ttl) if ttl is not None else None,
+        sealed=bool(row.get("sealed", True)),
+    )
+
+
+def iter_entries(user: str = "KAUSTAV", tier: str = "fact"):
+    """Yield every stored row of `tier` for `user` as a `MemoryEntry`.
+
+    Newest first. Reads only; a locked key raises MemoryLockedError exactly like
+    the other readers (never a silent empty). An unknown tier yields nothing.
+    """
+    if tier == "fact":
+        sql = ("SELECT id, category, content, timestamp, source, user FROM memories "
+               "WHERE user = ? ORDER BY id DESC")
+    elif tier == "digest":
+        sql = ("SELECT rowid, NULL, digest, timestamp, NULL, user FROM session_digest "
+               "WHERE upper(user) = ? ORDER BY rowid DESC")
+    else:
+        return
+    conn = sqlite3.connect(_DB_PATH)
+    try:
+        try:
+            rows = conn.execute(sql, (user.upper(),)).fetchall()
+        except sqlite3.OperationalError:
+            return                              # table not created yet
+    finally:
+        conn.close()
+    for r in rows:
+        if tier == "fact":
+            content = _decrypt_row_content(r[2])
+            sealed = _crypto.is_encrypted(r[2])
+        else:
+            content = _crypto.decrypt_field(r[2], _DIGEST_TABLE_NAME, _DIGEST_COLUMN_NAME)
+            sealed = _crypto.is_encrypted(r[2])
+        yield to_entry(
+            {"id": r[0], "category": r[1], "content": content, "timestamp": r[3],
+             "source": r[4], "user": r[5], "sealed": sealed},
+            tier=tier,
+        )
+
+
+def recall_live_entries(user: str = "KAUSTAV", tier: str = "fact",
+                        limit: Optional[int] = None, now: Optional[float] = None) -> list:
+    """`iter_entries` minus anything whose `expires_ts` has passed."""
+    out: list = []
+    for entry in iter_entries(user, tier):
+        if entry.live(now):
+            out.append(entry)
+            if limit is not None and len(out) >= limit:
+                break
+    return out

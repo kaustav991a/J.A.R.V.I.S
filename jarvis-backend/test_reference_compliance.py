@@ -211,7 +211,13 @@ def test_rule_11_second_half_holds_every_call_gets_a_result():
     src = (HERE / "modules" / "agent_core.py").read_text(encoding="utf-8")
     body = src[src.index("for call in turn.tool_calls:"):]
     body = body[:body.index("\n    if ")] if "\n    if " in body else body
-    emits = body.count("tool_result_message(")
+    # WP-2.10 moved the executed-call bookkeeping (success + failure results)
+    # into the shared `record` helper so serial and batched calls emit one
+    # shape. Its sites still count — and the loop must still route through it.
+    rec = src[src.index("async def record("):src.index("async def _guarded(")]
+    check("await record(call, res)" in body,
+          "the loop books every executed call through the shared record helper")
+    emits = body.count("tool_result_message(") + rec.count("tool_result_message(")
     check(emits >= 5,
           f"every branch of the call loop emits a result ({emits} sites)")
     check("continue" not in body.split("tool_result_message(")[0],
@@ -223,9 +229,21 @@ def test_serial_execution_is_what_the_code_actually_does():
     saying "serial on purpose" over code that gathers concurrently is worse than
     either alone."""
     src = (HERE / "modules" / "agent_core.py").read_text(encoding="utf-8")
-    for banned in ("asyncio.gather", "ThreadPoolExecutor", "as_completed"):
+    for banned in ("ThreadPoolExecutor", "as_completed"):
         check(banned not in src,
               f"no {banned} in the loop, matching the written decision")
+    # WP-2.10 implemented exactly "the safe subset" the note names, and nothing
+    # wider: ONE gather, inside `flush`, fed only by `parallel_safe` calls.
+    code = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
+    check(code.count("asyncio.gather(") == 1,
+          f"exactly one asyncio.gather in the module ({code.count('asyncio.gather(')})")
+    flush = src[src.index("async def flush("):src.index("while True:", src.index("async def flush("))]
+    check("asyncio.gather(" in flush and "return_exceptions=True" in flush,
+          "and it lives in flush, with return_exceptions so one failure cannot cancel siblings")
+    check("WP-2.10" in src and "IMPLEMENTS EXACTLY THAT SUBSET AND NOTHING WIDER" in " ".join(src.split()),
+          "the note records that the safe subset is now implemented, so note and code agree")
+    check("call.name in safe_names" in src,
+          "a call enters a batch only when the registry marks it parallel_safe")
 
 
 TESTS = sorted(

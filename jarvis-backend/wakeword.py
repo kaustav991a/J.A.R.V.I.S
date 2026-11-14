@@ -77,6 +77,51 @@ listen_request = ListenRequest()
 # same biometric boot a spoken "wake up" does.
 CLICK_WAKE_PHRASE = "wake up"
 
+
+# ==========================================
+# WP-2.2: keyword-spotter wake path (vosk grammar on the AudioHub)
+# ==========================================
+def _kws_wait(accept, should_abort=None, clicked_value=None, stop_when_speaking=True):
+    """Block until the spotter hears a phrase `accept(phrase)` allows.
+
+    Returns (kind, value): ("hit", phrase) | ("click", clicked) | ("abort", None)
+    | ("down", None) on shutdown. Returns None when KWS is unavailable (flag off,
+    no hub, model missing) so the caller runs the legacy window loop unchanged.
+    """
+    try:
+        from modules import wake_kws
+        spotter = wake_kws.get_spotter()
+    except Exception:
+        return None
+    if spotter is None:
+        return None
+    import time
+    hit = {}
+    evt = threading.Event()
+
+    def _on_hit(phrase, mode, ms):
+        if mode == "wake" and accept(phrase) and not speaker.is_system_speaking:
+            hit["phrase"] = phrase
+            evt.set()
+
+    remove = spotter.add_listener(_on_hit)
+    try:
+        while not is_shutting_down.is_set():
+            if should_abort is not None and should_abort():
+                return ("abort", None)
+            from modules.config import get_settings  # WP-2.5: deafen only without barge-in
+            if speaker.is_system_speaking and not get_settings().jarvis_barge_in:
+                time.sleep(0.1)
+                continue
+            clicked = listen_request.consume()
+            if clicked:
+                return ("click", clicked)
+            if evt.wait(0.1):
+                return ("hit", hit["phrase"])
+        return ("down", None)
+    finally:
+        remove()
+
 def wait_for_wake_word(should_abort=None):
     """STAGE 1: The Initial Boot (Only happens once)
 
@@ -90,6 +135,19 @@ def wait_for_wake_word(should_abort=None):
     in here forever, holding both the ownership token and the microphone, while
     the new HUD sat view-only reporting that it was listening.
     """
+    # WP-2.2: keyword-spotter path; falls through to the legacy loop when unavailable.
+    # Only "wake up" boots from offline (the admin phrase is never in the grammar).
+    _k = _kws_wait(lambda p: p == "wake up", should_abort)
+    if _k is not None:
+        kind, val = _k
+        if kind == "hit":
+            print("[KWS] Offline wake phrase heard.", flush=True)
+            return val
+        if kind == "click":
+            print(f"[WAKE] Boot requested by {val} (mic button).", flush=True)
+            return CLICK_WAKE_PHRASE
+        return "" if kind == "abort" else None
+
     # --- LAZY IMPORT FIX: Prevents Uvicorn infinite loops on Windows ---
     from modules.wake_engine import has_human_speech
     
@@ -126,6 +184,9 @@ def wait_for_wake_word(should_abort=None):
                     return ""
 
                 # --- DEAFEN LOOP: Disable Barge-in by ignoring wake words while speaking ---
+                # WP-2.5: this is the LEGACY raw-microphone loop (no hub, no AEC, no
+                # stop grammar), so barge-in cannot work here and un-deafening would
+                # only let him wake on his own voice. It deafens regardless of the flag.
                 if speaker.is_system_speaking:
                     import time
                     time.sleep(0.1)
@@ -182,6 +243,22 @@ def wait_for_wake_word(should_abort=None):
 
 def wait_for_jarvis():
     """STAGE 2: Passive Background Listening"""
+    _k = _kws_wait(lambda p: p != "wake up")
+    if _k is not None:
+        kind, val = _k
+        if kind in ("hit", "click"):
+            if kind == "click":
+                print(f"[WAKE] Listen requested by {val} (mic button).", flush=True)
+            else:
+                print("\n[JARVIS CALLED]", flush=True)
+            try:
+                from modules.sfx_manager import play_sfx
+                play_sfx("wake")
+            except Exception:
+                pass
+            return True
+        return False
+
     # --- LAZY IMPORT FIX: Prevents Uvicorn infinite loops on Windows ---
     from modules.wake_engine import has_human_speech
     

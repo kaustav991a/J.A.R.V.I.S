@@ -2045,6 +2045,406 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
         title = "Madam" if active_user == "MOUSUMI" else "Sir"
         yield f"I seem to be experiencing a slight malfunction, {title}."
 
+
+# =============================================================================
+# WP-2.6 — STREAMED CONVERSATIONAL TURN (spoken-channel discipline)
+# =============================================================================
+from typing import Iterator, Literal  # noqa: E402
+
+#: Openers a spoken channel never wants. The first group is stripped when it is
+#: followed by punctuation ("Certainly, Sir." -> "Sir."), the second group makes
+#: the whole sentence filler ("As an AI I cannot ...", "I'd be happy to help.").
+_SPOKEN_FILLER_STRIP_RE = re.compile(
+    r"^\s*(?:certainly|of course|sure(?:\s+thing)?|absolutely)\s*[,.!:;—–-]+\s*",
+    re.IGNORECASE)
+_SPOKEN_FILLER_DROP_RE = re.compile(
+    r"^\s*(?:as an ai\b|i(?:'|’)d be (?:happy|glad) to\b|i would be (?:happy|glad) to\b)",
+    re.IGNORECASE)
+_HONORIFIC_ONLY = {"sir", "madam", "miss mousumi", "ma'am"}
+
+#: A request that asked for length. When it matches, the two-sentence cap lifts.
+_DETAIL_REQUEST_RE = re.compile(
+    r"\b(?:explain|detail(?:s|ed)?|elaborate|step[\s-]by[\s-]step|walk me through|"
+    r"in[\s-]depth|list|describe|summari[sz]e|break(?:\s+it)?\s*down|"
+    r"tell me (?:more|about)|how (?:does|do|to)|why)\b", re.IGNORECASE)
+
+_SPOKEN_SENTENCE_CAP = 2
+
+
+def _asks_for_detail(user_text: str) -> bool:
+    """True when the request itself asked for a long answer (lifts the cap)."""
+    return bool(_DETAIL_REQUEST_RE.search(user_text or ""))
+
+
+def _spoken_channel_filter(sentence: str) -> str | None:
+    """Drop filler openers from one sentence. None = nothing worth saying left."""
+    s = (sentence or "").strip()
+    if not s:
+        return None
+    if _SPOKEN_FILLER_DROP_RE.match(s):
+        return None
+    stripped = _SPOKEN_FILLER_STRIP_RE.sub("", s, count=1)
+    if stripped != s:
+        s = stripped.strip()
+        if not s or s.strip(" ,.!?;:").lower() in _HONORIFIC_ONLY:
+            return None
+        s = s[0].upper() + s[1:]
+    return s
+
+
+def _stream_turn_messages(user_text: str, active_user: str, is_locked: bool):
+    """Prompt for the streamed turn — the same ingredients as process_stream.
+
+    Returns (messages, temperature, deterministic_action)."""
+    semantic_context = memory.recall_semantic_context(active_user, user_text, n_results=2)
+    episodic_context = episodic_memory.recall_past_sessions(active_user, user_text)
+    visual_ctx = "Optical sensors offline."
+    try:
+        from ambient_vision import vision_is_fresh
+        if vision_is_fresh():
+            objects = list(shared_optical_cache.get("objects_in_view", set()))
+            people = list(shared_optical_cache.get("people_in_view", set()))
+            parts = []
+            if people:
+                parts.append(f"People detected: {', '.join(people)}")
+            if objects:
+                parts.append(f"Objects in view: {', '.join(objects)}")
+            visual_ctx = ". ".join(parts) + "." if parts else \
+                "Camera active. No objects or people currently detected."
+    except Exception:
+        pass
+
+    now = datetime.datetime.now()
+    current_time_str = now.strftime("%I:%M %p, %A")
+    hour = now.hour
+    if 5 <= hour < 12: time_of_day = "Morning"
+    elif 12 <= hour < 17: time_of_day = "Afternoon"
+    elif 17 <= hour < 21: time_of_day = "Evening"
+    elif 21 <= hour < 24: time_of_day = "Night"
+    else: time_of_day = "Late Night"
+
+    security_state = ("SYSTEM LOCKED. ONLY 'MOUSUMI' FACIAL OVERRIDE ACCEPTED."
+                      if is_locked else "System normal. Full access.")
+    persona_instructions = get_persona_instructions(active_user)
+    classification = classify_intent(user_text)
+    if classification.get("brevity_mode"):
+        if any(kw in user_text.lower() for kw in _BREVITY_VETO_KEYWORDS) \
+                or _should_force_action_json(user_text):
+            classification["brevity_mode"] = False
+
+    _ltm_records = memory_manager.get_balanced_memories_for_prompt(active_user, total_limit=14)
+    _ltm_block = memory_manager.format_memory_block(_ltm_records)
+
+    deterministic_action = _should_force_action_json(user_text)
+    _intent = classification.get("intent")
+    include_actions = (
+        deterministic_action
+        or _intent in ("CODER", "PC_OP")
+        or _action_likely(user_text)
+        or not classification.get("classified", True)
+    )
+    system_prompt = build_dynamic_prompt(
+        classification, active_user, persona_instructions, "",
+        current_time_str, time_of_day, security_state, semantic_context,
+        episodic_context, visual_ctx,
+        long_term_memory_block=_ltm_block,
+        include_actions=include_actions,
+        user_text=user_text,
+    )
+    messages = [{"role": "system", "content": system_prompt}]
+    for msg in memory.get_context_window():
+        messages.append(msg)
+    if _has_indic_script(user_text):
+        messages.append({"role": "system", "content": _ROMANISE_NUDGE})
+    messages.append({"role": "user", "content": user_text})
+    temperature = 0.0 if (is_locked or deterministic_action or include_actions) else 0.7
+    return messages, temperature, deterministic_action
+
+
+def _executed_stub(raw_action_reply: str) -> str:
+    """The one place the working-memory stub for an executed action is formatted."""
+    from modules import action_parser
+    _types = [a.get("action_type", "action")
+              for a in action_parser.extract_actions(raw_action_reply)]
+    return f"[Executed: {', '.join(_types) or 'action'}. Done.]"
+
+
+def commit_stream_turn(user_text: str, events, active_user: str = "KAUSTAV") -> bool:
+    """Write the working-memory turn a persist=False stream skipped (WP-2.8).
+
+    Called by the speculation's owner ONLY once the speculation is confirmed and
+    replayed. `events` are the (kind, text) tuples that were consumed. Mirrors what
+    process_command_stream(persist=True) writes: the user turn, then either the
+    action stub or the spoken text. Returns False (writes nothing) for a stream
+    that produced nothing.
+    """
+    action_raw = None
+    sentences: list[str] = []
+    final = ""
+    for kind, text in events:
+        if kind == "action" and action_raw is None:
+            action_raw = text
+        elif kind == "sentence":
+            sentences.append(text)
+        elif kind == "final":
+            final = text or ""
+    spoken = (final or " ".join(sentences)).strip()
+    if action_raw is None and not spoken:
+        return False
+    memory.add_to_working_memory("user", user_text)
+    if action_raw is not None:
+        memory.add_to_working_memory("assistant", _executed_stub(action_raw))
+    else:
+        memory.add_to_working_memory("assistant", spoken)
+    return True
+
+
+def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
+                           cancel: threading.Event, persist: bool = True
+                           ) -> Iterator[tuple[Literal["sentence", "action", "final"], str]]:
+    """Streamed twin of process_command for the LOCAL voice door (WP-2.6).
+
+    Yields ("sentence", text) for each finished, guarded sentence, or exactly one
+    ("action", raw_reply) when the ACCUMULATED reply parses as an action (never
+    judged on the first chunk), and always ends with ("final", text_emitted).
+    The action payload is the raw reply so the caller's existing, governed
+    dispatch path parses and executes it unchanged.
+
+    Every sentence passes the same strippers process_command applies (F-16
+    claims, F-74 schedule, F-60 absent capability, reasoning leak, Latin-script
+    rule), then the spoken-channel filter (filler openers, two-sentence cap
+    unless the request asked for detail). Turns that need process_command's
+    deterministic action guards (forced JSON / likely actions / locked) are
+    delegated to it whole. Working memory is written once, at the end.
+
+    persist=False (WP-2.8 speculative pre-think): NO working-memory write at all,
+    and nothing is delegated to process_command (it writes memory). A turn that
+    would be delegated, or a fast_path hit, ends at once with a single
+    ("final", "") -- "not speculable". The owner commits a confirmed speculation
+    with commit_stream_turn().
+    """
+    from modules import action_parser, fast_path
+
+    title = "Madam" if active_user == "MOUSUMI" else "Sir"
+    emitted: list[str] = []
+
+    def _done() -> str:
+        return " ".join(emitted).strip()
+
+    def _persist_spoken() -> None:
+        text = _done()
+        if text and persist:
+            memory.add_to_working_memory("assistant", text)
+
+    # ── 1. deterministic lane first ─────────────────────────────────────────
+    _fp = fast_path.match(user_text)
+    if _fp is not None and not persist:
+        yield ("final", "")
+        return
+    if _fp is not None:
+        memory.add_to_working_memory("user", user_text)
+        if _fp.get("action"):
+            memory.add_to_working_memory(
+                "assistant",
+                f"[Executed: {_fp['action'].get('action_type', 'action')}. Done.]")
+            yield ("action", json.dumps({"actions": [_fp["action"]]}))
+            yield ("final", "")
+            return
+        say = _fp.get("say") or f"Done, {title}."
+        memory.add_to_working_memory("assistant", say)
+        emitted.append(say)
+        yield ("sentence", say)
+        yield ("final", say)
+        return
+
+    allow_detail = _asks_for_detail(user_text)
+    cap = None if allow_detail else _SPOKEN_SENTENCE_CAP
+
+    def _whole_reply(response: str):
+        """The non-streamed tail: process_command's own conversational branch,
+        then sentences through the spoken filters. Yields sentences."""
+        _wm = memory.get_working_memory()
+        response = _strip_unfounded_conversational_claims(
+            response, actions_ran=_actions_ran_recently(_wm), title=title,
+            calendar_read=_calendar_read_recently(_wm))
+        _absent = requested_capability_absent(user_text)
+        if _absent and not reply_admits_it_cannot(response):
+            response = (
+                f"I have no way to {_absent} anything, {title} — there is no "
+                f"tool for it, so I would only be taking notes towards "
+                f"something that never happens. Is there something I can "
+                f"actually do for you?")
+        response = action_parser.strip_fences(response).strip()
+        for part in _SENTENCE_SPLIT_RE.split(response):
+            if part.strip():
+                yield part
+
+    def _speakable(sentence: str) -> str | None:
+        if _has_indic_script(sentence):
+            print(f"[BRAIN] stream: blocked non-Latin sentence: {sentence.strip()[:60]}",
+                  flush=True)
+            return None
+        s = reasoning_guard.guard_spoken(sentence, fallback="")
+        if not s or reasoning_guard.looks_like_monologue(s):
+            return None
+        return _spoken_channel_filter(s)
+
+    def _release(parts, stats):
+        """Run candidate sentences through the filters; yield what survives."""
+        for part in parts:
+            if cap is not None and len(emitted) >= cap:
+                stats["capped"] = True
+                return
+            s = _speakable(part)
+            if s is None:
+                continue
+            emitted.append(s)
+            yield s
+
+    # ── 2. delegated turns (guards that live in process_command) ────────────
+    is_locked = _security_locked(memory.get_working_memory())
+    if is_locked or _should_force_action_json(user_text) or _action_likely(user_text):
+        if not persist:
+            yield ("final", "")
+            return
+        response = process_command(user_text, active_user)
+        parsed = action_parser.parse(response)
+        if parsed.is_action:
+            yield ("action", response)
+            yield ("final", "")
+            return
+        stats = {}
+        for s in _release(_SENTENCE_SPLIT_RE.split(response or ""), stats):
+            yield ("sentence", s)
+        yield ("final", _done())
+        return
+
+    # ── 3. the streamed turn ────────────────────────────────────────────────
+    messages, temperature, _det = _stream_turn_messages(user_text, active_user, is_locked)
+    completion = universal_llm_call(
+        messages=messages,
+        temperature=temperature,
+        max_tokens=3072,
+        stream=True,
+        json_mode=False,
+        timeout=60.0,
+    )
+
+    ran = _actions_ran_recently(memory.get_working_memory())
+    calendar_read = _calendar_read_recently(memory.get_working_memory())
+    hold_all = bool(requested_capability_absent(user_text))   # F-60 needs the whole reply
+    accum = ""
+    consumed = 0
+    buffering = hold_all
+    first = True
+    dropped = 0
+    stats: dict = {}
+    cancelled = False
+
+    try:
+        for chunk in completion:
+            if cancel.is_set():
+                cancelled = True
+                break
+            if not chunk:
+                continue
+            if first:
+                # The user turn enters the buffer once the model has answered,
+                # so a stream that fails before any token leaves no trace and
+                # the caller's fallback to process_command is not a duplicate.
+                if persist:
+                    memory.add_to_working_memory("user", user_text)
+                first = False
+            accum += chunk
+            if buffering:
+                continue
+            visible = reasoning_guard.strip_reasoning(accum)
+            if (visible.lstrip()[:1] in ("{", "[", "`") or "{" in visible
+                    or "```" in visible or reasoning_guard.looks_like_monologue(visible)):
+                buffering = True
+                continue
+            if consumed > len(visible):
+                consumed = len(visible)
+            pending = visible[consumed:]
+            while True:
+                m = _SENTENCE_SPLIT_RE.search(pending)
+                if not m:
+                    break
+                sentence, pending = pending[:m.end()], pending[m.end():]
+                consumed += m.end()
+                if _sentence_is_unfounded(sentence, _conversational_allowed(ran, False)):
+                    salvaged = _salvage_clean_clauses(
+                        sentence,
+                        lambda s: _sentence_is_unfounded(s, _conversational_allowed(ran, False)))
+                    print(f"[BRAIN]   dropped (stream): {sentence.strip()[:110]}", flush=True)
+                    if not salvaged:
+                        dropped += 1
+                        continue
+                    sentence = salvaged
+                elif not calendar_read and _asserts_his_schedule(sentence):
+                    dropped += 1
+                    continue
+                for s in _release([sentence], stats):
+                    yield ("sentence", s)
+                if cap is not None and len(emitted) >= cap:
+                    stats["capped"] = True      # enough said: stop reading tokens
+                if stats.get("capped") or cancel.is_set():
+                    break
+            if stats.get("capped"):
+                break
+            if cancel.is_set():
+                cancelled = True
+                break
+    except Exception as exc:
+        if first and not emitted:
+            raise                       # nothing happened yet: caller may fall back
+        print(f"[BRAIN] process_command_stream fault after output began: {exc}", flush=True)
+    finally:
+        close = getattr(completion, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    if cancelled or cancel.is_set():
+        print("[BRAIN] process_command_stream: cancelled — no further sentences.", flush=True)
+        _persist_spoken()
+        yield ("final", _done())
+        return
+
+    visible = reasoning_guard.strip_reasoning(accum)
+    # ── 4. judge the ACCUMULATED reply ──────────────────────────────────────
+    if buffering or (not emitted and visible.lstrip()[:1] in ("{", "[", "`")):
+        parsed = action_parser.parse(accum)
+        if parsed.is_action:
+            if persist:
+                memory.add_to_working_memory("assistant", _executed_stub(accum))
+            yield ("action", accum)
+            yield ("final", _done())
+            return
+        for s in _release(_whole_reply(visible), stats):
+            yield ("sentence", s)
+    elif not stats.get("capped"):
+        tail = visible[consumed:]
+        if tail.strip():
+            if _sentence_is_unfounded(tail, _conversational_allowed(ran, False)):
+                dropped += 1
+            elif not calendar_read and _asserts_his_schedule(tail):
+                dropped += 1
+            else:
+                for s in _release([tail], stats):
+                    yield ("sentence", s)
+
+    if not emitted:
+        fallback = (f"I have no completed actions to report, {title}." if dropped
+                    else f"I lost the thread of that one, {title}.")
+        emitted.append(fallback)
+        yield ("sentence", fallback)
+    _persist_spoken()
+    yield ("final", _done())
+
+
 # NOTE: extract_and_store_memory() is defined ONCE above (Phase 5 Memory OS section).
 # Do not re-define it here — a duplicate previously overwrote memory_manager.extract_and_persist()
 # and left jarvis_longterm.db empty while only Chroma received semantic snippets.

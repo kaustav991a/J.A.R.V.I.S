@@ -337,6 +337,14 @@ _LLM_TEXT_FUNCTIONS = {
         "nothing starts streaming_daemon and JARVIS_FULL_DUPLEX_PIPELINE=0, so "
         "it never ran in any live session — guarded anyway, before it is enabled.",
     ),
+    "process_command_stream": (
+        "_strip_unfounded_conversational_claims",
+        "WP-2.6 streamed voice turn. Per sentence it applies the same predicate "
+        "as process_stream (plus clause salvage and the F-74 schedule rule), and "
+        "buffered replies go through the whole-text wrapper process_command uses; "
+        "then the spoken-channel filter. Turns needing process_command's action "
+        "guards are delegated to it whole.",
+    ),
     "generate_briefing": (
         "_strip_unsourced_state_claims",
         "the briefing. Carries BOTH briefing guards (action claims + unsourced "

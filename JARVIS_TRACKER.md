@@ -577,6 +577,67 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### MCU sprint, Phase 2 — code complete, hardware owed (2026-11-14)
+
+`JARVIS_BLUEPRINT.md` Phase 2 (The Voice & The Mind), WP-2.1 … WP-2.10, is on disk
+with a harness per package: **140/140 harnesses, 5036 checks, 0 failed**
+(was 130/4525). Committed locally, **not pushed**. Code and harness only —
+**nothing in this phase has been run on the microphone, speakers or a HUD.**
+
+| WP | What | Harness |
+|---|---|---|
+| 2.1 | `modules/audio_hub.py` — one microphone owner, 30 s ring, taps | `test_audio_hub.py` |
+| 2.2 | `modules/wake_kws.py` — vosk keyword spotter, wake/stop grammars; `wakeword.py` waits on it | `test_wake_kws.py` |
+| 2.3 | `recorder.py` hub capture; `stt_route.transcribe_pcm` | `test_capture.py` |
+| 2.4 | `speaker.py` SpeechEngine — generation counter, in-memory MP3, `speak_stream` | `test_speech_engine.py` |
+| 2.5 | `modules/barge_in.py` — voice / gesture / HUD stop; self-echo guard; pre-roll hand-off. One `SPEECH_INTERRUPTED` per utterance (the speaker publishes it, the controller never does) | `test_barge_in.py` |
+| 2.6 | `brain.process_command_stream` + `main._stream_voice_turn`; filler openers dropped, two-sentence cap unless detail was asked for; inventoried in `test_claims_guard.py` | `test_stream_turn.py` |
+| 2.7 | `modules/voice_session.py` — the voice loop is a supervised lifespan task, not a socket. The loop body is ONE function (`main._voice_turn_loop`) run by the session and by the legacy socket door, so F-23 / F-27 / F-35 / F-43 exist once | `test_voice_session.py`, `test_voice_loop_owner.py` |
+| 2.8 | `modules/speculative.py` — text-only pre-think on a provisional partial; holds actions, dispatches nothing | `test_speculative.py` |
+| 2.9 | `memory_manager.to_entry` / `iter_entries` / `recall_live_entries` (read-only view, no schema change); `MEMORY_WRITE {tier, role, chars}` | `test_memory_entry.py` |
+| 2.10 | `ToolEntry.parallel_safe` + one `asyncio.gather` in `agent_core.flush` — `tavily_search` only | `test_agent_parallel.py` |
+
+**New flags** (`modules/config.py`): `jarvis_voice_session=True`,
+`jarvis_stream_turn=True`, `jarvis_tts_legacy=False`; `jarvis_speculative` stays
+`False`. Each `True` one has its old path intact behind `=0`.
+
+**Decisions taken in this phase that are his to overturn:**
+- The two LEGACY raw-microphone loops (`recorder._listen_legacy`, the window loop in
+  `wakeword.wait_for_wake_word`) still deafen while he speaks whatever
+  `jarvis_barge_in` says — no hub, no AEC, no stop grammar there. Only the hub paths
+  are flag-gated.
+- Only `tavily_search` is `parallel_safe`. `web_browse` drives one shared page and the
+  email tools share "last listing" state.
+- Time-bound memory expiry (location 6 h, mood 2 h, availability 4 h) is the
+  implementer's guess, lives in the adapter only, and matches no stored row today
+  (the table allows only Preference / Correction / Fact).
+- Two older pins were re-pointed, not weakened: `test_intent_fallback` (three
+  prompt-building paths now) and `test_reference_compliance` (exactly one gather,
+  inside `flush`, fed only by `parallel_safe` calls).
+
+**Known gaps, not hidden:**
+- `VOICE_LATENCY.first_audio_ms` is never stamped — only `first_sentence_ms`. The
+  ≤ 1.2 s first-audio target cannot be read from the log until the speaker stamps it.
+- Turns that look like actions, or run while locked, are delegated whole to
+  `process_command` and do not stream. `/api/backdoor` stays on `process_command`.
+- A crash in the loop body now restarts the session through the supervisor, where it
+  used to end the socket handler.
+- `websocket_endpoint` keeps the weather/telemetry bootstrap (`test_ws_reader.py`
+  pins it there), so it is not literally the four-step handler the blueprint draws.
+
+**Still owed — live, at the desk (none run):**
+1. Unplug and replug the microphone → `[AUDIO] WARN: input lost` then `input restored` ≤ 5 s, no restart.
+2. "Hey Jarvis" from 3 m → `[KWS] wake … ms=<300`; 10 minutes of music/TV → zero wakes.
+3. A sentence with a deliberate 2 s pause arrives as one command; no "Adjusting for background noise" between turns.
+4. A three-sentence answer plays without gaps; `tools/gate_ask.py "stop"` mid-answer silences him < 150 ms.
+5. **On speakers, not headphones:** "Jarvis, stop" mid-answer halts audio ≤ 150 ms and the HUD shows `INTERRUPTED`; a paragraph containing "stop" is read to the end. This is also the check that he does not transcribe his own voice now that the hub capture no longer deafens.
+6. "What's the time and how's the weather" → no filler opener, addresses him as "Sir".
+7. Backend with **no HUD open**, "wake up" → face scan and greeting; open a HUD → current state at once; a second HUD mirrors; close both → he still answers.
+8. `JARVIS_SPECULATIVE=1` → `VOICE_LATENCY.speculative_hit=true` on a simple question.
+9. `tools/verify_a9.py` still passes.
+
+These are NOT gate rows and do not count toward §0.5.
+
 ### MCU sprint, Phase 1 — code complete, hardware owed (2026-11-14)
 
 `JARVIS_BLUEPRINT.md` Phase 1 (Core Nervous System), WP-1.1 … WP-1.9, is on disk

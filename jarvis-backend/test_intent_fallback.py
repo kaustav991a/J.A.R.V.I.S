@@ -140,9 +140,11 @@ def test_an_unknown_intent_still_carries_the_action_catalogue():
     costs the instruction."""
     src = _src()
     n = src.count('or not classification.get("classified", True)')
-    check(n == 2,
-          f"both prompt-building paths carry the catalogue when intent is "
-          f"unknown ({n} of 2)")
+    # Three since WP-2.6: process_command, process_stream and the streamed voice
+    # turn (`_stream_turn_messages`) each build a prompt.
+    check(n == 3,
+          f"every prompt-building path carries the catalogue when intent is "
+          f"unknown ({n} of 3)")
 
 
 def test_the_persona_line_says_when_it_is_not_a_reading():

@@ -10,7 +10,12 @@ def init_sfx():
         return
         
     try:
-        # Initialize pygame mixer if not already initialized
+        # speaker.py owns the mixer (WP-2.4: one owner per device); importing it
+        # initialises it. Fall back to initialising here if that import fails.
+        try:
+            import speaker  # noqa: F401
+        except Exception:
+            pass
         if not pygame.mixer.get_init():
             pygame.mixer.init()
             
@@ -44,7 +49,14 @@ def play_sfx(sound_name):
     sound = _sounds.get(sound_name)
     if sound:
         try:
-            # Play on an available channel
+            # Route through the speech engine's output owner (WP-2.4); a bare
+            # channel play is the fallback if speaker cannot be imported.
+            try:
+                import speaker
+                if speaker.play_effect(sound):
+                    return
+            except Exception:
+                pass
             sound.play()
         except Exception:
             pass

@@ -111,6 +111,13 @@ class ToolEntry:
     #: recording "this path has been read" is written here, so it records only
     #: reads that actually happened.
     on_success: Callable[[dict, Any], None] | None = None
+    #: WP-2.10. True ONLY for AUTO-tier, read-only, network-bound tools with no
+    #: shared state, so a run of consecutive calls may execute concurrently (see
+    #: the rationale in `agent_core`). Default False: anything that writes,
+    #: drives the OS/UI, touches memory or messaging, keeps session state (the
+    #: browser's page), or is CONFIRM-tier stays serial. `register` and
+    #: `refresh_tiers` clear it on any non-AUTO tool.
+    parallel_safe: bool = False
 
     @property
     def definition(self) -> dict:
@@ -148,7 +155,8 @@ class ToolRegistry:
                  shape_output: Callable[[Any, dict], Any] | None = None,
                  precondition: Callable[[dict], str | None] | None = None,
                  on_success: Callable[[dict, Any], None] | None = None,
-                 aliases: tuple[str, ...] | None = None) -> ToolEntry:
+                 aliases: tuple[str, ...] | None = None,
+                 parallel_safe: bool = False) -> ToolEntry:
         """Add one tool. Raises `BlockedToolError` if governance says BLOCK.
 
         `target_from` names the argument that becomes `payload["target"]` (the
@@ -175,6 +183,10 @@ class ToolRegistry:
         if tier not in (AUTO, CONFIRM):
             raise ValueError(f"'{atype}' has an unrecognised tier '{tier}'")
 
+        # A governance re-tier to CONFIRM must not break the registry build; it
+        # just silently takes the tool out of the parallel subset.
+        parallel_safe = bool(parallel_safe) and tier == AUTO
+
         props = input_schema.get("properties") or {}
         entry = ToolEntry(
             name=name, description=description, input_schema=input_schema,
@@ -182,7 +194,7 @@ class ToolRegistry:
             target_from=target_from or (next(iter(props), None) if not build_target else None),
             build_target=build_target, format_output=format_output,
             shape_output=shape_output, precondition=precondition,
-            on_success=on_success,
+            on_success=on_success, parallel_safe=bool(parallel_safe),
         )
         self._tools[name] = entry
         return entry
@@ -214,7 +226,9 @@ class ToolRegistry:
                 del self._tools[name]
                 dropped.append(name)
             elif tier != entry.tier:
-                self._tools[name] = replace(entry, tier=tier)
+                self._tools[name] = replace(
+                    entry, tier=tier,
+                    parallel_safe=entry.parallel_safe and tier == AUTO)
         if dropped:
             for s, names in self._sets.items():
                 self._sets[s] = [n for n in names if n not in dropped]
@@ -906,7 +920,11 @@ def build_default_registry(get_tier: Callable[[str], str] | None = None) -> Tool
                # data, and a model asked for today's news would either narrate
                # the sentinel or invent an answer around it. As a failure it
                # counts against the error streak and is said plainly.
-               format_output=_tavily_guard)
+               format_output=_tavily_guard,
+               # The one stateless, read-only, network-bound tool. `web_browse`
+               # is NOT safe: it drives one shared browser page that
+               # scroll/click/back then act on.
+               parallel_safe=True)
     r.register("web_browse",
                "Open a specific URL and read the page. Use when a search result "
                "must be verified or a named page has to be read in full. It needs "

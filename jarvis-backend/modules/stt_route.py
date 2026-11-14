@@ -56,6 +56,52 @@ def _local_transcribe(audio) -> str:
         return ""
 
 
+# Vosk offline leg (WP-2.3). Reuses the streaming recogniser's model path; no new
+# dependency. `_vosk_factory` is injectable so harnesses never load a model.
+def _default_vosk():
+    from modules.streaming_stt import get_streaming_stt
+    return get_streaming_stt()
+
+
+_vosk_factory = _default_vosk
+
+
+def _vosk_transcribe(audio) -> str:
+    """One-shot final from the offline vosk recogniser; '' when unavailable. Never raises."""
+    try:
+        stt = _vosk_factory()
+        if stt is None or not stt.is_available():
+            return ""
+        stt.reset()
+        raw = audio.get_raw_data()
+        step = 3200  # 100 ms of 16 kHz int16
+        final = ""
+        for i in range(0, len(raw), step):
+            r = stt.accept(raw[i:i + step])
+            if r.get("final"):
+                final = (final + " " + r["final"]).strip()
+        tail = stt.flush()
+        if tail:
+            final = (final + " " + tail).strip()
+        stt.reset()
+        return final
+    except Exception as e:  # noqa: BLE001 — a dead fallback must not raise
+        print(f"[STT] Vosk fallback unavailable: {e}", flush=True)
+        return ""
+
+
+def transcribe_pcm(pcm: bytes, sample_rate: int = 16000, *, tag: str = "STT",
+                   cloud_timeout: float = 7.0, prefer_local: bool = False) -> tuple[str, str]:
+    """PCM int16 entry point (blueprint 5 WP-2.3). Never raises."""
+    try:
+        audio = sr.AudioData(pcm, sample_rate, 2)
+        return transcribe(sr.Recognizer(), audio, cloud_timeout=cloud_timeout,
+                          prefer_local=prefer_local, tag=tag)
+    except Exception as e:  # noqa: BLE001
+        print(f"[{tag}] transcribe_pcm failed ({type(e).__name__}: {e})", flush=True)
+        return "", ""
+
+
 def transcribe(recognizer, audio, *, cloud_timeout: float = 5.0,
                prefer_local: bool = False, tag: str = "STT") -> tuple[str, str]:
     """Return `(text, engine)` — engine is 'cloud', 'local' or '' on failure.
@@ -94,6 +140,10 @@ def transcribe(recognizer, audio, *, cloud_timeout: float = 5.0,
     if text:
         print(f"[{tag}] Local STT heard: '{text}'", flush=True)
     else:
+        vtext = _vosk_transcribe(audio)
+        if vtext:
+            print(f"[{tag}] Vosk offline STT heard: '{vtext}'", flush=True)
+            return vtext, "vosk"
         print(f"[{tag}] Local STT could not make it out either — "
               f"the microphone is working, the network is not.", flush=True)
     return text, "local"

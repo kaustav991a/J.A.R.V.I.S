@@ -108,6 +108,9 @@ class AgentLimits:
     max_transcript_chars: int = 20000
     #: How many of the most recent step-groups survive compaction untouched.
     keep_recent_groups: int = 2
+    #: WP-2.10: per-call ceiling inside a concurrent batch of `parallel_safe`
+    #: calls. One slow fetch times out alone; it never cancels its siblings.
+    parallel_tool_timeout_s: float = 30.0
 
 
 @dataclass
@@ -300,6 +303,25 @@ def _stringify(value: Any) -> str:
         return str(value)
 
 
+def _resolve_parallel_safe(explicit: Any, calls: list) -> frozenset:
+    """Names whose calls may be batched. `explicit` (a set of names) wins; else
+    the default registry is consulted — lazily, and only when a turn actually
+    holds two or more calls, so a one-call run never pays for the import. Any
+    failure means "nothing is safe", i.e. the serial path."""
+    if len(calls) < 2:
+        return frozenset()
+    if explicit is not None:
+        return frozenset(explicit)
+    try:
+        from modules import agent_tools
+        reg = agent_tools.default_registry()
+        return frozenset(n for n in {c.name for c in calls}
+                         if (e := reg.get(n)) is not None
+                         and e.parallel_safe and e.tier == agent_tools.AUTO)
+    except Exception:  # noqa: BLE001
+        return frozenset()
+
+
 async def run_agent_loop(
     goal: str | list,
     tools: list,
@@ -315,6 +337,7 @@ async def run_agent_loop(
     unlocked_tools: set | None = None,
     shelf: Any | None = None,
     skills: Any | None = None,
+    parallel_safe_tools: Any | None = None,
 ) -> AgentResult:
     """Run the decide→act→observe loop until the model answers or a cap trips.
 
@@ -410,6 +433,80 @@ async def run_agent_loop(
         async with lock:
             return await _offload(execute, call)
 
+    async def record(call: ToolCall, res: Any) -> AgentResult | None:
+        """Book one finished call (result or exception) — serial and batched
+        calls share this, so the audit trail and the tool-result message have
+        one shape. Returns an AgentResult only when the error streak trips."""
+        nonlocal consecutive_errors
+        if not isinstance(res, BaseException):
+            output = _truncate(_stringify(res), limits.max_tool_output_chars)
+            runs.append(ToolRun(call.name, call.arguments, ok=True, output=output))
+            consecutive_errors = 0
+            await emit("tool_ok", tool=call.name, output=output)
+            messages.append(tool_result_message(call, output))
+            return None
+        if not isinstance(res, Exception):
+            raise res   # CancelledError / KeyboardInterrupt are never "a tool failed"
+        e = res
+        consecutive_errors += 1
+        # An honest ToolFailure carries the engine's own wording; keep it
+        # verbatim so the model reads exactly what the user would hear.
+        err = str(e) if isinstance(e, ToolFailure) else f"{type(e).__name__}: {e}"
+        # The AUDIT trail keeps the raw error — `summary()` and the owner
+        # read it, and a diagnosis should not have to step around advice
+        # written for the model.
+        runs.append(ToolRun(call.name, call.arguments, ok=False, error=err))
+        await emit("tool_error", tool=call.name, error=err)
+        if consecutive_errors >= limits.max_consecutive_errors:
+            return AgentResult(
+                False, None, TOOL_ERRORS, steps, runs,
+                error=f"{consecutive_errors} tool failures in a row: {err}",
+                messages=messages)
+        # Hand the error back as an INSTRUCTION (§6.8.1 gap B, rule 6).
+        # The raw text is still the first line; what is appended is the
+        # next move. A free-tier model given only "FileNotFoundError"
+        # retries the identical call until the cap above kills the run —
+        # which made a better message a reliability fix, not a nicety.
+        from modules.agent_errors import explain
+        messages.append(tool_result_message(
+            call, f"ERROR: {explain(e, call, available=tools)}"))
+        return None
+
+    async def _guarded(call: ToolCall):
+        """One batched call: its own timeout, no engine lock (these tools are
+        stateless reads, and the lock would silently re-serialise the batch)."""
+        try:
+            return await asyncio.wait_for(
+                _offload(execute, call), timeout=limits.parallel_tool_timeout_s)
+        except asyncio.TimeoutError:
+            raise ToolFailure(f"{call.name} timed out after "
+                              f"{limits.parallel_tool_timeout_s:g}s") from None
+
+    async def flush(pending: list) -> AgentResult | None:
+        """Execute the pending run of parallel-safe calls, then book the
+        results in ORIGINAL call order. One call is just the serial path."""
+        if not pending:
+            return None
+        batch = list(pending)
+        pending.clear()
+        if len(batch) == 1:
+            call = batch[0]
+            await emit("tool_start", tool=call.name, arguments=call.arguments)
+            try:
+                res: Any = await run_tool(call)
+            except Exception as e:  # noqa: BLE001
+                res = e
+            return await record(call, res)
+        for call in batch:
+            await emit("tool_start", tool=call.name, arguments=call.arguments)
+        results = await asyncio.gather(*(_guarded(c) for c in batch),
+                                       return_exceptions=True)
+        for call, res in zip(batch, results):
+            done = await record(call, res)
+            if done is not None:
+                return done
+        return None
+
     while True:
         if steps >= limits.max_steps:
             await emit("cap", reason=MAX_STEPS, steps=steps)
@@ -492,7 +589,30 @@ async def run_agent_loop(
         # If this is ever revisited, the safe subset is narrow and worth naming:
         # AUTO-tier, read-only, network-bound tools with no shared state -- in
         # practice the search and fetch family. Everything else stays serial.
+        #
+        # WP-2.10 (2026-11) IMPLEMENTS EXACTLY THAT SUBSET AND NOTHING WIDER.
+        # `ToolEntry.parallel_safe` marks it (today: `tavily_search` only;
+        # `web_browse` drives one shared page and is NOT safe). A maximal run of
+        # CONSECUTIVE safe calls runs under `asyncio.gather(return_exceptions=
+        # True)`, each with its own timeout; anything else -- a CONFIRM call, a
+        # denied or invalid call, a skill/search-tools call, an unsafe tool --
+        # flushes the batch first and then runs in order, so reasons 1-3 above
+        # still hold for everything outside the subset. Validation, governance
+        # (`authorize`, called serially and in order BEFORE anything executes),
+        # metrics and the result-message shape are the same code as the serial
+        # path; results are booked in call order. A batch skips the engine lock
+        # on purpose: these calls share no state, and the lock would quietly
+        # turn the batch back into a queue.
+        safe_names = _resolve_parallel_safe(parallel_safe_tools, turn.tool_calls)
+        pending: list[ToolCall] = []
         for call in turn.tool_calls:
+            batchable = (call.ok and call.name in safe_names
+                         and call.name in tool_names
+                         and call.name not in (asx.LOAD_TOOL_NAME, ags.SEARCH_TOOL_NAME))
+            if not batchable:
+                done = await flush(pending)
+                if done is not None:
+                    return done
             # --- schema / name validation, with ONE repair (rule 2) ---------
             problem = None
             if not call.ok:
@@ -578,6 +698,9 @@ async def run_agent_loop(
             else:
                 decision = await _maybe_await(authorize, call)
             if not decision.allowed:
+                done = await flush(pending)   # keep result order: earlier calls first
+                if done is not None:
+                    return done
                 denials += 1
                 runs.append(ToolRun(call.name, call.arguments, ok=False,
                                     denied=True, error=decision.reason))
@@ -591,34 +714,18 @@ async def run_agent_loop(
                 continue
 
             # --- execute ----------------------------------------------------
+            if batchable:
+                pending.append(call)     # executed by the next flush, in order
+                continue
             await emit("tool_start", tool=call.name, arguments=call.arguments)
             try:
-                raw = await run_tool(call)
-                output = _truncate(_stringify(raw), limits.max_tool_output_chars)
-                runs.append(ToolRun(call.name, call.arguments, ok=True, output=output))
-                consecutive_errors = 0
-                await emit("tool_ok", tool=call.name, output=output)
-                messages.append(tool_result_message(call, output))
+                res: Any = await run_tool(call)
             except Exception as e:  # noqa: BLE001
-                consecutive_errors += 1
-                # An honest ToolFailure carries the engine's own wording; keep it
-                # verbatim so the model reads exactly what the user would hear.
-                err = str(e) if isinstance(e, ToolFailure) else f"{type(e).__name__}: {e}"
-                # The AUDIT trail keeps the raw error — `summary()` and the owner
-                # read it, and a diagnosis should not have to step around advice
-                # written for the model.
-                runs.append(ToolRun(call.name, call.arguments, ok=False, error=err))
-                await emit("tool_error", tool=call.name, error=err)
-                if consecutive_errors >= limits.max_consecutive_errors:
-                    return AgentResult(
-                        False, None, TOOL_ERRORS, steps, runs,
-                        error=f"{consecutive_errors} tool failures in a row: {err}",
-                        messages=messages)
-                # Hand the error back as an INSTRUCTION (§6.8.1 gap B, rule 6).
-                # The raw text is still the first line; what is appended is the
-                # next move. A free-tier model given only "FileNotFoundError"
-                # retries the identical call until the cap above kills the run —
-                # which made a better message a reliability fix, not a nicety.
-                from modules.agent_errors import explain
-                messages.append(tool_result_message(
-                    call, f"ERROR: {explain(e, call, available=tools)}"))
+                res = e
+            done = await record(call, res)
+            if done is not None:
+                return done
+
+        done = await flush(pending)
+        if done is not None:
+            return done

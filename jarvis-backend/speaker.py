@@ -10,8 +10,13 @@ import time # --- NEW: Needed for file lock release ---
 import glob
 import io
 import wave
+import dataclasses
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from typing import AsyncIterator, Optional
 
 from modules import reasoning_guard
+from modules.contracts import Ev, JarvisEvent, Priority, Source, SpeechPayload, LevelPayload
 
 # ==========================================
 # PHASE 8: LOCAL TTS TOGGLE
@@ -19,6 +24,11 @@ from modules import reasoning_guard
 # Set to False to use Edge TTS (cloud, higher quality)
 # ==========================================
 USE_LOCAL_TTS = False
+
+# WP-2.4: the in-memory, cancellable engine is the default. Set True to run the
+# pre-WP-2.4 temp-file pipeline (`_speak_cloud_legacy`) instead - it keeps the
+# ", " lead-in and cannot be flushed mid-sentence; a kill-switch, not a mode.
+USE_LEGACY_PIPELINE = False
 
 VOICE = "en-GB-RyanNeural"
 
@@ -149,19 +159,234 @@ def _get_local_tts():
         _local_tts_instance = get_tts()
     return _local_tts_instance
 
-def stop_audio():
-    """Instantly kills any currently playing audio."""
-    global is_system_speaking
-    stop_speaking_flag.set()
-    try:
-        if pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+# ==========================================
+# WP-2.4 SPEECH ENGINE — streamed, cancellable, in-memory TTS
+#
+# One owner of the speakers. `stop_audio()` bumps a GENERATION counter; every
+# utterance remembers the generation it was queued under, and anything queued,
+# synthesised or prefetched under an older one is discarded (D6: nothing
+# resurrects after a stop). Audio never touches the disk: edge_tts streams MP3
+# bytes into memory, the `tts-play` thread plays them and polls the stop state
+# every 10 ms, and the decoded PCM goes to the AEC reference buffer.
+# ==========================================
+from modules.jlog import get_logger as _get_logger
+
+_slog = _get_logger("SPEAKER")
+
+_generation = 0
+_gen_lock = threading.Lock()
+_active: Optional["_Utterance"] = None
+_last_stop_reason = "voice"
+_lock_loop = None
+_PLAY_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-play")
+_POLL_S = 0.010
+_LEVEL_EVERY_S = 0.05
+_MP3_BYTES_PER_S = 6000.0     # edge-tts is 48 kbit/s mono; only used when PCM is unavailable
+_TAG_RE = re.compile(r'(\[.*?\])')
+_SENT_RE = re.compile(r'(?<=[.!?])\s+')
+_CLAUSE_RE = re.compile(r'(?:[,;:](?=\s)|—)')
+_STOP_REASONS = ("voice", "gesture", "hud", "preempt", "shutdown", "error")
+_decode_warned = False
+
+
+class _Interrupted(Exception):
+    pass
+
+
+@dataclasses.dataclass
+class _Clip:
+    mp3: bytes
+    pcm: object            # int16 mono @16 kHz (numpy array / sequence) or None
+    duration: float
+
+
+@dataclasses.dataclass
+class _Item:
+    text: str
+    pitch: str
+    rate: str
+    counted: bool = True   # False for the [sigh] vocalisation: not part of the spoken text
+
+
+class _Utterance:
+    def __init__(self, uid: str, gen: int, priority) -> None:
+        self.id = uid
+        self.gen = gen
+        self.priority = priority
+        self.loop = asyncio.get_running_loop()
+        self.stop_evt = asyncio.Event()
+        self.index = 0
+        self.done_chars = 0
+        self.cur_len = 0
+        self.cur_frac = 0.0
+        self.cur_text = ""
+        self.spoken: list[str] = []
+        self.first_split = True
+
+    def stopped(self) -> bool:
+        return _generation != self.gen
+
+    @property
+    def spoken_chars(self) -> int:
+        return self.done_chars + int(self.cur_len * self.cur_frac)
+
+    @property
+    def spoken_text(self) -> str:
+        out = list(self.spoken)
+        if self.cur_len and self.cur_frac > 0:
+            out.append(self.cur_text[: int(self.cur_len * self.cur_frac)].strip())
+        return " ".join(p for p in out if p)
+
+
+class _PygameOutput:
+    """The real speaker owner: speech on the music stream, effects on mixer channels."""
+
+    def start(self, clip: _Clip) -> None:
+        pygame.mixer.music.load(io.BytesIO(clip.mp3), "mp3")
+        pygame.mixer.music.play()
+
+    def busy(self) -> bool:
+        return bool(pygame.mixer.music.get_busy())
+
+    def stop(self) -> None:
+        if pygame.mixer.get_init():
             pygame.mixer.music.stop()
-            print("[SPEAKER] Audio interrupted immediately.")
+
+    def play_effect(self, sound) -> None:
+        ch = pygame.mixer.find_channel(True)
+        ch.play(sound)
+
+
+_output = _PygameOutput()
+
+
+def _get_output():
+    return _output
+
+
+def _set_output(out) -> None:
+    """Swap the device owner (tests inject a fake; None restores pygame)."""
+    global _output
+    _output = out if out is not None else _PygameOutput()
+
+
+def play_effect(sound) -> bool:
+    """SFX route through the same output owner as speech (modules/sfx_manager)."""
+    try:
+        _get_output().play_effect(sound)
+        return True
+    except Exception:
+        return False
+
+
+def stop_audio(reason: str = "voice") -> None:
+    """Silence everything: in-flight playback, prefetched sentences and queued
+    utterances. Thread-safe and idempotent (a repeat just bumps the generation)."""
+    global is_system_speaking, _generation, _last_stop_reason
+    with _gen_lock:
+        _generation += 1
+        _last_stop_reason = reason
+    stop_speaking_flag.set()
+    u = _active
+    if u is not None:
+        try:
+            u.loop.call_soon_threadsafe(u.stop_evt.set)
+        except RuntimeError:        # loop already closed
+            pass
+    try:
+        _get_output().stop()
     except Exception:
         pass
+    if is_system_speaking:
+        print("[SPEAKER] Audio interrupted immediately.")
     is_system_speaking = False
 
-async def speak_text(text):
+
+def _speech_lock():
+    """`speech_lock`, rebuilt when the running loop changes (an asyncio.Lock binds
+    to the loop that first contends it)."""
+    global speech_lock, _lock_loop
+    loop = asyncio.get_running_loop()
+    if _lock_loop is not loop:
+        speech_lock = asyncio.Lock()
+        _lock_loop = loop
+    return speech_lock
+
+
+def _bus():
+    try:
+        from modules.event_bus import get_bus
+        return get_bus()
+    except Exception:
+        return None
+
+
+def _publish(ev, u: "_Utterance", *, priority=None, **kw) -> None:
+    bus = _bus()
+    if bus is None:
+        return
+    try:
+        payload = SpeechPayload(utterance_id=u.id, **kw).model_dump(mode="json", exclude_none=True)
+        bus.publish_threadsafe(JarvisEvent(
+            type=ev, source=Source.VOICE,
+            priority=u.priority if priority is None else priority,
+            corr=u.id, payload=payload))
+    except Exception:
+        pass
+
+
+def _publish_level(u: "_Utterance", samples) -> None:
+    bus = _bus()
+    if bus is None:
+        return
+    try:
+        import numpy as np
+        a = np.asarray(samples, dtype=np.float32) / 32768.0
+        if a.size == 0:
+            return
+        rms = min(1.0, float(np.sqrt(np.mean(a * a))))
+        peak = min(1.0, float(np.max(np.abs(a))))
+        bus.publish_threadsafe(JarvisEvent(
+            type=Ev.SPEECH_LEVEL, source=Source.VOICE, priority=Priority.AMBIENT, corr=u.id,
+            payload=LevelPayload(rms=rms, peak=peak).model_dump(mode="json")))
+    except Exception:
+        pass
+
+
+def _aec_on() -> bool:
+    try:
+        from modules.config import get_settings
+        return bool(get_settings().jarvis_aec)
+    except Exception:
+        return True
+
+
+def _begin_utterance(gen: int, priority, utterance_id, text: str = "") -> "_Utterance":
+    global _active
+    u = _Utterance(utterance_id or uuid.uuid4().hex[:12], gen, priority)
+    _active = u
+    _publish(Ev.SPEECH_START, u, text=text)
+    return u
+
+
+async def _end_utterance(u: "_Utterance") -> None:
+    global _active, is_system_speaking
+    try:
+        if u.stopped():
+            reason = _last_stop_reason if _last_stop_reason in _STOP_REASONS else "voice"
+            _publish(Ev.SPEECH_INTERRUPTED, u, priority=Priority.SAFETY, reason=reason,
+                     text=u.spoken_text, spoken_chars=u.spoken_chars)
+        else:
+            _publish(Ev.SPEECH_END, u, text=u.spoken_text, spoken_chars=u.spoken_chars)
+            if not _aec_on():
+                await asyncio.sleep(0.25)   # one tail per utterance, only without echo cancellation
+    finally:
+        if _active is u:
+            _active = None
+        is_system_speaking = False
+
+
+async def speak_text(text, *, priority=Priority.USER, utterance_id=None):
     global is_system_speaking
 
     # Last line of defence before anything is audible in the room. Session 4:
@@ -185,15 +410,21 @@ async def speak_text(text):
     if not text:
         return
 
-    # Queue up the speech so he finishes sentences naturally
-    async with speech_lock:
+    # The generation this line was queued under: a stop_audio() that lands while
+    # it waits for the lock cancels it too (D6).
+    gen = _generation
+
+    async with _speech_lock():
+        if gen != _generation:
+            return
         is_system_speaking = True
 
         print(f"[JARVIS] {text}")
         regression_append_utterance(text)
 
         stop_speaking_flag.clear()
-        
+        u = _begin_utterance(gen, priority, utterance_id, text)
+
         try:
             if USE_LOCAL_TTS:
                 await _speak_local(text)
@@ -207,10 +438,273 @@ async def speak_text(text):
             print(f"[SPEAKER] speak_text failed — staying silent this line: "
                   f"{type(e).__name__}: {e}", flush=True)
         finally:
-            # --- FIX 1: The Echo Buffer ---
-            # Give the physical headset 0.5 seconds to go silent before opening the mic
-            await asyncio.sleep(0.5)
-            is_system_speaking = False
+            await _end_utterance(u)
+
+
+async def speak_stream(sentences: AsyncIterator[str], *, priority=Priority.USER,
+                       utterance_id=None) -> str:
+    """Speak sentences as an async iterator yields them; returns what was actually
+    spoken (shorter than the input when stop_audio() cut it off)."""
+    global is_system_speaking
+    gen = _generation
+
+    async def _guarded():
+        async for s in sentences:
+            g = reasoning_guard.guard_spoken(s)
+            if g:
+                print(f"[JARVIS] {g}")
+                regression_append_utterance(g)
+                yield g
+
+    async with _speech_lock():
+        if gen != _generation:
+            return ""
+        is_system_speaking = True
+        stop_speaking_flag.clear()
+        u = _begin_utterance(gen, priority, utterance_id)
+        try:
+            await _run_pieces(u, _guarded())
+        except Exception as e:
+            print(f"[SPEAKER] speak_stream failed — staying silent: "
+                  f"{type(e).__name__}: {e}", flush=True)
+        finally:
+            await _end_utterance(u)
+    return u.spoken_text
+
+
+def _split_first_clause(sentence: str) -> list[str]:
+    """Cut at the first , ; : — that follows >= 4 words, so audio can start sooner."""
+    for m in _CLAUSE_RE.finditer(sentence):
+        head = sentence[:m.end()]
+        if len(head.split()) >= 4:
+            tail = sentence[m.end():].strip()
+            if len(tail.strip(' ,.-!?')) >= 2:
+                return [head.strip(), tail]
+            break
+    return [sentence]
+
+
+async def _synth_mp3(text: str, pitch: str, rate: str) -> bytes:
+    """edge_tts → MP3 bytes, entirely in memory."""
+    async def _once(**kw) -> bytes:
+        buf = bytearray()
+        async for ch in edge_tts.Communicate(text, VOICE, **kw).stream():
+            if ch.get("type") == "audio":
+                buf.extend(ch["data"])
+        if not buf:
+            raise RuntimeError("edge_tts returned no audio")
+        return bytes(buf)
+
+    try:
+        return await _once(rate=rate, pitch=pitch)
+    except Exception as e:
+        print(f"[SPEAKER WARNING] TTS synthesis failed for segment, retrying with defaults: {e}")
+        return await _once()
+
+
+def _decode_pcm16k(mp3: bytes):
+    """Decode once → int16 mono @16 kHz for the AEC reference; None if this pygame
+    build cannot decode MP3 in Sound (logged once; playback is unaffected)."""
+    global _decode_warned
+    try:
+        import numpy as np
+        import pygame.sndarray
+        snd = pygame.mixer.Sound(file=io.BytesIO(mp3))
+        arr = pygame.sndarray.array(snd)
+        freq = pygame.mixer.get_init()[0]
+        x = (arr.mean(axis=1) if arr.ndim == 2 else arr).astype(np.float32)
+        n = int(len(x) * 16000 / freq)
+        if n <= 0:
+            return None
+        y = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x)
+        return np.clip(y, -32768, 32767).astype(np.int16)
+    except Exception as e:
+        if not _decode_warned:
+            _decode_warned = True
+            _slog.warn("cannot decode MP3 for the AEC reference; continuing without one",
+                       err=f"{type(e).__name__}: {e}")
+        return None
+
+
+async def _synth_clip(text: str, pitch: str, rate: str) -> _Clip:
+    mp3 = await _synth_mp3(text, pitch, rate)
+    pcm = await asyncio.to_thread(_decode_pcm16k, mp3)
+    dur = (len(pcm) / 16000.0) if pcm is not None else (len(mp3) / _MP3_BYTES_PER_S)
+    return _Clip(mp3, pcm, max(dur, 0.001))
+
+
+def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
+    """Runs on the `tts-play` thread. True = played to the end, False = stopped."""
+    out = _get_output()
+    if u.stopped():
+        return False
+    out.start(clip)
+    t0 = time.monotonic()
+    pushed = 0
+    last_level = 0.0
+    n = len(clip.pcm) if clip.pcm is not None else 0
+    while True:
+        if u.stopped():
+            try:
+                out.stop()
+            except Exception:
+                pass
+            return False
+        elapsed = time.monotonic() - t0
+        u.cur_frac = min(1.0, elapsed / clip.duration)
+        if n:
+            target = min(n, int(elapsed * 16000))
+            if target > pushed:
+                chunk = clip.pcm[pushed:target]
+                push_reference_pcm(chunk)
+                if elapsed - last_level >= _LEVEL_EVERY_S:
+                    last_level = elapsed
+                    _publish_level(u, chunk)
+                pushed = target
+        if not out.busy():
+            break
+        time.sleep(_POLL_S)
+    if n and pushed < n:
+        push_reference_pcm(clip.pcm[pushed:n])
+    u.cur_frac = 1.0
+    return True
+
+
+async def _interruptible(aw, u: "_Utterance"):
+    """Await `aw`, but raise _Interrupted the moment stop_audio() fires."""
+    if u.stopped():
+        if asyncio.iscoroutine(aw):
+            aw.close()
+        raise _Interrupted()
+    t = asyncio.ensure_future(aw)
+    s = asyncio.ensure_future(u.stop_evt.wait())
+    try:
+        await asyncio.wait({t, s}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        t.cancel()
+        s.cancel()
+        raise
+    s.cancel()
+    if t.done():
+        return t.result()
+    t.cancel()
+    raise _Interrupted()
+
+
+async def _run_pieces(u: "_Utterance", pieces) -> None:
+    """Synthesise sentence N+1 while N plays; abandon everything on a stop."""
+    loop = asyncio.get_running_loop()
+    slots = asyncio.Semaphore(2)          # the one playing + one prefetched
+    q: asyncio.Queue = asyncio.Queue()
+    synth_tasks: list = []
+
+    def spawn(item: _Item):
+        t = asyncio.ensure_future(_synth_clip(item.text, item.pitch, item.rate))
+        synth_tasks.append(t)
+        return t
+
+    async def producer():
+        pitch, rate = _emotion_baseline()
+        try:
+            async for piece in pieces:
+                for seg in _TAG_RE.split(piece):
+                    seg = seg.strip()
+                    if not seg:
+                        continue
+                    if seg.startswith('[') and seg.endswith(']'):
+                        tag = seg[1:-1].lower()
+                        if tag.startswith('pause:'):
+                            try:
+                                q.put_nowait(("pause", int(tag.split(':')[1])))
+                            except ValueError:
+                                pass
+                        elif tag == "sigh":
+                            await slots.acquire()
+                            item = _Item("Haaaah.", "-15Hz", "-20%", counted=False)
+                            q.put_nowait(("speech", item, spawn(item)))
+                        elif tag.startswith('pitch:') or tag.startswith('rate:'):
+                            val = seg[1:-1].split(':', 1)[1].strip()   # keep case: "Hz" must stay "Hz"
+                            if not val.startswith('+') and not val.startswith('-'):
+                                val = '+' + val
+                            if tag.startswith('pitch:'):
+                                pitch = val
+                            else:
+                                rate = val
+                        continue
+                    for sent in _SENT_RE.split(seg):
+                        sent = sent.strip()
+                        if len(sent.strip(' ,.-!?')) < 2:
+                            continue
+                        parts = _split_first_clause(sent) if u.first_split else [sent]
+                        u.first_split = False
+                        for part in parts:
+                            await slots.acquire()
+                            item = _Item(part, pitch, rate)
+                            q.put_nowait(("speech", item, spawn(item)))
+        finally:
+            q.put_nowait(None)
+
+    prod = asyncio.ensure_future(producer())
+    try:
+        while True:
+            entry = await _interruptible(q.get(), u)
+            if entry is None:
+                break
+            if entry[0] == "pause":
+                try:
+                    await asyncio.wait_for(u.stop_evt.wait(), entry[1] / 1000.0)
+                except asyncio.TimeoutError:
+                    pass
+                if u.stopped():
+                    raise _Interrupted()
+                continue
+            _, item, task = entry
+            try:
+                clip = await _interruptible(task, u)
+            except _Interrupted:
+                raise
+            except Exception as e:
+                print(f"[SPEAKER WARNING] Segment skipped (unsynthesisable): "
+                      f"'{item.text[:40]}' ({type(e).__name__})")
+                slots.release()
+                continue
+            if u.stopped():
+                raise _Interrupted()
+            if item.counted:
+                u.cur_text, u.cur_len, u.cur_frac = item.text, len(item.text), 0.0
+                _publish(Ev.SPEECH_SENTENCE, u, text=item.text, index=u.index)
+                u.index += 1
+            else:
+                u.cur_text, u.cur_len, u.cur_frac = "", 0, 0.0
+            ok = await loop.run_in_executor(_PLAY_POOL, _play_clip_blocking, clip, u)
+            if not ok:
+                raise _Interrupted()
+            if item.counted:
+                u.done_chars += len(item.text)
+                u.spoken.append(item.text)
+            u.cur_text, u.cur_len, u.cur_frac = "", 0, 0.0
+            slots.release()
+    except _Interrupted:
+        pass
+    finally:
+        prod.cancel()
+        for t in synth_tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(prod, *synth_tasks, return_exceptions=True)
+
+
+async def _speak_cloud(text):
+    """Edge TTS through the in-memory engine (WP-2.4)."""
+    if USE_LEGACY_PIPELINE:
+        return await _speak_cloud_legacy(text)
+    u = _active if _active is not None else _Utterance(uuid.uuid4().hex[:12], _generation, Priority.USER)
+
+    async def _one():
+        yield text
+
+    await _run_pieces(u, _one())
+
 
 async def _speak_local(text):
     """Phase 8: Synthesize speech using local Piper TTS → pygame playback."""
@@ -270,8 +764,8 @@ async def _speak_local(text):
             except Exception as e2:
                 print(f"[SPEAKER] Both local and cloud TTS failed: {e2}")
 
-async def _speak_cloud(text):
-    """Original Edge TTS cloud-based synthesis (fallback)."""
+async def _speak_cloud_legacy(text):
+    """Pre-WP-2.4 Edge TTS synthesis through temp mp3 files (USE_LEGACY_PIPELINE)."""
     unique_id = uuid.uuid4().hex[:6]
     
     # --- FIX: Audio Clipping ---
