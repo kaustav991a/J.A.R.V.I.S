@@ -81,6 +81,11 @@ WHEN YOU ARE GIVEN THE CURRENT CONTENTS OF THE FILE
 - If he asks to CHANGE or UPDATE something to something else, the new thing REPLACES the old thing. Keep both only when he explicitly says "add", "also" or "keep".
 - Preserve everything he did not ask to change. Refactor around the change so the result reads as if it had been written that way from the start.
 
+WHEN REFERENCE DOCUMENTS ARE GIVEN (an SOP, style guide, spec)
+- They are what he told you to follow. The file you write must conform to them: structure, file layout, naming, class and id conventions, tokens, libraries, comments, whatever they prescribe.
+- Where a reference document conflicts with the defaults above, the reference document wins. Where it is silent, the defaults above apply.
+- Never copy the reference document's own text into the file unless the file is meant to contain it.
+
 WHEN THE FILE IS A SCRIPT OR SOURCE FILE
 - Complete, runnable, idiomatic code for the language the file extension implies, with brief comments only where the logic is not obvious."""
 
@@ -186,16 +191,93 @@ def should_upgrade(info: dict, existing: Optional[str]) -> Optional[str]:
     return None
 
 
-def build_messages(user_text: str, path: str, existing: Optional[str]) -> list:
+#: file types a spoken reference may resolve to, and how much of one is handed over
+REF_EXTS = frozenset({".md", ".markdown", ".txt", ".rst", ".json", ".yaml", ".yml", ".csv",
+                      ".html", ".htm", ".css", ".scss", ".js", ".ts", ".py"})
+MAX_REF_CHARS = 30_000
+MAX_REF_TOTAL = 48_000
+MAX_REFS = 3
+
+
+def _resolve_reference(raw: str):
+    """The existing workspace file `raw` names (exactly, or as dictated), or None."""
+    from modules import spoken_path
+    from modules.protected_paths import protected_path_problem
+    from modules.workspace_agent import WORKSPACE_ROOTS, WorkspaceAgent
+
+    raw = _clean_path(raw)
+    if not raw:
+        return None
+    path = WorkspaceAgent._resolve_within_roots(raw)
+    if path is None or not path.is_file():
+        path = spoken_path.find(raw, WORKSPACE_ROOTS)
+    if path is None or not path.is_file() or path.suffix.lower() not in REF_EXTS:
+        return None
+    if protected_path_problem(str(path)) is not None:
+        return None
+    return path
+
+
+def gather_references(user_text: str, reply_actions: Optional[list], target_path: str) -> "list[tuple[str, str]]":
+    """Documents he told us to follow: `[(file name, text)]`.
+
+    Two sources. (1) `workspace_read` actions in the SAME reply - the brain does
+    name the SOP, but a read in a reply is only executed AFTER the write has been
+    built, so its contents never reached the coding call. (2) File names in his
+    own sentence ("SOP underscore HTML underscore SCSS underscore JS MD"),
+    restored from dictation. The file being written is never its own reference.
+    """
+    from modules import spoken_path
+
+    wanted: list[str] = []
+    for action in reply_actions or []:
+        if str(action.get("action_type") or "") == "workspace_read" and isinstance(action.get("target"), str):
+            head, _, tail = action["target"].rpartition("|")      # optional `path|line_offset`
+            wanted.append(head if head and tail.strip().isdigit() else action["target"])
+    wanted.extend(spoken_path.names_in(user_text))
+    own = os.path.normcase(os.path.abspath(target_path)) if target_path else ""
+    own_name = _basename(target_path)
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    budget = MAX_REF_TOTAL
+    for raw in wanted:
+        if len(out) >= MAX_REFS or budget <= 0:
+            break
+        if _basename(raw) == own_name:
+            continue
+        try:
+            path = _resolve_reference(raw)
+            if path is None:
+                continue
+            key = os.path.normcase(str(path))
+            if key in seen or key == own:
+                continue
+            seen.add(key)
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - a missing reference must not lose the turn
+            continue
+        text = text[:min(MAX_REF_CHARS, budget)]
+        budget -= len(text)
+        out.append((path.name, text))
+        print(f"[CODE WRITER] reference document: {path} ({len(text):,} chars)", flush=True)
+    return out
+
+
+def build_messages(user_text: str, path: str, existing: Optional[str],
+                   references: Optional["list[tuple[str, str]]"] = None) -> list:
     name = os.path.basename(path.replace("\\", "/")) or path
+    refs = ""
+    if references:
+        refs = ("\n\nREFERENCE DOCUMENTS (he told you to follow these; the file must conform to them):\n"
+                + "\n".join(f"<<<REFERENCE {n}\n{t}\nREFERENCE>>>" for n, t in references))
     if existing is not None and existing.strip():
         user = (f"FILE: {name}\n\nREQUEST (spoken, so expect filler words and mis-hearings):\n"
-                f"{user_text.strip()}\n\nCURRENT CONTENTS OF {name}:\n"
+                f"{user_text.strip()}{refs}\n\nCURRENT CONTENTS OF {name}:\n"
                 f"<<<CURRENT\n{existing}\nCURRENT>>>\n\n"
                 f"Return the complete new contents of {name}.")
     else:
         user = (f"FILE: {name} (new file)\n\nREQUEST (spoken, so expect filler words and mis-hearings):\n"
-                f"{user_text.strip()}\n\nReturn the complete contents of {name}.")
+                f"{user_text.strip()}{refs}\n\nReturn the complete contents of {name}.")
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
@@ -272,16 +354,38 @@ def _same_file_as_before(path: str) -> str:
     if known and known != path:
         print(f"[CODE WRITER] '{path}' is the file written earlier: {known}", flush=True)
         return known
-    return path
+    return _newest_copy(path)
+
+
+def _newest_copy(path: str) -> str:
+    """A bare name that exists in SEVERAL workspace roots means the one touched last.
+
+    `_recent` forgets on every restart. Without it a bare `nike_shoes.html` goes
+    to the first root that has it - the night-before stub in `F:\\work` rather
+    than the page he had just been given in Documents. Several copies, none
+    written this run: the freshest one is the one he is talking about.
+    """
+    try:
+        from modules.workspace_agent import WORKSPACE_ROOTS
+        copies = [(root / path) for root in WORKSPACE_ROOTS if (root / path).is_file()]
+        if len(copies) < 2:
+            return path
+        newest = max(copies, key=lambda p: p.stat().st_mtime)
+        print(f"[CODE WRITER] '{path}' exists in {len(copies)} workspace roots; "
+              f"using the most recently modified: {newest}", flush=True)
+        return str(newest)
+    except Exception:  # noqa: BLE001
+        return path
 
 
 def generate(user_text: str, path: str, existing: Optional[str] = None,
-             llm: Optional[LlmCall] = None) -> Optional[str]:
+             llm: Optional[LlmCall] = None,
+             references: Optional["list[tuple[str, str]]"] = None) -> Optional[str]:
     """The complete contents for `path`, or None if no usable file came back."""
     if llm is None:
         from modules.llm_router import universal_llm_call as llm
     try:
-        raw = llm(messages=build_messages(user_text, path, existing), temperature=0.4,
+        raw = llm(messages=build_messages(user_text, path, existing, references), temperature=0.4,
                   max_tokens=MAX_TOKENS, stream=False, json_mode=False,
                   timeout=TIMEOUT_S, complexity="heavy")
     except Exception as exc:  # noqa: BLE001
@@ -312,11 +416,13 @@ def upgrade_reply(reply: str, user_text: str, llm: Optional[LlmCall] = None) -> 
         why = should_upgrade(info, existing)
         if why is None:
             return reply
+        references = gather_references(user_text, info["actions"], info["path"])
         print(f"[CODE WRITER] {info['action_type']} -> {info['path']}: dedicated coding call "
               f"(max_tokens={MAX_TOKENS}; {why}; "
-              f"{'full-file rewrite of the existing file' if existing is not None else 'new file'}).",
+              f"{'full-file rewrite of the existing file' if existing is not None else 'new file'}"
+              f"{f'; following {len(references)} reference document(s)' if references else ''}).",
               flush=True)
-        content = generate(user_text, info["path"], existing, llm=llm)
+        content = generate(user_text, info["path"], existing, llm=llm, references=references)
         if content is None:
             print("[CODE WRITER] keeping the original reply.", flush=True)
             return reply

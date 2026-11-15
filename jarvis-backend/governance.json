@@ -38,6 +38,7 @@
     "system_status": "AUTO",
     "get_telemetry": "AUTO",
     "read_screen": "AUTO",
+    "look": "AUTO",
     "check_email": "AUTO",
     "read_email": "AUTO",
     "search_email": "AUTO",

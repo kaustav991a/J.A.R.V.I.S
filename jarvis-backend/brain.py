@@ -226,6 +226,7 @@ ACTION_CATALOGUE = """Available Actions for JSON Output:
 - "play_music": target="genre/song on platform".
 - "close_display": close/dismiss the search panel. target="search_panel".
 - "read_screen": OCR the screen. target="screen".
+- "look": take ONE look through the desk camera and describe it. Use for "can you see me", "do you see me", "what am I holding", "what's in my hand", "look at this". target=his question verbatim. Never claim to see without it.
 - "open_sticky_note"/"close_sticky_note": target="note".
 - "open_browser"/"close_browser": target="browser".
 - "open_calculator"/"close_calculator": target="calculator".
@@ -390,6 +391,7 @@ CORE ACTIONS (always available):
 - "check_calendar": today's events. target="today". | "create_event": target=event description. | "clear_schedule": target="today".
 - "find_file": target=filename/query. | "create_note": target="Title: Content".
 - "read_screen": OCR the screen. target="screen".
+- "look": ONE look through the desk camera. "can you see me"/"what am I holding"/"look at this". target=his question verbatim. Never claim to see without it.
 - "open_sticky_note"/"close_sticky_note": target="note". | "open_browser"/"close_browser": target="browser". | "open_calculator"/"close_calculator": target="calculator".
 - "sleep_protocol": target="sleep".
 - "enable_focus_mode"/"disable_focus_mode": target="focus". CRITICAL: "disable"→disable_focus_mode, NEVER enable.

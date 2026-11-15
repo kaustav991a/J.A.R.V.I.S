@@ -111,6 +111,7 @@ DATA_ACTIONS = frozenset({
     "check_calendar",
     "check_vitals",
     "read_screen",
+    "look",
     "gmail_read_unread",
     "gmail_read",
     # Phase 8.6.7: telemetry actions routed through synthesis so Rule 9
@@ -2123,7 +2124,7 @@ async def update_ui_state(req: UIStateRequest):
 # it is fit to show a human (mirrors the HUD path's DATA_ACTIONS set).
 _REMOTE_DATA_ACTIONS = frozenset({
     "web_search", "tavily_search", "web_browse", "read_email", "check_email",
-    "check_calendar", "check_vitals", "read_screen", "gmail_read_unread",
+    "check_calendar", "check_vitals", "read_screen", "look", "gmail_read_unread",
     "gmail_read", "system_status", "get_telemetry", "search_documents",
     "summarize_partner_chat",
 })

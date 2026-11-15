@@ -1,0 +1,277 @@
+"""Harness: the four fixes after the 2026-11-15 desk session.
+
+1. The lock overlay's panic keys must work with ANOTHER window holding keyboard
+   focus. tk bindings cannot: the terminal kept focus behind the overlay and
+   swallowed Ctrl+Alt+Shift+U and the admin code ("UUUU...adminoverride" appeared
+   in the terminal), so he had to Alt+F4 the terminal. GetAsyncKeyState reads the
+   physical keyboard, so the overlay polls it.
+2. A dictated file name ("SOP underscore HTML underscore SCSS underscore JS MD")
+   must reach the file, and the file's contents must reach the coding call.
+3. "can you see me" must take ONE frame from the shared bus - no continuous
+   ambient vision needed.
+
+No network, no camera, no Windows keyboard: everything is injected or stubbed.
+"""
+import modules.utf8_stdout  # noqa: F401  -- must be first
+
+import json
+import os
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+_checks = 0
+_fails: list[str] = []
+
+
+def check(cond, label):
+    global _checks
+    _checks += 1
+    if not cond:
+        _fails.append(label)
+        print(f"FAIL  {label}")
+
+
+# ── 1 · global hardware bailout ────────────────────────────────────────────
+
+def _keys(*down):
+    held = set(down)
+    return lambda vk: 0x8000 if vk in held else 0
+
+
+def test_chord_closes_the_overlay_without_focus():
+    import lock_overlay as lo
+    b = lo.HardwareBailout(_keys(lo.VK_CONTROL, lo.VK_MENU, lo.VK_SHIFT, lo.VK_U))
+    check(b.poll() == "chord", "Ctrl+Alt+Shift+U read from the physical keyboard closes it")
+
+
+def test_a_partial_chord_does_not():
+    import lock_overlay as lo
+    for missing in (lo.VK_CONTROL, lo.VK_MENU, lo.VK_SHIFT, lo.VK_U):
+        down = [v for v in (lo.VK_CONTROL, lo.VK_MENU, lo.VK_SHIFT, lo.VK_U) if v != missing]
+        check(lo.HardwareBailout(_keys(*down)).poll() is None,
+              f"three of four keys (no {missing:#x}) is not the chord")
+
+
+def test_esc_hold_needs_the_full_hold_and_resets_on_release():
+    import lock_overlay as lo
+    now = {"t": 100.0}
+    held = {"esc": True}
+    b = lo.HardwareBailout(lambda vk: 0x8000 if (vk == lo.VK_ESCAPE and held["esc"]) else 0,
+                           hold_s=1.5, clock=lambda: now["t"])
+    check(b.poll() is None, "Esc just pressed: not yet")
+    now["t"] += 1.0
+    check(b.poll() is None, "Esc held 1.0 s of 1.5 s: not yet")
+    held["esc"] = False
+    now["t"] += 0.1
+    check(b.poll() is None, "released")
+    held["esc"] = True
+    now["t"] += 1.0
+    check(b.poll() is None, "pressed again: the hold timer started over")
+    now["t"] += 1.5
+    check(b.poll() == "esc-hold", "held 1.5 s continuously: closes")
+
+
+def test_a_broken_state_source_never_closes_or_crashes():
+    import lock_overlay as lo
+
+    def boom(_vk):
+        raise OSError("no keyboard")
+    check(lo.HardwareBailout(boom).poll() is None, "an unreadable keyboard is not a bailout")
+
+
+def test_the_overlay_actually_polls_and_takes_the_foreground():
+    src = (HERE / "lock_overlay.py").read_text(encoding="utf-8")
+    check("GetAsyncKeyState" in src, "it reads the physical key state")
+    check("root.after(POLL_MS, hw_poll)" in src, "the poll is scheduled when the overlay starts")
+    check("SetForegroundWindow" in src and "AttachThreadInput" in src,
+          "it takes OS keyboard focus, so blind-typed keys land on it and not a terminal")
+    check("Esc" in src and "hold Esc" in src, "the Esc exit is named on the screen")
+
+
+# ── 2 · spoken file names reach files, and files reach the coding call ──────
+
+SPOKEN = ("read SOP underscore HTML underscore SCSS underscore JS MD in the work folder "
+          "and update the Nike HTML according to it")
+SOP = "# SOP\nRules: BEM class names. One <section> per block. Tokens in :root.\n"
+
+
+def _workspace():
+    """A temp tree standing in for F:\\work and Documents; roots patched in."""
+    from modules import workspace_agent as wa
+    tmp = Path(tempfile.mkdtemp(prefix="jarvis_desk_"))
+    work, docs = tmp / "work", tmp / "Documents"
+    work.mkdir()
+    docs.mkdir()
+    (work / "SOP_HTML_SCSS_JS.md").write_text(SOP, encoding="utf-8")
+    (work / "nike_shoes.html").write_text("<html>stub</html>", encoding="utf-8")
+    (docs / "nike_shoes.html").write_text("<html><body>the real page</body></html>", encoding="utf-8")
+    old = list(wa.WORKSPACE_ROOTS)
+    wa.WORKSPACE_ROOTS[:] = [work.resolve(), docs.resolve()]
+    return wa, work.resolve(), docs.resolve(), old
+
+
+def test_dictation_becomes_a_file_name():
+    from modules import spoken_path as sp
+    check(sp.names_in(SPOKEN) == ["SOP_HTML_SCSS_JS.md"], str(sp.names_in(SPOKEN)))
+    check(sp.names_in("make it up-to-date and version 3.5 please") == [],
+          "hyphenated words and version numbers are not file names")
+    check(sp.names_in("open notes.md") == ["notes.md"], "an explicit extension is a file name")
+
+
+def test_workspace_read_finds_the_dictated_file():
+    wa, work, docs, old = _workspace()
+    try:
+        agent = wa.WorkspaceAgent()
+        out = agent.read_file("Downloads/SOP_HTML_scss_JS")           # what actually reached it, 03:44
+        check("BEM class names" in out, "the exact lookup misses, the spoken one finds the SOP")
+        out = agent.read_file("work/SOP_HTML_scss_JS_MD.yono")        # ...and at 13:02
+        check("BEM class names" in out, "'MD' folded in and a '.yono' extension still resolve")
+        check(agent.read_file("work/does_not_exist_anywhere.md").startswith("File not found"),
+              "a file that is not there is still reported as not found")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
+def test_the_sop_reaches_the_coding_call():
+    wa, work, docs, old = _workspace()
+    try:
+        from modules import code_writer as cw
+        cw._recent.clear()
+        seen = {}
+
+        def llm(**kw):
+            seen["messages"] = kw["messages"]
+            return "<!DOCTYPE html><html><body>sop-conformant</body></html>"
+
+        nike = str(docs / "nike_shoes.html")
+        reply = json.dumps({"actions": [
+            {"action_type": "workspace_read", "target": "SOP_HTML_SCSS_JS.md"},
+            {"action_type": "workspace_write", "target": f"{nike}|<html></html>"}]})
+        out = cw.upgrade_reply(reply, SPOKEN, llm=llm)
+        user = seen["messages"][1]["content"]
+        check("BEM class names" in user, "the SOP text is in the coding call")
+        check("REFERENCE DOCUMENTS" in user and "SOP_HTML_SCSS_JS.md" in user, "and it is labelled as a reference")
+        check("the real page" in user, "the page being updated is handed over as CURRENT")
+        actions = json.loads(out)["actions"]
+        check(actions[-1]["action_type"] == "workspace_write" and actions[-1]["target"].startswith(nike + "|"),
+              "the rewrite is written to the file he named")
+        check("sop-conformant" in actions[-1]["target"], "with the generated contents")
+
+        # no workspace_read in the reply: his own sentence is enough
+        seen.clear()
+        reply2 = json.dumps({"actions": [{"action_type": "workspace_write", "target": f"{nike}|<html></html>"}]})
+        cw.upgrade_reply(reply2, SPOKEN, llm=llm)
+        check("BEM class names" in seen["messages"][1]["content"],
+              "a dictated name in the sentence alone pulls the SOP in")
+
+        # a request with no document in it adds nothing
+        seen.clear()
+        cw.upgrade_reply(reply2, "update the nike page with a bigger hero", llm=llm)
+        check("REFERENCE DOCUMENTS" not in seen["messages"][1]["content"],
+              "no reference section when nothing was referenced")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
+def test_the_file_being_written_is_never_its_own_reference():
+    wa, work, docs, old = _workspace()
+    try:
+        from modules import code_writer as cw
+        refs = cw.gather_references("update nike_shoes.html", [], str(docs / "nike_shoes.html"))
+        check(refs == [], f"nike_shoes.html is the target, not a reference ({refs})")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
+def test_a_bare_name_in_two_roots_means_the_newest():
+    wa, work, docs, old = _workspace()
+    try:
+        from modules import code_writer as cw
+        cw._recent.clear()
+        os.utime(work / "nike_shoes.html", (time.time() - 3600,) * 2)
+        os.utime(docs / "nike_shoes.html", (time.time(),) * 2)
+        got = cw._same_file_as_before("nike_shoes.html")
+        check(Path(got) == docs / "nike_shoes.html",
+              f"bare 'nike_shoes.html' goes to the Documents copy, not the stub ({got})")
+        check(cw._same_file_as_before("SOP_HTML_SCSS_JS.md") == "SOP_HTML_SCSS_JS.md",
+              "a name in only one root is left alone")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
+# ── 3 · one-shot look ──────────────────────────────────────────────────────
+
+def test_look_is_a_governed_advertised_action():
+    from governance_manager import GovernanceManager
+    from action_engine import ActionEngine
+    check(hasattr(ActionEngine, "_look"), "there is a look action")
+    check(GovernanceManager().is_known("look"), "governance knows it (unknown = BLOCK)")
+    rules = json.loads((HERE / "governance.json").read_text(encoding="utf-8"))["rules"]
+    check(rules.get("look") == "AUTO", "AUTO: he asked for it by voice, a prompt he cannot see is a closed door")
+    src = (HERE / "brain.py").read_text(encoding="utf-8")
+    check(src.count('- "look":') >= 2, "the model's action list(s) name it")
+    main_src = (HERE / "main.py").read_text(encoding="utf-8")
+    check(main_src.count('"look"') >= 2, "its result is synthesised into speech on both paths")
+
+
+def test_look_uses_one_frame_from_the_bus():
+    import numpy as np
+    from modules import frame_bus, camera_owner, llm_router
+    from action_engine import ActionEngine
+
+    asked = {}
+
+    def fake_vision(prompt, img_b64, **kw):
+        asked["prompt"], asked["b64"] = prompt, img_b64
+        return "A man at a desk holding a red mug."
+
+    real_vision, real_ensure = llm_router.universal_vision_call, camera_owner.ensure
+    llm_router.universal_vision_call = fake_vision
+    camera_owner.ensure = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not open a camera"))
+    try:
+        frame_bus.clear()
+        frame_bus.publish(np.zeros((480, 640, 3), dtype=np.uint8), source="test-cam")
+        out = ActionEngine._look(None, "what am I holding")
+        check("red mug" in out and out.startswith("CAMERA VIEW"), out)
+        check("what am I holding" in asked["prompt"], "his question is in the vision prompt")
+        check(len(asked["b64"]) > 100, "an actual encoded frame was sent")
+    finally:
+        llm_router.universal_vision_call, camera_owner.ensure = real_vision, real_ensure
+        frame_bus.clear()
+
+
+def test_look_says_so_when_there_is_no_camera():
+    from modules import frame_bus, camera_owner
+    from action_engine import ActionEngine
+
+    real_ensure, real_err = camera_owner.ensure, camera_owner.last_error
+    camera_owner.ensure = lambda *a, **k: False
+    camera_owner.last_error = lambda: "no device present"
+    try:
+        frame_bus.clear()
+        out = ActionEngine._look(None, "can you see me")
+        check(out.startswith("LOOK FAILED") and "no device present" in out,
+              "no camera -> an honest failure the model must relay, never a description")
+    finally:
+        camera_owner.ensure, camera_owner.last_error = real_ensure, real_err
+
+
+if __name__ == "__main__":
+    tests = sorted(((n, f) for n, f in globals().items()
+                    if n.startswith("test_") and callable(f)),
+                   key=lambda nf: nf[1].__code__.co_firstlineno)
+    for name, fn in tests:
+        try:
+            fn()
+        except Exception:
+            _fails.append(name)
+            print(f"FAIL  {name} raised")
+            traceback.print_exc()
+    print(f"\n{_checks - len(_fails)}/{_checks} passed.")
+    sys.exit(1 if _fails else 0)

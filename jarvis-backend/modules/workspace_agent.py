@@ -149,7 +149,16 @@ class WorkspaceAgent:
             return f"Read refused: binary/executable file type '{safe.suffix}' is not readable as text."
 
         if not safe.exists():
-            return f"File not found: {safe}"
+            # A spoken name ("SOP underscore HTML ... MD") reaches here as a path
+            # that cannot exist. Only AFTER the exact lookup missed, ask which
+            # real file was meant (modules/spoken_path.py: read-only, and it
+            # answers only when one file is clearly the best match).
+            heard = self._spoken_match(filepath)
+            if heard is None:
+                return f"File not found: {safe}"
+            print(f"[WORKSPACE] '{filepath}' does not exist; the file he named is {heard}",
+                  flush=True)
+            safe = heard
 
         if not safe.is_file():
             return f"Path is not a file: {safe}"
@@ -446,6 +455,21 @@ class WorkspaceAgent:
                   f"{resolved.name}", flush=True)
             return None
         return resolved
+
+    def _spoken_match(self, raw: str) -> Optional[Path]:
+        """The existing workspace file `raw` was most plausibly a dictation of, or
+        None. The hit goes back through `_resolve_safe`, so a protected file or a
+        blocked type can never be reached by being "close enough"."""
+        try:
+            from modules import spoken_path
+
+            hit = spoken_path.find(raw, WORKSPACE_ROOTS)
+            safe = self._resolve_safe(str(hit)) if hit is not None else None
+            if safe is not None and safe.suffix.lower() in _BLOCKED_EXTENSIONS:
+                return None
+            return safe
+        except Exception:  # noqa: BLE001 - a lookup aid must never break a read
+            return None
 
     def _resolve_safe(self, raw: str) -> Optional[Path]:
         """

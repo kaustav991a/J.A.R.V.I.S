@@ -875,6 +875,8 @@ class ActionEngine:
             return result
         elif action == "read_screen":
             return await asyncio.to_thread(self._read_screen)
+        elif action == "look":
+            return await asyncio.to_thread(self._look, target)
         # --- Phase 7: Health Data ---
         elif action == "check_vitals":
             return await asyncio.to_thread(self._check_vitals)
@@ -1125,7 +1127,7 @@ class ActionEngine:
     # search snippets, git/terminal output, OCR) — so these are NEVER phrase-scanned
     # for failure. Only a dict {"success": False} marks them failed.
     _CONTENT_ACTIONS = frozenset({
-        "read_screen", "workspace_read", "web_search", "tavily_search",
+        "read_screen", "look", "workspace_read", "web_search", "tavily_search",
         "web_search_image", "system_status", "get_telemetry", "memory_recall",
         "check_email", "read_email", "gmail_read", "gmail_read_unread",
         "check_calendar", "check_vitals", "run_terminal_command", "web_browse",
@@ -3339,3 +3341,48 @@ class ActionEngine:
         text = read_active_screen()
         # The result goes back to the LLM as research data
         return f"SCREEN CONTENTS:\n{text}"
+
+    def _look(self, target: str = "") -> str:
+        """ONE look through the desk camera: "can you see me", "what am I holding".
+
+        Takes a single frame from the shared `frame_bus` and has the vision cascade
+        describe it. Needs neither the gesture daemon's continuous stream nor
+        JARVIS_AMBIENT_VISION: when nobody is publishing, `camera_owner.ensure`
+        opens the webcam for this one look and releases it a few seconds later.
+        Without this, "can you see me" was answered from an ambient cache that
+        is empty whenever ambient vision is off - i.e. a guess about a room the
+        camera was not looking at.
+        """
+        question = (target or "").strip() or "What can you see?"
+        try:
+            from modules import camera_owner, frame_bus
+            if not frame_bus.active() and not camera_owner.ensure(wait_s=8.0):
+                why = camera_owner.last_error() or "no camera could be opened"
+                return f"LOOK FAILED: I could not open the camera ({why}). Tell him you cannot see."
+            got = frame_bus.latest(max_age_s=3.0)
+            if got is None:
+                return "LOOK FAILED: the camera is open but delivered no frame. Tell him you cannot see."
+            frame, _seq = got
+            import base64
+            import cv2
+            h, w = frame.shape[:2]
+            if w > 1024:
+                frame = cv2.resize(frame, (1024, int(h * 1024 / w)))
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not ok:
+                return "LOOK FAILED: the frame could not be encoded. Tell him you cannot see."
+            img_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+            from modules.llm_router import universal_vision_call
+            prompt = (
+                "You are the eyes of J.A.R.V.I.S., looking through the camera on his desk. "
+                f'He asked: "{question}". Answer from THIS frame only, concretely: is a person '
+                "in view, what they are doing, and exactly what is in their hands or held up "
+                "to the camera. Say plainly if nothing is visible, the image is dark or "
+                "blurred, or you cannot tell. Do not guess. Two or three short sentences.")
+            print(f"[ACTION ENGINE] look: one frame from {frame_bus.source()}, asking the vision cascade.",
+                  flush=True)
+            described = universal_vision_call(prompt, img_b64, max_tokens=300, timeout=45.0)
+            return f"CAMERA VIEW (one frame, just now):\n{str(described).strip()}"
+        except Exception as e:  # noqa: BLE001
+            print(f"[ACTION ENGINE] look failed: {type(e).__name__}: {e}", flush=True)
+            return f"LOOK FAILED: {type(e).__name__}: {e}. Tell him you cannot see."

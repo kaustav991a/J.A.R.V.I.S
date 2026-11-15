@@ -74,6 +74,45 @@ def _dirs(raw: str, roots: Iterable[Path]) -> "list[Path]":
     return unique
 
 
+_REF_EXT_WORDS = r"(?:md|markdown|txt|json|ya?ml|csv|rst|html?|scss|css|js|ts|py)"
+#: "SOP_HTML_SCSS_JS" / "style-guide.md": a name with an underscore, or an explicit extension
+_NAMELIKE = re.compile(
+    r"(?<![\w.])([A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)+(?:\.[A-Za-z0-9]{1,5})?|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,5})(?![\w])")
+_TRAILING_EXT = re.compile(r"\s*(" + _REF_EXT_WORDS + r")\b", re.IGNORECASE)
+
+
+def normalise_spoken(text: str) -> str:
+    """Undo how a file name is dictated: "SOP underscore HTML dot md" -> "SOP_HTML.md"."""
+    t = re.sub(r"\s*\b(?:under\s?score)\b\s*", "_", str(text or ""), flags=re.IGNORECASE)
+    t = re.sub(r"\s*\b(?:dash|hyphen)\b\s*", "-", t, flags=re.IGNORECASE)
+    t = re.sub(r"\s+\bdot\s+(" + _REF_EXT_WORDS + r")\b", r".\1", t, flags=re.IGNORECASE)
+    return t
+
+
+def names_in(text: str, limit: int = 4) -> "list[str]":
+    """File-name-shaped words in a spoken sentence, extension restored where it
+    was said as a separate word ("SOP underscore HTML underscore JS MD" ->
+    "SOP_HTML_JS.md"). Candidates only: nothing here says the file exists."""
+    t = normalise_spoken(text)
+    out: list[str] = []
+    for m in _NAMELIKE.finditer(t):
+        name = m.group(1)
+        if "." not in name:
+            tail = _TRAILING_EXT.match(t, m.end())
+            if tail:
+                ext = tail.group(1).lower()
+                name = f"{name}.{'md' if ext == 'markdown' else ext}"
+            elif "_" not in name:
+                continue                  # "up-to-date": a hyphenated word, not a file
+        elif name.count(".") == 1 and name.split(".")[0].replace("-", "").replace("_", "").isdigit():
+            continue                      # "3.5", "v2.0"
+        if name.lower() not in (n.lower() for n in out):
+            out.append(name)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def find(raw: str, roots: Iterable[Path]) -> Optional[Path]:
     """The one existing file that `raw` most plausibly names, or None."""
     name = re.split(r"[\\/]+", str(raw or "").strip())[-1]
