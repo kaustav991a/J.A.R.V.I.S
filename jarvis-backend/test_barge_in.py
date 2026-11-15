@@ -233,10 +233,23 @@ async def test_reference_rule():
     for phrase in ("jarvis stop", "jarvis cancel", "jarvis enough", "jarvis quiet", "hey jarvis"):
         r = Rig(has_ref=True)
         await r.speak("The forecast is clear.")
+        r.clock.t += 2.0                      # well into the utterance
         await r.pub(Ev.VOICE_WAKE, {"phrase": phrase, "mode": "stop"})
         check(f"'{phrase}' interrupts him", r.stops == ["voice"] and len(r.interrupted) == 1,
               str(r.stops))
         await r.close()
+
+    # Desk 2026-11-15: the wake phrase that summoned him cut off his "Yes, sir?"
+    # after 3 characters, because its tail was still in the recogniser.
+    r = Rig(has_ref=True)
+    await r.speak("Yes, sir?")
+    r.clock.t += 0.3
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "hey jarvis", "mode": "stop"})
+    check("'hey jarvis' in the first moment of an utterance is the wake tail, not a stop",
+          r.stops == [], str(r.stops))
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis stop", "mode": "stop"})
+    check("...but 'jarvis stop' is honoured immediately", r.stops == ["voice"], str(r.stops))
+    await r.close()
 
     r = Rig(has_ref=True)
     await r.speak("The forecast is clear.")

@@ -70,6 +70,8 @@ MAX_BLEED_WORDS = 2
 ROLLING_TOKENS = 8
 #: a name and a stop word split across two recogniser results still pair up
 ROLLING_WINDOW_S = 2.5
+#: a bare "hey jarvis" this soon after he starts speaking is the wake phrase's tail
+WAKE_TAIL_S = 1.2
 
 
 def addressed_stop(words: "list[str]") -> Optional[str]:
@@ -121,6 +123,7 @@ class BargeIn:
         self._interrupted = False
         self._sentences: deque[list] = deque(maxlen=4)      # [norm_text, t_start, t_end|None]
         self._heard: deque[tuple] = deque(maxlen=12)        # (t, [words]) unaddressed hits, D5
+        self._start_t = -1e9
         self._trigger_t = 0.0
         self.triggers = 0
         self.ignored = 0
@@ -162,6 +165,7 @@ class BargeIn:
         self._active = True
         self._interrupted = False
         self._utt = (evt.payload or {}).get("utterance_id")
+        self._start_t = self._clock()
         self._sentences.clear()
         self._heard.clear()
         self._mode("stop")
@@ -201,6 +205,16 @@ class BargeIn:
             return True                      # trigger() will no-op it
         words = _norm(phrase).split()
         now = self._clock()
+        if (words[:2] == ["hey", "jarvis"] and not (set(words) & STOP_WORDS)
+                and now - self._start_t < WAKE_TAIL_S):
+            # The wake phrase that summoned him is still in the recogniser when
+            # his "Yes, sir?" begins. Desk 2026-11-15 (03:42 and 12:5x): "hey
+            # jarvis" in stop mode cut that acknowledgement off after 3-4
+            # characters. A bare "hey jarvis" in the first moment of an utterance
+            # is the tail of the summons, not an interruption.
+            self.ignored += 1
+            _log.info("'hey jarvis' ignored: the tail of the wake phrase", phrase=phrase)
+            return False
         if not _is_addressed(words):
             # D5: pair it with what was heard in the last ROLLING_WINDOW_S. His
             # "jarvis" and his "stop" may arrive as two results.
