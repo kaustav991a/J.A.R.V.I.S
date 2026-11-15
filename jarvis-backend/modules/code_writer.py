@@ -243,6 +243,38 @@ def _protect_escapes(content: str, path: str) -> str:
     return content
 
 
+#: file name (lower-case) -> the path it was last written to through this module
+_recent: "dict[str, str]" = {}
+
+
+def _basename(path: str) -> str:
+    return os.path.basename(str(path or "").replace("\\", "/")).lower()
+
+
+def _remember(path: str) -> None:
+    if _basename(path):
+        _recent[_basename(path)] = path
+
+
+def _same_file_as_before(path: str) -> str:
+    """"Update that file" must mean the file he was just given.
+
+    Live, 2026-11-15 13:0x. He had `Documents/nike_shoes.html` written, then said
+    "update that file". The reply named it as a bare `nike_shoes.html`, and a
+    bare name resolves against the FIRST workspace root that has it - which was
+    `F:\\work\\nike_shoes.html`, a 1.3 KB stub from the night before. The update
+    was about to be built on, and written to, the wrong file. A bare file name
+    that this module wrote somewhere specific a moment ago goes back there.
+    """
+    if "/" in path or "\\" in path:
+        return path
+    known = _recent.get(_basename(path))
+    if known and known != path:
+        print(f"[CODE WRITER] '{path}' is the file written earlier: {known}", flush=True)
+        return known
+    return path
+
+
 def generate(user_text: str, path: str, existing: Optional[str] = None,
              llm: Optional[LlmCall] = None) -> Optional[str]:
     """The complete contents for `path`, or None if no usable file came back."""
@@ -275,6 +307,7 @@ def upgrade_reply(reply: str, user_text: str, llm: Optional[LlmCall] = None) -> 
         info = find_file_action(reply)
         if info is None:
             return reply
+        info["path"] = _same_file_as_before(info["path"])
         existing = read_existing(info["path"])
         why = should_upgrade(info, existing)
         if why is None:
@@ -287,6 +320,7 @@ def upgrade_reply(reply: str, user_text: str, llm: Optional[LlmCall] = None) -> 
         if content is None:
             print("[CODE WRITER] keeping the original reply.", flush=True)
             return reply
+        _remember(info["path"])
         lines = content.count("\n")
         print(f"[CODE WRITER] generated {lines} lines / {len(content):,} chars for "
               f"{os.path.basename(info['path'].replace(chr(92), '/'))}.", flush=True)

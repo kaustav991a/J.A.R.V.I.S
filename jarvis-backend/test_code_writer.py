@@ -177,6 +177,34 @@ def t_survives_the_write_path():
     check("the page's own line structure is intact", written.count("\n") == page.count("\n"))
 
 
+def t_update_that_file_means_the_file_just_written():
+    """Live 2026-11-15: created Documents/nike_shoes.html, then 'update that file'
+    came back as a bare nike_shoes.html and resolved to an old stub in F:/work."""
+    cw._recent.clear()
+    seen = []
+    real = cw.read_existing
+    cw.read_existing = lambda p: (seen.append(p) or None)
+    try:
+        first = json.dumps({"actions": [{"action_type": "workspace_write",
+                                         "target": "Documents/nike_shoes.html|<html></html>"}]})
+        cw.upgrade_reply(first, "create a Nike page", llm=Llm(PAGE))
+        bare = json.dumps({"actions": [{"action_type": "workspace_write",
+                                        "target": "nike_shoes.html|<html></html>"}]})
+        out = cw.upgrade_reply(bare, "update that file to add testimonials", llm=Llm(PAGE))
+        _, target = target_of(out)
+        check("a bare file name goes back to where it was just written",
+              target.startswith("Documents/nike_shoes.html|"), target[:60])
+        check("...and THAT file is the one read as the current contents",
+              seen[-1] == "Documents/nike_shoes.html", str(seen))
+        other = json.dumps({"actions": [{"action_type": "workspace_write",
+                                         "target": "F:/work/nike_shoes.html|<html></html>"}]})
+        _, target = target_of(cw.upgrade_reply(other, "write it in f work", llm=Llm(PAGE)))
+        check("an explicit path is never redirected", target.startswith("F:/work/nike_shoes.html|"), target[:60])
+    finally:
+        cw.read_existing = real
+        cw._recent.clear()
+
+
 def t_wired_into_every_reply_path():
     src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "brain.py"), encoding="utf-8").read()
     check("brain.py routes replies through the code writer on all three paths "
@@ -190,7 +218,8 @@ if __name__ == "__main__":
     print("code writer harness")
     for fn in (t_truncated_web_page_is_rescued, t_web_page_always_goes_through_the_coding_call,
                t_update_is_a_full_replacement_not_an_append, t_things_that_are_left_alone,
-               t_fail_safe, t_survives_the_write_path, t_wired_into_every_reply_path):
+               t_fail_safe, t_survives_the_write_path,
+               t_update_that_file_means_the_file_just_written, t_wired_into_every_reply_path):
         fn()
     print("-" * 60)
     print(f"{passed} passed, {total - passed} failed")
