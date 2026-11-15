@@ -23,6 +23,28 @@ they can sign back into.
 import os as _os
 
 
+_ON = ("1", "true", "yes", "on")
+
+
 def never_lock() -> bool:
-    return (_os.getenv("JARVIS_NEVER_LOCK", "") or "").strip().lower() in (
-        "1", "true", "yes", "on")
+    return (_os.getenv("JARVIS_NEVER_LOCK", "") or "").strip().lower() in _ON
+
+
+def explicit_lock_allowed() -> bool:
+    """May an explicit "lock the screen" raise the soft-lock overlay?
+
+    JARVIS_AUTO_LOCK plays no part: it disables the idle/away timer, and a lock
+    he asks for is not the timer. So with the interlock off the answer is always
+    yes.
+
+    With JARVIS_NEVER_LOCK on, the answer is no unless he has ALSO set
+    JARVIS_VOICE_LOCK=1. The interlock exists because a lock once left him with
+    no way back in (see the module docstring); the automatic paths stay shut
+    behind it whatever this returns. Letting a spoken command through is a
+    separate, deliberate opt-in rather than an exception this code grants
+    itself - an action that arrives over Telegram is "explicit" too, and that
+    is exactly how 2026-08-30 went.
+    """
+    if not never_lock():
+        return True
+    return (_os.getenv("JARVIS_VOICE_LOCK", "") or "").strip().lower() in _ON

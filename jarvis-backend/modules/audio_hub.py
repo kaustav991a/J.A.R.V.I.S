@@ -221,7 +221,32 @@ class AudioHub:
         self._lost.clear()
         self._last_frame_t = time.monotonic()
         self._state = "running"
+        self._announce_device()
         return True
+
+    def _announce_device(self) -> None:
+        """Say which microphone the hub is actually bound to, once per open.
+
+        "He cannot hear me" has two causes that look identical from the desk: the
+        stop grammar missing the phrase, or the hub listening to a different
+        input than the one he is speaking into. This line settles which, in the
+        log, without a debugger. Real PortAudio streams only - an injected
+        factory (the tests) has no device to describe.
+        """
+        if self._factory is not _default_factory:
+            return
+        try:
+            import sounddevice as sd
+            chosen = self._device()
+            info = sd.query_devices(chosen, "input") if chosen is not None else sd.query_devices(kind="input")
+            default = sd.query_devices(kind="input")
+            is_default = info.get("name") == default.get("name")
+            how = ("the system default input" if chosen is None
+                   else f"JARVIS_AUDIO_IN_DEVICE={chosen!r}"
+                        + ("" if is_default else f" - NOT the system default ({default.get('name')!r})"))
+            print(f"[AUDIO HUB] microphone bound: {info.get('name')!r} ({how}).", flush=True)
+        except Exception as exc:       # noqa: BLE001 -- a log line must never cost the stream
+            print(f"[AUDIO HUB] microphone bound (device name unavailable: {exc}).", flush=True)
 
     def _close(self) -> None:
         s, self._stream = self._stream, None

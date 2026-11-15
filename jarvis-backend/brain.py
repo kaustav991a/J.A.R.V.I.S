@@ -501,6 +501,9 @@ You are now operating as a Senior Full-Stack Engineer and Architect with 15 year
 - Give highly technical, precise answers. Include runnable code snippets. Do not dumb things down.
 - If the user's approach has a better alternative, state it plainly. ("That'll work, but consider X — it's O(log n) vs your O(n²).")
 - For UI/frontend: enforce responsive design, accessibility (WCAG AA), and semantic HTML.
+- WRITING A WEB PAGE (.html): emit ONE workspace_write with the real path. A dedicated coding pass then writes the full page (navbar, hero banner, sections, footer, animation, responsive) from Sir's request, so never shrink the design to make it fit your reply. Every other new file (a script, a module): write the complete, working code yourself after the pipe.
+- UPDATING A FILE that already exists: emit workspace_write for that same path (a full replacement), not a workspace_patch that pastes new lines after the old ones. "Update it with X" means X replaces what was there; keep the old content only when he says "add", "also" or "keep".
+- If he asks for "a script" or "a program" WITHOUT naming a language and nothing in the conversation implies one, ask which language in one short question before writing. A new file with no location goes in the workspace root — say where you saved it.
 - For architecture questions: reason through trade-offs explicitly before recommending a pattern.
 """
 
@@ -1557,6 +1560,18 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
         
         user_lower_chk = user_text.lower()
 
+# File CONTENT comes from a dedicated high-token coding call, not from
+        # this reply (modules/code_writer.py): max_tokens=8192, a prompt that
+        # does nothing else, and a full-file rewrite when the file exists. This
+        # reply only chose the file. Fail-safe - any problem leaves it as it was.
+        # `universal_llm_call` is passed by THIS module's name so a harness that
+        # stubs the brain's model stubs the coding call too.
+        try:
+            from modules import code_writer as _code_writer
+            response = _code_writer.upgrade_reply(response, user_text, llm=universal_llm_call)
+        except Exception as _cw_exc:  # noqa: BLE001
+            print(f"[BRAIN] code writer skipped: {_cw_exc}", flush=True)
+
         # ── Deterministic action guards ───────────────────────────────────────────
         # The 8B model in JSON mode reliably produces *valid* JSON but sometimes
         # outputs the wrong action type for simple toggle/widget commands.
@@ -1944,17 +1959,17 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
                 continue
             full_response += text_chunk
             if _raw:
-                yield text_chunk
                 continue
             _pending += text_chunk
             if full_response.lstrip()[:1] in ("{", "[", "`"):
                 # JSON actions and fenced code are not prose. Sentence-splitting
-                # either one corrupts it; hand the rest through untouched.
+                # either one corrupts it, so it is held and handed over whole,
+                # once, after the loop. It used to be yielded chunk by chunk as it
+                # arrived, which left no point at which a file action could have
+                # its content written properly (modules/code_writer.py) - and the
+                # one consumer joins the whole stream before deciding anything.
                 _raw = True
-                if _pending:
-                    _emitted = True
-                    yield _pending
-                    _pending = ""
+                _pending = ""
                 continue
             while True:
                 _m = _SENTENCE_SPLIT_RE.search(_pending)
@@ -1973,6 +1988,20 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
                 _emitted = True
                 _spoken += _sentence
                 yield _sentence
+        if _raw and full_response:
+# File CONTENT comes from a dedicated high-token coding call, not from
+            # this reply (modules/code_writer.py): max_tokens=8192, a prompt that
+            # does nothing else, and a full-file rewrite when the file exists. This
+            # reply only chose the file. Fail-safe - any problem leaves it as it was.
+            # `universal_llm_call` is passed by THIS module's name so a harness that
+            # stubs the brain's model stubs the coding call too.
+            try:
+                from modules import code_writer as _code_writer
+                full_response = _code_writer.upgrade_reply(full_response, user_text, llm=universal_llm_call)
+            except Exception as _cw_exc:  # noqa: BLE001
+                print(f"[BRAIN] code writer skipped: {_cw_exc}", flush=True)
+            _emitted = True
+            yield full_response
         if _pending and not _raw:
             if _sentence_is_unfounded(
                     _pending,
@@ -2422,6 +2451,18 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
     visible = reasoning_guard.strip_reasoning(accum)
     # ── 4. judge the ACCUMULATED reply ──────────────────────────────────────
     if buffering or (not emitted and visible.lstrip()[:1] in ("{", "[", "`")):
+        if persist:                     # a speculative pre-think must not spend a coding call
+# File CONTENT comes from a dedicated high-token coding call, not from
+            # this reply (modules/code_writer.py): max_tokens=8192, a prompt that
+            # does nothing else, and a full-file rewrite when the file exists. This
+            # reply only chose the file. Fail-safe - any problem leaves it as it was.
+            # `universal_llm_call` is passed by THIS module's name so a harness that
+            # stubs the brain's model stubs the coding call too.
+            try:
+                from modules import code_writer as _code_writer
+                accum = _code_writer.upgrade_reply(accum, user_text, llm=universal_llm_call)
+            except Exception as _cw_exc:  # noqa: BLE001
+                print(f"[BRAIN] code writer skipped: {_cw_exc}", flush=True)
         parsed = action_parser.parse(accum)
         if parsed.is_action:
             if persist:

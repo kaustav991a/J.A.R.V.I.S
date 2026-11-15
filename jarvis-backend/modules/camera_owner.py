@@ -1,0 +1,159 @@
+"""camera_owner.py -- an on-demand camera owner, so the HUD feed has frames to show.
+
+Desk, 2026-11-15 03:38. "Open the camera" put the Camera Feed widget on the HUD
+and the widget asked for the stream twice:
+
+    GET /api/camera/stream?fps=12&n=0  503 Service Unavailable
+    GET /api/camera/stream?fps=12&n=1  503 Service Unavailable
+
+`/api/camera/stream` never opens a camera (modules/camera_stream.py, rule 1): it
+re-serves what an OWNER published to `frame_bus`. The owners are the gesture
+daemon and ambient vision, and this desk runs with JARVIS_GESTURE=0 and
+JARVIS_AMBIENT_VISION=0, so after the login scan released the webcam nobody was
+publishing and the widget could only ever say CAMERA OFFLINE.
+
+This module is the missing owner. It is NOT a second capture:
+
+  * it opens the camera only when the bus is cold, i.e. when no one else owns it;
+  * it resolves the source exactly like vision.py and the gesture stack do
+    (JARVIS_CAM_SOURCES, then JARVIS_CAM, else index 0), so there is no second
+    opinion about which camera is "the" camera;
+  * it PUBLISHES every frame, so a face scan that starts while the widget is open
+    reads the bus instead of fighting for the device (vision.scan_for_faces
+    already prefers the bus);
+  * it releases the device a few seconds after the last viewer goes away, so a
+    closed widget does not hold the webcam (or its LED) on.
+
+`capture_factory`, `clock` and `sleep` are injectable; the tests use no cv2.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from typing import Any, Callable, Optional
+
+from modules import frame_bus
+
+#: seconds without a viewer before the device is released
+IDLE_RELEASE_S = 8.0
+#: consecutive failed reads before the camera is declared gone
+MAX_READ_FAILURES = 30
+TARGET_FPS = 15.0
+
+_lock = threading.Lock()
+_thread: Optional[threading.Thread] = None
+_stop = threading.Event()
+_last_viewer_t = 0.0
+_last_error: Optional[str] = None
+_owning = False
+
+
+def _default_open():
+    """-> (capture, source). Same resolution order as vision.py."""
+    from modules.gesture_camera import open_first_available, parse_sources
+    sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM"))
+    return open_first_available(sources, probe_timeout=1.5)
+
+
+def touch(now: Optional[float] = None) -> None:
+    """A viewer is still watching. Called for every frame the stream serves."""
+    global _last_viewer_t
+    _last_viewer_t = time.monotonic() if now is None else now
+
+
+def owning() -> bool:
+    return _owning
+
+
+def last_error() -> Optional[str]:
+    return _last_error
+
+
+def _run(open_fn: Callable[[], Any], clock: Callable[[], float],
+         sleep: Callable[[float], None], ready: threading.Event) -> None:
+    global _owning, _last_error, _thread
+    cap = None
+    try:
+        try:
+            cap, source = open_fn()
+        except Exception as exc:  # noqa: BLE001 -- CameraError, cv2 faults
+            _last_error = f"{type(exc).__name__}: {exc}"
+            print(f"[CAMERA] HUD feed: no camera could be opened ({_last_error}).", flush=True)
+            return
+        _last_error = None
+        _owning = True
+        print(f"[CAMERA] HUD feed owner started on source {source} "
+              f"(shared via frame_bus; released {IDLE_RELEASE_S:.0f}s after the last viewer).",
+              flush=True)
+        failures = 0
+        interval = 1.0 / TARGET_FPS
+        while not _stop.is_set():
+            if clock() - _last_viewer_t > IDLE_RELEASE_S:
+                print("[CAMERA] HUD feed: no viewer, releasing the camera.", flush=True)
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                failures += 1
+                if failures >= MAX_READ_FAILURES:
+                    _last_error = "camera stopped delivering frames"
+                    print(f"[CAMERA] HUD feed: {_last_error}.", flush=True)
+                    break
+                sleep(0.05)
+                continue
+            failures = 0
+            frame_bus.publish(frame, source=str(source))
+            ready.set()
+            sleep(interval)
+    finally:
+        ready.set()
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:  # noqa: BLE001
+                pass
+        if _owning:
+            _owning = False
+            frame_bus.clear()       # do not leave readers believing a camera is live
+        with _lock:
+            _thread = None
+
+
+def ensure(wait_s: float = 8.0, *, open_fn: Optional[Callable[[], Any]] = None,
+           clock: Callable[[], float] = time.monotonic,
+           sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Make sure SOMEONE is feeding the bus; start our own owner only if nobody is.
+
+    Blocking (camera open can take seconds): call it off the event loop. Returns
+    True once frames are flowing, False if no camera could be opened in `wait_s`.
+    """
+    global _thread
+    touch(clock())
+    if frame_bus.active():
+        return True                     # another owner (or ours) is already publishing
+    ready = threading.Event()
+    with _lock:
+        if _thread is None or not _thread.is_alive():
+            _stop.clear()
+            _thread = threading.Thread(
+                target=_run, args=(open_fn or _default_open, clock, sleep, ready),
+                name="camera-owner", daemon=True)
+            _thread.start()
+            started = _thread
+        else:
+            started = None
+    if started is not None:
+        ready.wait(wait_s)
+    else:
+        deadline = time.monotonic() + wait_s   # ours is still opening: wait for it
+        while time.monotonic() < deadline and not frame_bus.active():
+            time.sleep(0.05)
+    return frame_bus.active()
+
+
+def release(join_s: float = 2.0) -> None:
+    """Hand the camera back now (shutdown, or a daemon that needs the device)."""
+    _stop.set()
+    t = _thread
+    if t is not None and t is not threading.current_thread():
+        t.join(join_s)

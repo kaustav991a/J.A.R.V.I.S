@@ -15,7 +15,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator, Optional
 
-from modules import reasoning_guard
+from modules import reasoning_guard, speech_sanitizer
 from modules.contracts import Ev, JarvisEvent, Priority, Source, SpeechPayload, LevelPayload
 
 # ==========================================
@@ -452,6 +452,15 @@ async def speak_text(text, *, priority=Priority.USER, utterance_id=None):
     text = reasoning_guard.guard_spoken(text)
     if not text:
         return
+    # Code and markup are never read aloud (desk 2026-11-15: forty seconds of
+    # `<!DOCTYPE html>` through the speaker). See modules/speech_sanitizer.py.
+    _clean = speech_sanitizer.sanitize_spoken(text)
+    if _clean != text:
+        print(f"[SPEAKER] code/markup withheld from speech "
+              f"({len(text)} chars -> {len(_clean)}).", flush=True)
+        text = _clean
+    if not text:
+        return
 
     # The generation this line was queued under: a stop_audio() that lands while
     # it waits for the lock cancels it too (D6).
@@ -494,9 +503,13 @@ async def speak_stream(sentences: AsyncIterator[str], *, priority=Priority.USER,
     global is_system_speaking
     gen = _generation
 
+    _code = speech_sanitizer.StreamSanitizer()
+
     async def _guarded():
         async for s in sentences:
             g = reasoning_guard.guard_spoken(s)
+            if g:
+                g = _code.feed(g)       # fences/markup span sentences: stateful
             if g:
                 print(f"[JARVIS] {g}")
                 regression_append_utterance(g)

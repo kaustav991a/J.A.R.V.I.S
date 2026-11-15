@@ -99,10 +99,40 @@ def _auto_lock_toggle(on: bool) -> dict:
         return {"say": "Gesture system is not running, Sir."}
 
 
+# An explicit lock command, however it is padded: "can you you know lock the
+# screen", "lock my pc please", "engage lockdown". The anchored rule above only
+# matched the bare phrase, so on 2026-11-15 the padded one went to a model, which
+# said "The display is now locked" and locked nothing. A lock must be an action,
+# never a sentence, so it is decided here and no model is asked.
+_LOCK_CMD_RE = re.compile(
+    r"\b(?:lock(?: down| up)?(?: the| my| this| that)? "
+    r"(?:screen|pc|computer|workstation|system|desk|display|machine|laptop)|"
+    r"(?:engage|initiate|activate|start) (?:the )?lock ?down|lock ?down (?:mode|now)|"
+    r"lock (?:it|everything)(?: down| up)?)\b")
+# ...unless he is asking ABOUT a lock, undoing one, or forbidding one.
+_LOCK_NEGATE_RE = re.compile(
+    r"\b(?:un ?lock\w*|auto ?lock|presence lock|don'?t|do not|never|not|no|why|how|when|"
+    r"did|does|is|are|was|were|if|should|would|could you not|stop|cancel|disable|"
+    r"locked|locks|locking|screen ?saver)\b")
+_LOCK_MAX_CHARS = 90
+
+
+def explicit_lock(user_text: str) -> bool:
+    """True when the utterance is an instruction to lock the desk now."""
+    text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or len(text) > _LOCK_MAX_CHARS:
+        return False
+    return bool(_LOCK_CMD_RE.search(text)) and not _LOCK_NEGATE_RE.search(text)
+
+
 def match(user_text: str):
     """Return a fast-path directive dict, or None to defer to the brain."""
     if not user_text:
         return None
+    if explicit_lock(user_text):
+        return {"action": {"action_type": "os_control", "target": "lock_screen"},
+                "say": "Locking down, Sir."}
     norm = _normalise(user_text)
     if not norm or len(norm) > 40:   # trivial commands are short
         return None

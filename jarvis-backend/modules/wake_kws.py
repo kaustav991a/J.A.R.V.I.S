@@ -111,6 +111,8 @@ class KeywordSpotter:
         self._thread: Optional[threading.Thread] = None
         self._tap: Optional["queue.Queue[np.ndarray]"] = None
         self._last_hit_t = -1e9
+        self._last_addressed_t = -1e9
+        self._last_bare_text = ""
         self._last_partial = ""
         self._partial_run = 0
         self._rms: deque[float] = deque(maxlen=GATE_WINDOW_FRAMES)
@@ -179,6 +181,7 @@ class KeywordSpotter:
     def _reset_state(self) -> None:
         self._last_partial = ""
         self._partial_run = 0
+        self._last_bare_text = ""
 
     def _recognizer(self, mode: str) -> Any:
         rec = self._recs.get(mode)
@@ -219,7 +222,8 @@ class KeywordSpotter:
             self._rms.append(float(np.sqrt(np.mean(f32 * f32))) / 32768.0 if frame.size else 0.0)
             mode = self._mode
             rec = self._recognizer(mode)
-            if rec.AcceptWaveform(frame.tobytes()):
+            final = bool(rec.AcceptWaveform(frame.tobytes()))
+            if final:
                 text = str(json.loads(rec.Result() or "{}").get("text", ""))
                 stable = True
                 self._reset_state()
@@ -231,17 +235,45 @@ class KeywordSpotter:
                     self._partial_run = 1 if text else 0
                 self._last_partial = text
                 stable = self._partial_run >= STABLE_PARTIALS
+            if final:
+                self._last_bare_text = ""                   # a new utterance starts clean
             if not text or not stable:
                 continue
-            phrase = _phrases_present(text, self._phrases[mode])
+            # Stop mode, barge_in D5: a name word and a stop word CO-OCCURRING in
+            # the rolling utterance are "jarvis <stop>", whatever the speaker put
+            # between them. Checked BEFORE the longest-phrase match, which would
+            # report "jarvis enough stop" as the bare word "enough".
+            addressed = None
+            if mode == "stop":
+                from modules.barge_in import addressed_stop
+                addressed = addressed_stop(text.lower().split())
+            phrase = addressed or _phrases_present(text, self._phrases[mode])
             if phrase is None:
                 continue
             if self._rms and max(self._rms) < max(self._floor(), 1e-5) * (10 ** (GATE_DB / 20)):
                 continue                                    # not louder than the room
             now = self._clock()
-            if now - self._last_hit_t < self._refractory:
+            bare_stop = mode == "stop" and addressed is None and not phrase.startswith("hey ")
+            if bare_stop:
+                # A bare stop word interrupts nothing (D4), so it must not cost him
+                # the utterance either: resetting the recogniser here is what threw
+                # away the "jarvis" he had just said. Report it once per new text
+                # and keep listening to the SAME utterance.
+                if text == self._last_bare_text or now - self._last_hit_t < self._refractory:
+                    continue
+                self._last_bare_text = text
+                self._last_hit_t = now
+                self._fire(phrase, mode, (now - t0) * 1000.0)
+                continue
+            # An addressed stop is never debounced by a bare word that fired a
+            # moment earlier - only by another addressed hit.
+            last = self._last_addressed_t if addressed else self._last_hit_t
+            if now - last < self._refractory:
                 continue
             self._last_hit_t = now
+            if addressed:
+                self._last_addressed_t = now
+            self._last_bare_text = ""
             self._reset_state()
             if hasattr(rec, "Reset"):
                 try:

@@ -101,6 +101,12 @@ def _grab_monitor_of(hwnd: int) -> Any:
 def _soft_lock_up() -> bool:
     """The real soft-lock signal is `gesture_daemon.gesture_state["locked"]`. Looked up
     through sys.modules so this module never imports the camera stack."""
+    voice_lock = sys.modules.get("modules.soft_lock")   # a lock he asked for by voice
+    try:
+        if voice_lock is not None and voice_lock.is_up():
+            return True
+    except Exception:                                  # noqa: BLE001
+        pass
     mod = sys.modules.get("gesture_daemon")
     state = getattr(mod, "gesture_state", None)
     try:

@@ -665,7 +665,7 @@ class ActionEngine:
             return await asyncio.to_thread(self._sleep_protocol)
         elif action == "os_control":
             if target == "lock_screen":
-                return await asyncio.to_thread(self.os_agent.lock_workstation)
+                return await asyncio.to_thread(self._lock_desk)
             return await asyncio.to_thread(self.os_agent.control_media, target)
         elif action == "remember":
             return await asyncio.to_thread(self._remember, target)
@@ -1515,6 +1515,36 @@ class ActionEngine:
             return "I already have that, Sir - nothing new to store."
         return f"Committed to memory as a {category.lower()}, Sir."
 
+    def _lock_desk(self) -> str:
+        """An explicit "lock the screen": raise the soft-lock overlay.
+
+        Desk, 2026-11-15 03:54 - he said "lock the screen", the engine called
+        `os_agent.lock_workstation`, it refused, and "Locking the screen, Sir"
+        was spoken anyway. Two separate things were wrong.
+
+        JARVIS_AUTO_LOCK is not consulted here, on purpose. It switches the
+        idle/away TIMER off; a lock he asks for out loud is not the timer.
+
+        JARVIS_NEVER_LOCK is a different switch and IS consulted, through
+        `lock_policy.explicit_lock_allowed`. It is the interlock he set after
+        2026-08-30, and whether a spoken command may pass it is his decision,
+        recorded in JARVIS_VOICE_LOCK - not something this method assumes.
+        When the interlock holds, the refusal is returned as a refusal: every
+        line below starts with words `_is_failure` and the narrator both read
+        as "this did not happen".
+        """
+        from modules import lock_policy, soft_lock
+
+        if not lock_policy.explicit_lock_allowed():
+            print("[ACTION ENGINE] explicit lock REFUSED - JARVIS_NEVER_LOCK is set and "
+                  "JARVIS_VOICE_LOCK is not.", flush=True)
+            return ("I could not lock the desk, Sir: JARVIS_NEVER_LOCK is set, which "
+                    "forbids me from locking this machine. Nothing was locked. Set "
+                    "JARVIS_VOICE_LOCK=1 if a spoken lock command should be allowed "
+                    "through it.")
+        locked, message = soft_lock.engage()
+        return message if locked else f"I could not lock the desk, Sir. {message}"
+
     def _unlock_desk(self, target: str = "") -> str:
         """Clear the gesture soft-lock, and optionally disarm it.
 
@@ -1542,6 +1572,11 @@ class ActionEngine:
         armed; anything else disarms it too, which is what "turn it off" means
         when he is not there to be seen by the camera.
         """
+        # A lock he asked for by voice (modules/soft_lock.py) is not the gesture
+        # daemon's, and must clear even when that daemon is off.
+        from modules import soft_lock
+        if soft_lock.release():
+            return "Desk unlocked, Sir."
         try:
             # WP-3.2: whichever backend is live (in-thread daemon, or the P2 proxy).
             from gesture_daemon import active_daemon

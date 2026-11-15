@@ -174,6 +174,40 @@ def test_stop_mode_grammar():
         check("bad mode rejected", True)
 
 
+def test_stop_mode_cooccurrence():
+    """barge_in D5: in stop mode a name word and a stop word co-occurring in the
+    rolling utterance are reported as 'jarvis <stop>', and a bare stop word no
+    longer resets the recogniser (that reset is what threw his 'jarvis' away)."""
+    stop = ["jarvis stop", "jarvis enough", "hey jarvis", "jarvis", "stop", "quiet", "enough"]
+    script = [("p", "enough"), ("p", "enough"),                      # speaker bleed, stable
+              ("p", "enough jarvis"), ("p", "enough jarvis"),        # he starts: "jarvis"
+              ("p", "enough jarvis enough stop"), ("p", "enough jarvis enough stop")]
+    sp, hub, recs, ev = make({"stop": script}, stop_phrases=stop, refractory_s=1.5)
+    got = []
+    sp.add_listener(lambda p, m, ms: got.append(p))
+    sp.set_mode("stop")
+    sp.process([LOUD] * 2)
+    check("the bare word is still reported", got == ["enough"], str(got))
+    check("...but the recogniser is NOT reset for it", recs["stop"].resets == 0, str(recs["stop"].resets))
+    sp.process([LOUD] * 4)
+    check("'jarvis <bleed> stop' in the rolling partial fires an addressed stop, inside "
+          "the bare word's refractory window", got[-1] in ("jarvis enough", "jarvis stop"), str(got))
+    check("the addressed hit resets the recogniser", recs["stop"].resets == 1, str(recs["stop"].resets))
+
+    sp, hub, recs, ev = make({"stop": [("p", "enough")] * 6}, stop_phrases=stop, refractory_s=0.0)
+    got = []
+    sp.add_listener(lambda p, m, ms: got.append(p))
+    sp.set_mode("stop")
+    sp.process([LOUD] * 6)
+    check("an unchanged bare partial is reported once, not once per frame", got == ["enough"], str(got))
+
+    sp, hub, recs, ev = make({"wake": [("f", "hey stop")]}, refractory_s=0.0)
+    got = []
+    sp.add_listener(lambda p, m, ms: got.append(p))
+    sp.process([LOUD])
+    check("co-occurrence is a stop-mode rule only", got == [], str(got))
+
+
 def test_admin_phrase_not_in_grammar():
     sp, *_ = make({}, wake_phrases=["wake up", "admin override", "jarvis"])
     check("admin override filtered out of grammar", "admin override" not in sp.phrases("wake"))
@@ -290,7 +324,8 @@ def test_no_blocking_in_async():
 
 if __name__ == "__main__":
     for fn in (test_wake_on_stable_partial, test_final_fires_at_once, test_unk_and_noise_ignored,
-               test_debounce, test_stop_mode_grammar, test_admin_phrase_not_in_grammar,
+               test_debounce, test_stop_mode_grammar, test_stop_mode_cooccurrence,
+               test_admin_phrase_not_in_grammar,
                test_thread_and_untap, test_model_missing, test_wakeword_routing,
                test_flag_and_hub_gating, test_no_blocking_in_async):
         group(fn)

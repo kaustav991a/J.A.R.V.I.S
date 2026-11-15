@@ -226,8 +226,10 @@ def test_cloud_first_puts_the_chain_ahead_of_local():
 
 
 # ── JARVIS_BRAIN_MODE: hybrid routing (modules/brain_mode.py) ────────────────
+# "Light" now means TRIVIAL (brain_mode.trivial_reason): the only turns a 3B
+# local model may answer. Everything else is the cloud's.
 _LIGHT = [{"role": "system", "content": "You are JARVIS."},
-          {"role": "user", "content": "set the volume to 30 percent"}]
+          {"role": "user", "content": "what's the system status"}]
 
 
 def _hybrid(state="warm", mode="hybrid", num_ctx=8192, cold_wait=False):
@@ -263,10 +265,31 @@ def test_hybrid_sends_a_light_turn_local_first():
         check(order[0] == "ollama", f"a light turn leads with ollama, got {order}")
         check(order[1:] == ["gemini", "groq"], f"the cloud chain is still the fallback, got {order}")
         check(not warmed, "a warm model is not re-warmed")
-        for text in ("what's the time in tokyo", "pause the music", "turn the tv off",
-                     "start a 10 minute timer", "how are you today", "open notepad"):
+        for text in ("what time is it", "battery status", "how long is left on the timer",
+                     "Hey Jarvis, status report", "thank you jarvis", "is the timer still running"):
             o = llm_router._route_order("standard", None, _user(text), 600)
-            check(o[0] == "ollama", f"{text!r} is a light turn, got {o}")
+            check(o[0] == "ollama", f"{text!r} is a trivial turn, got {o}")
+    finally:
+        restore()
+
+
+def test_hybrid_sends_conversation_and_knowledge_to_the_cloud():
+    """Desk 2026-11-15: every one of these went to llama3.2:3b as a 'light turn'.
+    It answered the first with a web search for 'hybrid brain jesus', the second
+    with an invented action, and the last by claiming a lock that never happened."""
+    restore, warmed = _hybrid("warm")
+    try:
+        for text in ("You have a hybrid brain, how does it work?",
+                     "can you tell me about Black Hole",
+                     "can you you know lock the screen",
+                     "open the Notepad", "set the volume to 30 percent",
+                     "how are you today", "hello jarvis, what is a neutron star",
+                     "create a HTML file for Nike shoes with animations",
+                     "update the file with 3 + 1"):
+            o = llm_router._route_order("standard", None, _user(text), 600)
+            check(o[0] == "gemini" and o[-1] == "ollama",
+                  f"{text!r} leads with the cloud, local last, got {o}")
+        check(not warmed, "a warm local model is left alone")
     finally:
         restore()
 
@@ -508,6 +531,7 @@ TESTS = [test_empty_200_nonstream_raises, test_whitespace_200_nonstream_raises,
          test_a_llava_model_is_still_local_only,
          test_a_gemini_timeout_does_not_walk_every_key,
          test_hybrid_sends_a_light_turn_local_first,
+         test_hybrid_sends_conversation_and_knowledge_to_the_cloud,
          test_hybrid_escalates_heavy_requests_to_the_cloud,
          test_hybrid_never_sends_a_prompt_that_does_not_fit_locally,
          test_hybrid_falls_back_to_the_cloud_when_ollama_is_offline,

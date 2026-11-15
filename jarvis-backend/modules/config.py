@@ -26,8 +26,12 @@ class Settings(BaseSettings):
     jarvis_kws_wake: str = "wake up,hey jarvis,hello jarvis,jarvis"
     # Only the phrases that name him interrupt speech (barge_in D4). The bare words
     # stay in the grammar as somewhere for the recogniser to put a near-miss.
-    jarvis_kws_stop: str = ("jarvis stop,jarvis cancel,jarvis enough,jarvis quiet,hey jarvis,"
-                            "stop,quiet,enough,silence,cancel")
+    # barge_in D5: the match is token co-occurrence (a name word + a stop word within
+    # two words of each other), so bare "jarvis" is here too - on its own it stops
+    # nothing, but it lets his "jarvis" pair with a "stop" in the next result.
+    jarvis_kws_stop: str = ("jarvis stop,jarvis cancel,jarvis enough,jarvis quiet,jarvis silence,"
+                            "jarvis shut up,hey jarvis,jarvis,"
+                            "stop,quiet,enough,silence,cancel,shut up")
     jarvis_tts_prepad_ms: int = Field(150, ge=0, le=1000)  # wake a sleeping (Bluetooth) speaker before the first word; 0 = off
     jarvis_barge_in: bool = True
     jarvis_aec: bool = True

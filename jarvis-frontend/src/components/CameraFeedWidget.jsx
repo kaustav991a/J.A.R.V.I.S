@@ -60,6 +60,11 @@ export default function CameraFeedWidget() {
 
   const [now, setNow] = useState(() => Date.now());
   const [streamError, setStreamError] = useState(false);
+  // True once the <img> has actually painted a frame of the MJPEG stream. This —
+  // not the arrival of vision events — is what "the camera is live" means: with
+  // JARVIS_GESTURE=0 and JARVIS_AMBIENT_VISION=0 there are no vision events at
+  // all, and the panel used to say CAMERA OFFLINE without ever asking for a frame.
+  const [streamLive, setStreamLive] = useState(false);
   const [nonce, setNonce] = useState(0);
   const retryRef = useRef(null);
 
@@ -79,6 +84,7 @@ export default function CameraFeedWidget() {
 
   const onStreamError = () => {
     setStreamError(true);
+    setStreamLive(false);
     clearTimeout(retryRef.current);
     retryRef.current = setTimeout(() => {
       setStreamError(false);
@@ -94,10 +100,13 @@ export default function CameraFeedWidget() {
   const lastEventAt = Math.max(detectionsAt || 0, presenceAt);
   const lostCamera = !!presence && presence.event === "lost_camera" && presenceAt >= (detectionsAt || 0);
   const stale = lastEventAt === 0 || now - lastEventAt > OFFLINE_AFTER_MS;
-  const cameraOffline = lostCamera || stale;
-  const intruder = !cameraOffline && !!presence && presence.event === "unknown";
-  const showStream = !streamError && !cameraOffline;
-  const offline = cameraOffline;
+  // The stream is ALWAYS requested: asking is what starts the backend's on-demand
+  // camera owner (modules/camera_owner.py) when no vision daemon is running. The
+  // panel is offline only when no frame is on screen.
+  const eventsOffline = lostCamera || stale;
+  const showStream = !streamError;
+  const offline = !streamLive;
+  const intruder = !offline && !eventsOffline && !!presence && presence.event === "unknown";
 
   const persons = detections.filter((d) => d && d.label === "person").length;
   const objects = detections.length - persons;
@@ -111,7 +120,10 @@ export default function CameraFeedWidget() {
             src={streamUrl}
             alt="optical feed"
             onError={onStreamError}
-            onLoad={() => setStreamError(false)}
+            onLoad={() => {
+              setStreamError(false);
+              setStreamLive(true);
+            }}
           />
         )}
 
@@ -164,11 +176,13 @@ export default function CameraFeedWidget() {
         {offline && (
           <div className="cam-signal-lost" role="status">
             <span className="cam-lost-glyph">⚠</span>
-            <span>CAMERA OFFLINE</span>
+            <span>{streamError ? "CAMERA OFFLINE" : "CONNECTING"}</span>
             <span className="cam-lost-sub">
               {lostCamera
-                ? "camera lost — check the camera or phone camera app"
-                : "no vision events for 20 s — feed resumes when the camera reports again"}
+                ? "camera lost — check the camera is plugged in"
+                : streamError
+                ? "no camera available — retrying; check the USB webcam is plugged in and free"
+                : "connecting to the camera…"}
             </span>
           </div>
         )}
@@ -188,7 +202,7 @@ export default function CameraFeedWidget() {
         <span>OBJECTS: <b>{objects}</b></span>
         <span>TRACKING: <b>{persons}</b></span>
         <span className={offline ? "cam-stat-off" : "cam-stat-on"}>
-          {offline ? "● OFFLINE" : "● ONLINE"}
+          {!offline ? "● ONLINE" : streamError ? "● OFFLINE" : "● CONNECTING"}
         </span>
       </div>
     </div>

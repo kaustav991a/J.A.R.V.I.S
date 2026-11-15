@@ -261,6 +261,78 @@ async def test_reference_rule():
           all(p in stop_grammar for p in ("stop", "enough", "cancel", "quiet")))
 
 
+async def test_token_cooccurrence():
+    """D5. Desk 2026-11-15 03:16: 167 bare stop-word hits against 3 clean
+    'jarvis stop'. A speaker syllable landed between his 'jarvis' and his 'stop',
+    so the contiguous phrase never formed. Name + stop word, within two words of
+    each other, either order, is a stop."""
+    from modules.barge_in import addressed_stop
+
+    for said, want in (
+            ("jarvis stop", "jarvis stop"),
+            ("jarvis enough stop", "jarvis enough"),           # nearest stop word wins
+            ("jarvis [unk] stop", "jarvis stop"),              # one bleed word
+            ("jarvis [unk] [unk] stop", "jarvis stop"),        # two bleed words
+            ("hey stop", "jarvis stop"),
+            ("hey [unk] cancel", "jarvis cancel"),
+            ("stop stop jarvis", "jarvis stop"),               # what cloud STT heard at 03:33
+            ("jarvis shut up", "jarvis shut"),
+            ("quiet jarvis", "jarvis quiet"),
+            ("silence [unk] [unk] [unk] jarvis [unk] stop", "jarvis stop")):
+        check(f"co-occurrence: {said!r} -> {want!r}", addressed_stop(said.split()) == want,
+              str(addressed_stop(said.split())))
+    for said in ("stop", "enough", "jarvis", "hey jarvis", "hey", "",
+                 "jarvis [unk] [unk] [unk] stop",               # three bleed words: too far
+                 "jarvis a b c d e f g h stop"):                # outside the rolling tail
+        check(f"co-occurrence: {said!r} is not a stop", addressed_stop(said.split()) is None,
+              str(addressed_stop(said.split())))
+
+    for phrase in ("jarvis enough stop", "hey stop", "stop stop jarvis", "jarvis [unk] [unk] cancel"):
+        r = Rig(has_ref=True)
+        await r.speak("The forecast is clear.")
+        await r.pub(Ev.VOICE_WAKE, {"phrase": phrase, "mode": "stop"})
+        check(f"'{phrase}' interrupts him (bleed between the words)",
+              r.stops == ["voice"] and len(r.interrupted) == 1, str(r.stops))
+        await r.close()
+
+    # Split across two recogniser results inside the rolling window.
+    r = Rig(has_ref=True)
+    await r.speak("The forecast is clear.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis", "mode": "stop"})
+    check("'jarvis' alone still stops nothing", r.stops == [])
+    r.clock.t += 1.0
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "enough", "mode": "stop"})
+    check("'jarvis' ... then a stop word 1 s later interrupts", r.stops == ["voice"], str(r.stops))
+    await r.close()
+
+    r = Rig(has_ref=True)
+    await r.speak("The forecast is clear.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
+    r.clock.t += 0.8
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis", "mode": "stop"})
+    check("a stop word ... then 'jarvis' 0.8 s later interrupts too", r.stops == ["voice"], str(r.stops))
+    await r.close()
+
+    r = Rig(has_ref=True)
+    await r.speak("The forecast is clear.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis", "mode": "stop"})
+    r.clock.t += 6.0
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
+    check("a 'jarvis' from 6 s ago does not pair with a stop word now", r.stops == [], str(r.stops))
+    for bare in ("enough", "silence", "stop", "quiet", "enough"):
+        r.clock.t += 0.4
+        await r.pub(Ev.VOICE_WAKE, {"phrase": bare, "mode": "stop"})
+    check("a run of bare stop words (speaker bleed) never pairs with itself", r.stops == [], str(r.stops))
+    await r.close()
+
+    # D3 on tokens: his own sentence holding both words is his own echo.
+    r = Rig(has_ref=True)
+    await r.speak("Say jarvis and then stop if you want me quiet.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis enough stop", "mode": "stop"})
+    check("a pairing his own sentence contains does not interrupt him", r.stops == [], str(r.stops))
+    await r.close()
+
+
 async def test_grammar_swap():
     r = Rig()
     check("idle: no mode change yet", r.spotter.modes == [])
@@ -417,7 +489,7 @@ def test_deafen_guards():
 
 if __name__ == "__main__":
     for g in (test_sources, test_noop_without_speech, test_self_echo, test_reference_rule,
-              test_grammar_swap, test_preroll, test_deafen_guards):
+              test_token_cooccurrence, test_grammar_swap, test_preroll, test_deafen_guards):
         group(g)
     print(f"{passed}/{total} passed.")
     sys.exit(0 if passed == total else 1)

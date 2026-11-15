@@ -245,34 +245,107 @@ class HumanGUIAgent:
             print(f"[HUMAN GUI AGENT] Focus Assertion Failed for '{title_regex}' (pid={pid}): {e}")
             return False
 
+    def force_foreground(self, hwnd: int) -> bool:
+        """Bring `hwnd` in front of everything, including the maximised HUD.
+
+        A bare SetForegroundWindow is not enough from here, and on the desk
+        (2026-11-15) it was not: Windows only lets the process that owns the
+        foreground hand it over, and this backend never owns it - the HUD does.
+        The call "succeeds", the taskbar button flashes, and Notepad stays
+        behind the HUD. So, in order of how little they disturb:
+
+          1. attach this thread's input to the foreground window's thread, which
+             makes Windows treat the request as coming from the foreground app;
+          2. hop the window through TOPMOST and back, which raises it in z-order
+             even when focus is still refused;
+          3. tap ALT, which unlocks SetForegroundWindow outright. Last, because
+             ALT is visible to the focused app (it reveals a hidden menu bar).
+        """
+        import ctypes
+
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        try:
+            if not user32.IsWindow(hwnd):
+                return False
+            user32.ShowWindow(hwnd, win32con.SW_RESTORE if user32.IsIconic(hwnd)
+                              else win32con.SW_SHOW)
+            if user32.GetForegroundWindow() == hwnd:
+                return True
+
+            def _attached_set() -> None:
+                me = kernel32.GetCurrentThreadId()
+                others = {user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None),
+                          user32.GetWindowThreadProcessId(hwnd, None)} - {0, me}
+                joined = [t for t in others if user32.AttachThreadInput(me, t, True)]
+                try:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+                finally:
+                    for t in joined:
+                        user32.AttachThreadInput(me, t, False)
+
+            _attached_set()
+            if user32.GetForegroundWindow() != hwnd:
+                flags = 0x0001 | 0x0002 | 0x0040      # NOSIZE | NOMOVE | SHOWWINDOW
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, flags)   # HWND_TOPMOST
+                user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, flags)   # HWND_NOTOPMOST
+                _attached_set()
+            if user32.GetForegroundWindow() != hwnd:
+                user32.keybd_event(0x12, 0, 0, 0)      # ALT down
+                user32.keybd_event(0x12, 0, 2, 0)      # ALT up
+                _attached_set()
+            time.sleep(0.1)
+            return user32.GetForegroundWindow() == hwnd
+        except Exception as e:  # noqa: BLE001
+            print(f"[HUMAN GUI AGENT] force_foreground failed ({hwnd}): {e}")
+            return False
+
+    #: how long a freshly launched app is given to show a window. Windows 11
+    #: Notepad is a packaged app: notepad.exe hands off to another process and
+    #: its window appeared well after the old fixed 1.0 s wait.
+    POST_LAUNCH_WAIT_S = 6.0
+
     def post_launch_focus(self, app_name: str, pid: int = None) -> dict:
         """
         Called immediately after launching a new application.
 
-        Strategy:
-          1. Wait 1.0 s for the window to render.
-          2. Try PID-precise focus first (always picks the NEW window we just spawned).
-          3. Fall back to title-only match if PID lookup fails.
-          4. Last resort: a center-screen pyautogui click.
+        Polls up to POST_LAUNCH_WAIT_S for the app's window (PID-precise first -
+        that is the NEW window - then by title), then brings it in front of the
+        HUD with `force_foreground`.
+
+        There is no "click the screen centre" last resort any more. With the HUD
+        maximised that click landed ON the HUD, focused nothing, and could press
+        whatever widget happened to be in the middle of the screen.
+
         Returns metadata dict: {"focused": bool, "hwnd": int|None, "pid": int|None, "title": str}
         """
-        time.sleep(1.0)
         print(f"[HUMAN GUI AGENT] Asserting post-launch focus for '{app_name}' (pid={pid})")
+        title_regex = re.escape(str(app_name or "").strip())
+        hwnd = None
+        deadline = time.time() + self.POST_LAUNCH_WAIT_S
+        time.sleep(0.4)
+        while True:
+            found = (self._find_matching_windows(title_regex, pid=pid) if pid else []) \
+                or self._find_matching_windows(title_regex)
+            if found:
+                hwnd = found[0]                 # EnumWindows is z-ordered: newest first
+                break
+            if time.time() >= deadline:
+                break
+            time.sleep(0.25)
 
-        focused = self.assert_window_focus(app_name, pid=pid) if pid else False
-        if not focused:
-            focused = self.assert_window_focus(app_name)
+        focused = self.force_foreground(hwnd) if hwnd else False
+        if not hwnd:
+            print(f"[HUMAN GUI AGENT] Could not locate a '{app_name}' window within "
+                  f"{self.POST_LAUNCH_WAIT_S:.0f}s; nothing was focused.")
+        elif not focused:
+            print(f"[HUMAN GUI AGENT] '{app_name}' window found (hwnd={hwnd}) but Windows "
+                  f"refused to bring it to the foreground.")
 
-        if not focused:
-            print(f"[HUMAN GUI AGENT] Could not locate '{app_name}' window. Clicking screen center as last resort.")
-            try:
-                sw, sh = pyautogui.size()
-                pyautogui.click(sw // 2, sh // 2)
-                time.sleep(0.2)
-            except Exception as e:
-                print(f"[HUMAN GUI AGENT] Center-screen fallback click failed: {e}")
-
-        resolved = self.resolve_window(app_name, pid=pid) or self.resolve_window(app_name)
+        resolved = self._window_meta(hwnd) if hwnd else None
         if resolved:
             print(
                 f"[HUMAN GUI AGENT] Post-launch window resolved: "

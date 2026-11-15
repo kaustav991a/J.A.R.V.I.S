@@ -745,7 +745,12 @@ def _sanitize_for_speech(atype: str, result: str) -> str | None:
         if "muted" in r:    return "Muted, Sir."
         if "volume" in r and "increased" in r: return "Volume up, Sir."
         if "volume" in r and "decreased" in r: return "Volume down, Sir."
-        if "lock" in r:     return "Locking the screen, Sir."
+        # A lock result is spoken AS WRITTEN. This line used to answer any result
+        # containing "lock" with a fixed "Locking the screen" line, and the refusal
+        # "I am not permitted to lock this machine" contains the word "lock":
+        # on 2026-11-15 a refused lock was announced as a lock. The engine's own
+        # sentence says which of the two happened, and how to get back in.
+        if "lock" in r:     return result.strip()
         if "next" in r:     return "Next track, Sir."
         if "prev" in r or "previous" in r: return "Previous track, Sir."
         if "toggled" in r or "play" in r or "pause" in r: return "Media playback toggled, Sir."
@@ -1913,8 +1918,18 @@ async def camera_stream_endpoint(request: Request, fps: float | None = None):
     if not camera_stream.is_local_client(client_host):
         print(f"[API] camera stream refused for non-loopback client {client_host}")
         raise HTTPException(status_code=403, detail="camera stream is loopback-only")
+    from modules import camera_owner
+
     if not frame_bus.active():
-        raise HTTPException(status_code=503, detail="no camera owner is publishing")
+        # Nobody owns the camera (JARVIS_GESTURE=0 and JARVIS_AMBIENT_VISION=0 is
+        # exactly that). The HUD used to get a 503 here and show CAMERA OFFLINE
+        # for ever. Start the on-demand owner: it opens the SAME source the face
+        # scan uses, publishes to the bus, and lets go when the viewer leaves.
+        # Still one owner - it is only started while the bus is cold.
+        if not await asyncio.to_thread(camera_owner.ensure):
+            raise HTTPException(
+                status_code=503,
+                detail=f"no camera available: {camera_owner.last_error() or 'not publishing'}")
 
     import cv2 as _cv2
 
@@ -1925,8 +1940,11 @@ async def camera_stream_endpoint(request: Request, fps: float | None = None):
 
     # Sync generator on purpose: Starlette iterates it in a threadpool, so the
     # blocking pace-sleep can't stall the event loop.
-    gen = camera_stream.mjpeg_stream(
-        lambda after: frame_bus.latest(after_seq=after), _encode, fps=fps)
+    def _read(after):
+        camera_owner.touch()            # a viewer is watching: keep the owner alive
+        return frame_bus.latest(after_seq=after)
+
+    gen = camera_stream.mjpeg_stream(_read, _encode, fps=fps)
     return StreamingResponse(gen, media_type=camera_stream.CONTENT_TYPE,
                              headers={"Cache-Control": "no-store"})
 

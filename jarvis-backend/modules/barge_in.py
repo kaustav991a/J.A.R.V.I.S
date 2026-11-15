@@ -25,6 +25,18 @@ D4  While he is speaking, a SPOKEN stop must name him: "jarvis stop", "jarvis ca
     The bare words stay IN the grammar on purpose: they give the recogniser somewhere
     to put a near-miss other than "jarvis stop". The open-palm gesture and the HUD
     stop are unaffected and instant.
+D5  "Names him" means token CO-OCCURRENCE, not the contiguous phrase "jarvis stop".
+    D4 as first written demanded the exact phrase, and on the desk the same night
+    (2026-11-15 03:16-03:54) that cost him his interrupt: the log holds 167 bare
+    stop-word hits, most of them out of the Bluetooth speaker, against 3 clean
+    "jarvis stop"/"jarvis cancel" and 5 "hey jarvis". Between
+    his "jarvis" and his "stop" the speaker put a syllable, the grammar turned it
+    into "enough", and the longest-phrase match reported the bare word. So: a name
+    word ("jarvis", "hey") and a stop word within MAX_BLEED_WORDS of each other, in
+    either order, anywhere in the tail of the rolling partial, is a stop. The same
+    pairing is made ACROSS results inside ROLLING_WINDOW_S, because the recogniser
+    may finalise between the two words. A bare stop word alone is still ignored,
+    and D3 still applies: a pairing his own sentence contains is his own echo.
 """
 from __future__ import annotations
 
@@ -48,9 +60,41 @@ def _norm(text: str) -> str:
     return " " + re.sub(r"\W+", " ", (text or "").lower()).strip() + " "
 
 
+#: D5 vocabulary. A name word and a stop word that CO-OCCUR are a stop.
+NAME_WORDS = frozenset({"jarvis", "hey"})
+STOP_WORDS = frozenset({"stop", "cancel", "enough", "quiet", "shut", "silence"})
+#: speaker syllables allowed between the two ("jarvis <bleed> <bleed> stop")
+MAX_BLEED_WORDS = 2
+#: only the tail of a rolling partial counts: a "jarvis" from ten words ago and a
+#: "stop" now are two separate noises, not one sentence
+ROLLING_TOKENS = 8
+#: a name and a stop word split across two recogniser results still pair up
+ROLLING_WINDOW_S = 2.5
+
+
+def addressed_stop(words: "list[str]") -> Optional[str]:
+    """The stop this utterance amounts to, as "jarvis <stop word>", or None.
+
+    Token co-occurrence, not a contiguous phrase (D5): a name word and a stop
+    word anywhere in the last ROLLING_TOKENS words, in either order, with at most
+    MAX_BLEED_WORDS words between them. "jarvis enough stop", "hey [unk] stop"
+    and "stop stop jarvis" all qualify; a lone "stop" and a lone "jarvis" do not.
+    """
+    tail = [w for w in words if w][-ROLLING_TOKENS:]
+    names = [i for i, w in enumerate(tail) if w in NAME_WORDS]
+    stops = [i for i, w in enumerate(tail) if w in STOP_WORDS]
+    best = None
+    for i in names:
+        for j in stops:
+            gap = abs(i - j) - 1
+            if gap <= MAX_BLEED_WORDS and (best is None or gap < best[0]):
+                best = (gap, tail[j])
+    return f"jarvis {best[1]}" if best else None
+
+
 def _is_addressed(words: list) -> bool:
-    """True for a stop phrase that names him: "jarvis <word>" or "hey jarvis"."""
-    return len(words) >= 2 and (words[0] == "jarvis" or words[:2] == ["hey", "jarvis"])
+    """True for a stop that names him: name + stop word co-occurring, or "hey jarvis"."""
+    return addressed_stop(words) is not None or words[:2] == ["hey", "jarvis"]
 
 
 class BargeIn:
@@ -76,6 +120,7 @@ class BargeIn:
         self._utt: Optional[str] = None
         self._interrupted = False
         self._sentences: deque[list] = deque(maxlen=4)      # [norm_text, t_start, t_end|None]
+        self._heard: deque[tuple] = deque(maxlen=12)        # (t, [words]) unaddressed hits, D5
         self._trigger_t = 0.0
         self.triggers = 0
         self.ignored = 0
@@ -118,6 +163,7 @@ class BargeIn:
         self._interrupted = False
         self._utt = (evt.payload or {}).get("utterance_id")
         self._sentences.clear()
+        self._heard.clear()
         self._mode("stop")
 
     def _on_sentence(self, evt: Any) -> None:
@@ -154,20 +200,38 @@ class BargeIn:
         if not self._active:
             return True                      # trigger() will no-op it
         words = _norm(phrase).split()
-        if not _is_addressed(words):
-            # D4: a bare stop word never interrupts him, AEC reference or not.
-            self.ignored += 1
-            _log.info("bare stop word ignored while he is speaking; say 'jarvis stop'",
-                      phrase=phrase)
-            return False
-        needle = " " + " ".join(words) + " "
         now = self._clock()
+        if not _is_addressed(words):
+            # D5: pair it with what was heard in the last ROLLING_WINDOW_S. His
+            # "jarvis" and his "stop" may arrive as two results.
+            while self._heard and now - self._heard[0][0] > ROLLING_WINDOW_S:
+                self._heard.popleft()
+            rolling = [w for _t, ws in self._heard for w in ws] + words
+            self._heard.append((now, words))
+            paired = addressed_stop(rolling)
+            if paired is None:
+                # D4: a bare stop word never interrupts him, AEC reference or not.
+                self.ignored += 1
+                _log.info("bare stop word ignored while he is speaking; say 'jarvis stop'",
+                          phrase=phrase)
+                return False
+            _log.info("stop paired across results", phrase=phrase, heard=" ".join(rolling))
+            words = paired.split()
+        # D3, on tokens: a pairing his own sentence contains is his own echo.
+        heard = set(words)
+        names, stops = heard & NAME_WORDS, heard & STOP_WORDS
         for text, t0, t1 in self._sentences:
             end = now if t1 is None else t1
-            if t0 - ECHO_WINDOW_S <= now <= end + ECHO_WINDOW_S and needle in text:
+            if not (t0 - ECHO_WINDOW_S <= now <= end + ECHO_WINDOW_S):
+                continue
+            his = set(text.split())
+            # a name word AND a stop word of his own ("hey jarvis" has no stop word:
+            # then both of its words)
+            if (names & his and stops & his) if stops else heard <= his:
                 self.ignored += 1
                 _log.info("stop word ignored: his own sentence", phrase=phrase)
                 return False
+        self._heard.clear()
         return True
 
     async def trigger(self, reason: str) -> bool:
