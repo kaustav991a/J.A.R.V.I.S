@@ -178,6 +178,13 @@ class _BusFrames:
         self._poll_s = poll_s
 
     def read(self):
+        # If the frames come from the HUD's on-demand owner, this scan is a
+        # viewer too: keep that owner from idling out mid-scan.
+        try:
+            from modules import camera_owner
+            camera_owner.touch()
+        except Exception:  # noqa: BLE001
+            pass
         got = self._bus.latest(after_seq=self._seq)
         if got is None:
             # no NEW frame yet (or the owner went away). Sleep briefly so the
@@ -282,20 +289,41 @@ def scan_for_faces(timeout=10, on_phase=None):
     # dropped gesture control precisely when the owner walked up. Only when no
     # owner is publishing (daemon off, JARVIS_GESTURE=0, camera still coming up)
     # do we open our own.
-    from modules import frame_bus
+    from modules import camera_owner, frame_bus
 
-    if frame_bus.active():
-        provider = _BusFrames()
-        print(f"[VISION] camera source: {frame_bus.source()} (shared with gesture daemon)")
-    else:
-        sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM"))
-        try:
-            cap, chosen = open_first_available(sources, probe_timeout=1.5)
-        except CameraError as e:
-            print(f"[VISION] Camera unreachable, skipping facial scan. [{e.kind}] {e}")
+    # ONE opener at a time. Desk 2026-11-15 12:19: the HUD's face-auth overlay
+    # asked for the live feed at the same instant this scan started, the HUD's
+    # on-demand owner and this scan both opened index 0, and BOTH were told
+    # "no device present" - a USB webcam serves one open at a time. The scan was
+    # skipped and he had to sign in by voice. Whoever takes OPEN_LOCK second
+    # finds the bus live and reads it instead.
+    provider = None
+    with camera_owner.OPEN_LOCK:
+        if frame_bus.active():
+            provider = _BusFrames()
+            print(f"[VISION] camera source: {frame_bus.source()} (shared)")
+        else:
+            sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM"))
+            try:
+                cap, chosen = open_first_available(sources, probe_timeout=1.5)
+                provider = _CapFrames(cap, source=str(chosen))
+                # publish one frame BEFORE letting go of the lock, so the next
+                # opener sees an owner rather than an empty bus
+                provider.read()
+                print(f"[VISION] camera source: {chosen}")
+            except CameraError as e:
+                _open_error = e
+    if provider is None:
+        # Our open failed. If someone else got the device, their frames will do.
+        _deadline = time.time() + 3.0
+        while time.time() < _deadline and not frame_bus.active():
+            time.sleep(0.05)
+        if not frame_bus.active():
+            print(f"[VISION] Camera unreachable, skipping facial scan. "
+                  f"[{_open_error.kind}] {_open_error}")
             return None
-        provider = _CapFrames(cap, source=str(chosen))
-        print(f"[VISION] camera source: {chosen}")
+        provider = _BusFrames()
+        print(f"[VISION] camera source: {frame_bus.source()} (shared)")
 
     start_time = time.time()
     detected_name = None

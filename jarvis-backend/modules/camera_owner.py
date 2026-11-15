@@ -41,6 +41,11 @@ IDLE_RELEASE_S = 8.0
 MAX_READ_FAILURES = 30
 TARGET_FPS = 15.0
 
+#: Held by ANYONE while they open the camera (this owner, vision.scan_for_faces).
+#: A USB webcam serves one open at a time: two simultaneous opens both fail with
+#: "no device present", which is how the 12:19 face scan was lost.
+OPEN_LOCK = threading.Lock()
+
 _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
 _stop = threading.Event()
@@ -75,14 +80,24 @@ def _run(open_fn: Callable[[], Any], clock: Callable[[], float],
     global _owning, _last_error, _thread
     cap = None
     try:
-        try:
-            cap, source = open_fn()
-        except Exception as exc:  # noqa: BLE001 -- CameraError, cv2 faults
-            _last_error = f"{type(exc).__name__}: {exc}"
+        with OPEN_LOCK:
+            if frame_bus.active():
+                return                  # someone opened it while we waited: read theirs
+            try:
+                cap, source = open_fn()
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    # publish before releasing the lock: the next opener must
+                    # find an owner, not an empty bus
+                    frame_bus.publish(frame, source=str(source))
+                    ready.set()
+                _last_error = None
+                _owning = True
+            except Exception as exc:  # noqa: BLE001 -- CameraError, cv2 faults
+                _last_error = f"{type(exc).__name__}: {exc}"
+        if not _owning:
             print(f"[CAMERA] HUD feed: no camera could be opened ({_last_error}).", flush=True)
             return
-        _last_error = None
-        _owning = True
         print(f"[CAMERA] HUD feed owner started on source {source} "
               f"(shared via frame_bus; released {IDLE_RELEASE_S:.0f}s after the last viewer).",
               flush=True)
