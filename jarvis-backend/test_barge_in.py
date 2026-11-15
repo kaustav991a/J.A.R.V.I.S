@@ -99,9 +99,10 @@ class Rig:
         self.bus.publish(make_event(ev, Source.VOICE, payload))
         await self.drain()
 
-    async def speak(self, *sentences):
+    async def speak(self, *sentences, tail=2.0):
         self.utt_live = True
         await self.pub(Ev.SPEECH_START, {"utterance_id": "u1"})
+        self.clock.t += tail            # scenarios interrupt him mid-speech, not in the wake tail
         for i, s in enumerate(sentences):
             await self.pub(Ev.SPEECH_SENTENCE, {"utterance_id": "u1", "text": s, "index": i})
 
@@ -242,13 +243,19 @@ async def test_reference_rule():
     # Desk 2026-11-15: the wake phrase that summoned him cut off his "Yes, sir?"
     # after 3 characters, because its tail was still in the recogniser.
     r = Rig(has_ref=True)
-    await r.speak("Yes, sir?")
+    await r.speak("Yes, sir?", tail=0.0)
     r.clock.t += 0.3
     await r.pub(Ev.VOICE_WAKE, {"phrase": "hey jarvis", "mode": "stop"})
     check("'hey jarvis' in the first moment of an utterance is the wake tail, not a stop",
           r.stops == [], str(r.stops))
     await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis stop", "mode": "stop"})
-    check("...but 'jarvis stop' is honoured immediately", r.stops == ["voice"], str(r.stops))
+    check("...nor is 'jarvis stop' there: the name is the summons, the stop is bleed",
+          r.stops == [], str(r.stops))
+    r.clock.t += 1.5
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "enough", "mode": "stop"})
+    check("...and nothing heard in the tail is kept for pairing", r.stops == [], str(r.stops))
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis stop", "mode": "stop"})
+    check("...but once the tail has passed, 'jarvis stop' is honoured", r.stops == ["voice"], str(r.stops))
     await r.close()
 
     r = Rig(has_ref=True)

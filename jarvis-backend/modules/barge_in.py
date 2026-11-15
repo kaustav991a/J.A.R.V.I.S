@@ -205,15 +205,17 @@ class BargeIn:
             return True                      # trigger() will no-op it
         words = _norm(phrase).split()
         now = self._clock()
-        if (words[:2] == ["hey", "jarvis"] and not (set(words) & STOP_WORDS)
-                and now - self._start_t < WAKE_TAIL_S):
-            # The wake phrase that summoned him is still in the recogniser when
-            # his "Yes, sir?" begins. Desk 2026-11-15 (03:42 and 12:5x): "hey
-            # jarvis" in stop mode cut that acknowledgement off after 3-4
-            # characters. A bare "hey jarvis" in the first moment of an utterance
-            # is the tail of the summons, not an interruption.
+        if now - self._start_t < WAKE_TAIL_S:
+            # The words that summoned him are still in the recogniser when he
+            # begins to answer, so in this first moment a NAME word proves
+            # nothing: it is the summons. Desk 2026-11-15: "hey jarvis" cut his
+            # "Yes, sir?" off after 3 characters (03:42, 12:5x), and at 13:0x the
+            # same tail paired with a speaker-bleed "enough"/"stop" into a full
+            # "jarvis stop" after 7. Nothing spoken is a stop until the tail has
+            # passed, and nothing heard in it is kept for pairing. The gesture and
+            # the HUD stop are not voice and are unaffected.
             self.ignored += 1
-            _log.info("'hey jarvis' ignored: the tail of the wake phrase", phrase=phrase)
+            _log.info("stop ignored: inside the wake-phrase tail", phrase=phrase)
             return False
         if not _is_addressed(words):
             # D5: pair it with what was heard in the last ROLLING_WINDOW_S. His
