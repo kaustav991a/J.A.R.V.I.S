@@ -126,10 +126,52 @@ def explicit_lock(user_text: str) -> bool:
     return bool(_LOCK_CMD_RE.search(text)) and not _LOCK_NEGATE_RE.search(text)
 
 
+# The way OUT is decided here too. Live, 2026-11-15 13:05: he locked the desk by
+# voice, the spoken exit instructions were cut off by a barge-in after "say
+# 'unlock the desk'", and he said "unlock the screen". That went to a model,
+# which answered "Unlock not available via command, Sir" - with the overlay up
+# and him behind it. A lock with a deterministic way in and a negotiated way out
+# is the 2026-08-30 incident again. Any wording of "unlock <the thing>" clears
+# it, and while a voice lock is actually up, the word "unlock" alone is enough.
+_UNLOCK_CMD_RE = re.compile(
+    r"\bun ?lock(?: the| my| this| that)?(?: (?:screen|pc|computer|workstation|system|desk|"
+    r"display|machine|laptop|it|everything|yourself))?\b")
+_UNLOCK_TARGETED_RE = re.compile(
+    r"\bun ?lock(?: the| my| this| that)? (?:screen|pc|computer|workstation|system|desk|"
+    r"display|machine|laptop|it|everything)\b")
+_UNLOCK_NEGATE_RE = re.compile(r"\b(?:don'?t|do not|never|why|how|when|did|does|is|are|was|were)\b")
+
+
+def _voice_lock_up() -> bool:
+    try:
+        from modules import soft_lock
+        return soft_lock.is_up()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def explicit_unlock(user_text: str, *, locked: "bool | None" = None) -> bool:
+    """True when the utterance is an instruction to unlock the desk."""
+    text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or len(text) > _LOCK_MAX_CHARS:
+        return False
+    locked = _voice_lock_up() if locked is None else locked
+    if locked:
+        # behind the overlay there is nothing else "unlock" could mean, and a
+        # question about it ("how do I unlock") wants the same answer
+        return bool(_UNLOCK_CMD_RE.search(text)) and not re.search(r"\b(?:don'?t|do not|never)\b", text)
+    return bool(_UNLOCK_TARGETED_RE.search(text)) and not _UNLOCK_NEGATE_RE.search(text)
+
+
 def match(user_text: str):
     """Return a fast-path directive dict, or None to defer to the brain."""
     if not user_text:
         return None
+    if explicit_unlock(user_text):
+        # "keep": clear the lock and leave any auto-lock setting as he had it
+        return {"action": {"action_type": "unlock_desk", "target": "keep"},
+                "say": "Unlocking, Sir."}
     if explicit_lock(user_text):
         return {"action": {"action_type": "os_control", "target": "lock_screen"},
                 "say": "Locking down, Sir."}

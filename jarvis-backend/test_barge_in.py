@@ -330,7 +330,8 @@ async def test_token_cooccurrence():
     await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
     r.clock.t += 0.8
     await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis", "mode": "stop"})
-    check("a stop word ... then 'jarvis' 0.8 s later interrupts too", r.stops == ["voice"], str(r.stops))
+    check("a stop word ... THEN 'jarvis' is not a stop across results: that order is bleed "
+          "(live: 'silence' + 'jarvis' cut off the lock's exit instructions)", r.stops == [], str(r.stops))
     await r.close()
 
     r = Rig(has_ref=True)

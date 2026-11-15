@@ -69,6 +69,27 @@ def t_explicit_lock_is_recognised_however_it_is_padded():
         check(f"{said!r} is NOT a lock command", not fast_path.explicit_lock(said))
 
 
+def t_unlock_is_deterministic_too():
+    """Live 13:05: locked by voice, said 'unlock the screen', was told
+    'Unlock not available via command' from behind the overlay."""
+    want = {"action_type": "unlock_desk", "target": "keep"}
+    for said in ("unlock the screen", "ok and unlock the screen", "unlock the desk",
+                 "unlock my pc", "Jarvis unlock it", "please unlock the computer"):
+        fp = fast_path.match(said)
+        check(f"{said!r} is an unlock command", bool(fp) and fp.get("action") == want, str(fp))
+    for said in ("unlock", "jarvis unlock", "how do I unlock", "unlock please"):
+        check(f"behind the overlay, {said!r} unlocks", fast_path.explicit_unlock(said, locked=True))
+    check("...but a bare 'unlock' with nothing locked is left to the brain",
+          not fast_path.explicit_unlock("unlock", locked=False))
+    for said in ("don't unlock the screen", "how do I unlock the screen", "is the desk unlocked",
+                 "unlock my phone", "lock the screen"):
+        check(f"{said!r} is NOT an unlock command", not fast_path.explicit_unlock(said, locked=False))
+    check("'don't unlock' is refused even behind the overlay",
+          not fast_path.explicit_unlock("don't unlock", locked=True))
+    for said in ("unlock the screen", "unlock the desk"):
+        check(f"{said!r} never reads as a LOCK", not fast_path.explicit_lock(said))
+
+
 def t_auto_lock_flag_does_not_gate_an_explicit_lock():
     restore = with_env(JARVIS_AUTO_LOCK="0", JARVIS_NEVER_LOCK=None, JARVIS_VOICE_LOCK=None)
     try:
@@ -150,7 +171,7 @@ def t_engine_tells_the_truth():
 
 if __name__ == "__main__":
     print("voice lock harness")
-    for fn in (t_explicit_lock_is_recognised_however_it_is_padded,
+    for fn in (t_explicit_lock_is_recognised_however_it_is_padded, t_unlock_is_deterministic_too,
                t_auto_lock_flag_does_not_gate_an_explicit_lock,
                t_never_lock_interlock_holds_unless_he_opts_in,
                t_overlay_lifecycle, t_engine_tells_the_truth):

@@ -74,13 +74,18 @@ ROLLING_WINDOW_S = 2.5
 WAKE_TAIL_S = 1.2
 
 
-def addressed_stop(words: "list[str]") -> Optional[str]:
+def addressed_stop(words: "list[str]", *, name_first: bool = False) -> Optional[str]:
     """The stop this utterance amounts to, as "jarvis <stop word>", or None.
 
     Token co-occurrence, not a contiguous phrase (D5): a name word and a stop
     word anywhere in the last ROLLING_TOKENS words, in either order, with at most
     MAX_BLEED_WORDS words between them. "jarvis enough stop", "hey [unk] stop"
     and "stop stop jarvis" all qualify; a lone "stop" and a lone "jarvis" do not.
+
+    `name_first` demands the order he actually speaks it in - name, then stop.
+    It is used when the two words come from DIFFERENT recogniser results: live
+    (2026-11-15 13:05) a bleed "silence" followed by a bleed "jarvis" paired
+    into a stop and cut off the instructions for leaving a lock.
     """
     tail = [w for w in words if w][-ROLLING_TOKENS:]
     names = [i for i, w in enumerate(tail) if w in NAME_WORDS]
@@ -88,6 +93,8 @@ def addressed_stop(words: "list[str]") -> Optional[str]:
     best = None
     for i in names:
         for j in stops:
+            if name_first and j < i:
+                continue
             gap = abs(i - j) - 1
             if gap <= MAX_BLEED_WORDS and (best is None or gap < best[0]):
                 best = (gap, tail[j])
@@ -224,7 +231,7 @@ class BargeIn:
                 self._heard.popleft()
             rolling = [w for _t, ws in self._heard for w in ws] + words
             self._heard.append((now, words))
-            paired = addressed_stop(rolling)
+            paired = addressed_stop(rolling, name_first=True)
             if paired is None:
                 # D4: a bare stop word never interrupts him, AEC reference or not.
                 self.ignored += 1
