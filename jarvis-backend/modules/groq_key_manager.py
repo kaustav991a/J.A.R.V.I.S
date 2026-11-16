@@ -131,7 +131,7 @@ def groq_model() -> str:
 # declares. Note its known defect: qwen streams a `<think>` block INSIDE content,
 # which is why every consumer of a Groq vision result must put it through
 # `reasoning_guard.strip_reasoning` before treating it as data.
-DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.6-27b"
+DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b"  # 2026-11-16: 3.6 withdrawn (404), 3.8 live, 1.3 s on an image
 
 
 def groq_vision_model() -> str:

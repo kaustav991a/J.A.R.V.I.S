@@ -78,6 +78,7 @@ _REF_EXT_WORDS = r"(?:md|markdown|txt|json|ya?ml|csv|rst|html?|scss|css|js|ts|py
 #: "SOP_HTML_SCSS_JS" / "style-guide.md": a name with an underscore, or an explicit extension
 _NAMELIKE = re.compile(
     r"(?<![\w.])([A-Za-z0-9]+(?:[_-][A-Za-z0-9]+)+(?:\.[A-Za-z0-9]{1,5})?|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,5})(?![\w])")
+_DOC_EXTS = frozenset({"md", "markdown", "txt", "json", "yaml", "yml", "csv", "rst"})
 _TRAILING_EXT = re.compile(r"\s*(" + _REF_EXT_WORDS + r")\b", re.IGNORECASE)
 
 
@@ -98,12 +99,22 @@ def names_in(text: str, limit: int = 4) -> "list[str]":
     for m in _NAMELIKE.finditer(t):
         name = m.group(1)
         if "." not in name:
-            tail = _TRAILING_EXT.match(t, m.end())
-            if tail:
-                ext = tail.group(1).lower()
-                name = f"{name}.{'md' if ext == 'markdown' else ext}"
-            elif "_" not in name:
+            # Words after the name that are file-type words belong to it: the
+            # transcriber dropped the underscores ("SOP_HTML CSS JS MD", heard live
+            # 2026-11-16). The last one is the extension when it is a document type.
+            words, pos = [], m.end()
+            while True:
+                tail = _TRAILING_EXT.match(t, pos)
+                if not tail or len(words) >= 6:
+                    break
+                words.append(tail.group(1).lower())
+                pos = tail.end()
+            ext = words.pop() if words and words[-1] in _DOC_EXTS else None
+            if not words and ext is None and "_" not in name:
                 continue                  # "up-to-date": a hyphenated word, not a file
+            name += "".join(f"_{w}" for w in words)
+            if ext:
+                name += f".{'md' if ext == 'markdown' else ext}"
         elif name.count(".") == 1 and name.split(".")[0].replace("-", "").replace("_", "").isdigit():
             continue                      # "3.5", "v2.0"
         if name.lower() not in (n.lower() for n in out):
@@ -113,8 +124,12 @@ def names_in(text: str, limit: int = 4) -> "list[str]":
     return out
 
 
-def find(raw: str, roots: Iterable[Path]) -> Optional[Path]:
-    """The one existing file that `raw` most plausibly names, or None."""
+def find(raw: str, roots: Iterable[Path], min_score: float = MIN_SCORE) -> Optional[Path]:
+    """The one existing file that `raw` most plausibly names, or None.
+
+    `min_score` is lowered only by callers that read a document into a prompt
+    (code_writer / brain): a wrong read there costs a paragraph of context, where
+    a wrong read for `workspace_read` is a wrong answer."""
     name = re.split(r"[\\/]+", str(raw or "").strip())[-1]
     name = _NOISE_EXT.sub("", name)
     heard_full, heard_stem = _key(name), _key(os.path.splitext(name)[0])
@@ -131,7 +146,7 @@ def find(raw: str, roots: Iterable[Path]) -> Optional[Path]:
                 continue
             p = Path(entry.path)
             s = max(_score(heard_full, p), _score(heard_stem, p))
-            if s >= MIN_SCORE:
+            if s >= min_score:
                 scored.append((s, p))
     if not scored:
         return None

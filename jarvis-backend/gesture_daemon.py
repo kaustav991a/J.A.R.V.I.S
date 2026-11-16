@@ -263,6 +263,9 @@ class GestureDaemon:
     # much stronger evidence than one failed resolve now". So control stays twitchy
     # and the accusation gets patient.
     ALERT_OWNER_GRACE_S = float(os.getenv("JARVIS_ALERT_OWNER_GRACE_S", "90"))
+    CURSOR_EMA_ALPHA = 0.35  # reticle position smoothing (lower = steadier, laggier)
+    CURSOR_GRACE_S = 0.30    # hold the last reticle through a detector dropout
+    PINCH_FRAMES = 2         # frames a pinch change must persist before it shows
     DENY_TOAST_S = 8.0       # min gap between UNAUTHORIZED HUD toasts
     HUD_HEARTBEAT_S = 2.0    # re-send gesture_state even if unchanged, so the HUD can
                              # tell "state is stable" apart from "daemon is dead" (silence)
@@ -336,9 +339,58 @@ class GestureDaemon:
         self.practice_mode = False          # show the reticle without engaging control
         self._last_cursor_t = -1e9
         self._target_cache: tuple[float, str] = (-1e9, "os")
+        # Desk 2026-11-16: the cursor was live on the HUD before "wake up" and an
+        # open palm cut speech while nobody was talking. Two probes, both optional:
+        #   awake_probe    -> True once STAGE 0 login is done (main.py wires it to
+        #                     is_system_online). None = no gate (harnesses, P2).
+        #   speaking_probe -> True while JARVIS is talking. None = speaker.py's flag
+        #                     in thread mode; always True in P2 (barge_in, which
+        #                     lives in P1, is the real gate there).
+        # "gestures on" by voice is a manual override of the login gate.
+        self.awake_probe: Callable[[], bool] | None = None
+        self.speaking_probe: Callable[[], bool] | None = None
+        self._manual_on = False
+        # reticle smoothing state (see _publish_cursor)
+        self._cur_ema: tuple[float, float] | None = None
+        self._cur_seen_t = -1e9
+        self._cur_last_p: dict | None = None
+        self._pinch_on = False
+        self._pinch_run = 0
 
     def _default_emit(self, evt: dict) -> None:
         dispatch_perception_event(evt, self.loop)
+
+    def _desk_awake(self) -> bool:
+        """False while the desk is in STAGE 0 standby (not logged in) and the owner
+        has not said "gestures on". Fails OPEN: a broken probe must not brick control."""
+        if self._manual_on or self.awake_probe is None:
+            return True
+        try:
+            return bool(self.awake_probe())
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _is_speaking(self) -> bool:
+        p = self.speaking_probe
+        if p is not None:
+            try:
+                return bool(p())
+            except Exception:  # noqa: BLE001
+                return True
+        if self.emit != self._default_emit:
+            return True                      # P2: the speaker lives in P1
+        try:
+            import speaker
+            return bool(speaker.is_system_speaking)
+        except Exception:  # noqa: BLE001 - safety gesture fails open
+            return True
+
+    def _cursor_reset(self) -> None:
+        self._cur_ema = None
+        self._cur_last_p = None
+        self._cur_seen_t = -1e9
+        self._pinch_on = False
+        self._pinch_run = 0
 
     # ---- WP-3.3: HUD target, intents and cursor (publish only) ------------ #
 
@@ -367,6 +419,10 @@ class GestureDaemon:
     def _publish_intents(self, intents, target: str) -> None:
         for it in intents:
             name = it[0]
+            if name == "stop" and not self._is_speaking():
+                # An open palm is only a STOP while JARVIS is talking; otherwise it
+                # is just a hand (desk 2026-11-16: it fired at hands passing his face).
+                continue
             if name in _COMMAND_INTENTS or (target == "hud" and name in _POINTER_INTENTS):
                 p = {"intent": name, "target": target}
                 if name == "scroll":
@@ -377,20 +433,52 @@ class GestureDaemon:
     def _publish_cursor(self, engine, handedness: str, now: float) -> None:
         """GESTURE_CURSOR while engaged (or in practice mode), coalesced to 30 Hz."""
         if not (engine.engaged or self.practice_mode):
+            self._cursor_reset()
             return
         xy = getattr(engine, "hand_xy", None)
-        if xy is None or now - self._last_cursor_t < 1.0 / CURSOR_MAX_HZ:
+        if xy is None:
+            # Detector dropout (1-5 frames is normal; hand over the face is worse).
+            # Hold the last reticle for CURSOR_GRACE_S so it does not blink out.
+            last = self._cur_last_p
+            if last is None:
+                return
+            if now - self._cur_seen_t > self.CURSOR_GRACE_S:
+                self._cursor_reset()
+                return
+            if now - self._last_cursor_t >= 1.0 / CURSOR_MAX_HZ:
+                self._last_cursor_t = now
+                self.emit({"ev": EV_GESTURE_CURSOR, "p": dict(last)})
+            return
+        # EMA on position. A gap longer than the grace restarts it (no glide-in).
+        x, y = float(xy[0]), float(xy[1])
+        if self._cur_ema is None or now - self._cur_seen_t > self.CURSOR_GRACE_S:
+            self._cur_ema = (x, y)
+        else:
+            a = self.CURSOR_EMA_ALPHA
+            self._cur_ema = (self._cur_ema[0] + a * (x - self._cur_ema[0]),
+                             self._cur_ema[1] + a * (y - self._cur_ema[1]))
+        self._cur_seen_t = now
+        # pinch hysteresis: the state flips only after PINCH_FRAMES agreeing frames
+        raw_pinch = getattr(engine, "_left", None) is not None and bool(engine._left.down)
+        if raw_pinch == self._pinch_on:
+            self._pinch_run = 0
+        else:
+            self._pinch_run += 1
+            if self._pinch_run >= self.PINCH_FRAMES:
+                self._pinch_on, self._pinch_run = raw_pinch, 0
+        if now - self._last_cursor_t < 1.0 / CURSOR_MAX_HZ:
             return
         self._last_cursor_t = now
-        pose = "pinch" if getattr(engine, "_left", None) is not None \
-            and engine._left.down else _CURSOR_POSE.get(engine.pose, "none")
-        self.emit({"ev": EV_GESTURE_CURSOR, "p": {
-            "x": min(max(float(xy[0]), 0.0), 1.0),
-            "y": min(max(float(xy[1]), 0.0), 1.0),
+        pose = "pinch" if self._pinch_on else _CURSOR_POSE.get(engine.pose, "none")
+        payload = {
+            "x": min(max(self._cur_ema[0], 0.0), 1.0),
+            "y": min(max(self._cur_ema[1], 0.0), 1.0),
             "pose": pose,
             "pinch": min(max(float(getattr(engine, "pinch_amount", 0.0)), 0.0), 1.0),
             "engaged": bool(engine.engaged),
-            "hand": "Left" if handedness == "Left" else "Right"}})
+            "hand": "Left" if handedness == "Left" else "Right"}
+        self._cur_last_p = payload
+        self.emit({"ev": EV_GESTURE_CURSOR, "p": payload})
 
     def _handle_intents(self, engine, pointer, stranger, frame, pts, intents,
                         owner_ok: bool, handedness: str, now: float):
@@ -429,6 +517,7 @@ class GestureDaemon:
     def set_gestures_enabled(self, on: bool) -> None:
         self.gestures_enabled = on
         gesture_state["enabled"] = on
+        self._manual_on = bool(on)          # "gestures on" overrides the login gate
 
     def set_auto_lock(self, on: bool) -> None:
         self.auto_lock = on
@@ -700,7 +789,9 @@ class GestureDaemon:
                         # G5.4: lower these (env) to lock onto a faint distant hand
                         min_hand_detection_confidence=_envf("JARVIS_HAND_DET_CONF", 0.5),
                         min_hand_presence_confidence=_envf("JARVIS_HAND_PRESENCE_CONF", 0.5),
-                        min_tracking_confidence=_envf("JARVIS_HAND_TRACK_CONF", 0.5)))
+                        # 0.45: skin-on-skin (hand over the face) dropped the
+                        # track at 0.5 — desk 2026-11-16.
+                        min_tracking_confidence=_envf("JARVIS_HAND_TRACK_CONF", 0.45)))
                 mp_image_fmt = mp.ImageFormat.SRGB
                 mp_image = mp.Image
             except Exception as e:  # noqa: BLE001
@@ -846,8 +937,10 @@ class GestureDaemon:
 
                 # ---- hands ----
                 suspended = gesture_arbiter.is_suspended()
-                if landmarker is None or not self.gestures_enabled or suspended:
-                    if suspended and engine.engaged:
+                standby = not self._desk_awake()   # STAGE 0: not logged in yet
+                if (landmarker is None or not self.gestures_enabled or suspended
+                        or standby):
+                    if (suspended or standby) and engine.engaged:
                         # JARVIS's own GUI automation took the cursor — release
                         # any in-progress drag and disengage so the two never
                         # issue pointer input at the same time (G4 arbiter).
@@ -1031,6 +1124,7 @@ class PerceptionProxy:
         try:
             fb.set_gestures_enabled(self.gestures_enabled)
             fb.set_auto_lock(self.auto_lock)
+            fb._manual_on = False       # a boot-time sync is not a spoken "gestures on"
         except Exception as e:  # noqa: BLE001
             print(f"[GESTURE] fallback switch sync fault: {e}", flush=True)
         self._fallback = fb

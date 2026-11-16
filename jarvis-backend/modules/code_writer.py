@@ -197,6 +197,28 @@ REF_EXTS = frozenset({".md", ".markdown", ".txt", ".rst", ".json", ".yaml", ".ym
 MAX_REF_CHARS = 30_000
 MAX_REF_TOTAL = 48_000
 MAX_REFS = 3
+REF_MIN_SCORE = 0.78
+
+
+def reference_block(user_text: str) -> str:
+    """The documents he named, as a prompt section - or "" when he named none.
+
+    Live, 2026-11-16 00:13. "read SOP underscore HTML ... MD in the work folder and
+    update the Nike HTML according to it" was answered "please share the contents
+    of SOP_HTML_status_JS.md": the model was never given the file, so it asked for
+    it, emitted no action, and everything downstream (the reference pass into the
+    coding call) never ran. The file is read BEFORE the model answers, so the model
+    has what it needs to pick the target and nothing to ask him for.
+    """
+    try:
+        refs = gather_references(user_text, [], "")
+    except Exception:  # noqa: BLE001 - the prompt must build without it
+        return ""
+    if not refs:
+        return ""
+    body = "\n".join(f"<<<{n}\n{t[:12_000]}\n{n}>>>" for n, t in refs)
+    return ("\n\n--- DOCUMENTS HE NAMED (already read for you; never ask him to paste them) ---\n"
+            f"{body}\n")
 
 
 def _resolve_reference(raw: str):
@@ -210,7 +232,9 @@ def _resolve_reference(raw: str):
         return None
     path = WorkspaceAgent._resolve_within_roots(raw)
     if path is None or not path.is_file():
-        path = spoken_path.find(raw, WORKSPACE_ROOTS)
+        # speech-to-text mangles names ("status" for SCSS): accept a looser match
+        # here, still only when ONE file is clearly the best
+        path = spoken_path.find(raw, WORKSPACE_ROOTS, min_score=REF_MIN_SCORE)
     if path is None or not path.is_file() or path.suffix.lower() not in REF_EXTS:
         return None
     if protected_path_problem(str(path)) is not None:

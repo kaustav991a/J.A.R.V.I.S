@@ -164,6 +164,38 @@ def explicit_unlock(user_text: str, *, locked: "bool | None" = None) -> bool:
     return bool(_UNLOCK_TARGETED_RE.search(text)) and not _UNLOCK_NEGATE_RE.search(text)
 
 
+# "can you see me" / "what am I holding" must be a LOOK, never a sentence.
+# Live, 2026-11-16 00:08: both went to the model as chat. It answered "Yes, the
+# camera feed is active - I can see the live image" and then, asked what he held,
+# "I'm unable to identify the object" four times - claiming sight it never used,
+# because nothing ever took a frame. Like a lock, this is decided here and no
+# model is asked. It is NOT a `match()` rule: a fast-path action's result is
+# discarded for a fixed line, and a look is worth nothing unless its result is
+# spoken - so the brain emits the `look` action and the result goes through
+# synthesis like read_screen.
+_LOOK_RE = re.compile(
+    r"\b(?:(?:can|could|do|did) you (?:still )?see (?:me|this|that|it|what)|"
+    r"(?:are|is) (?:you|the camera) (?:able to )?(?:see|seeing|looking at) (?:me|this|that)|"
+    r"look at (?:me|this|that|what)|"
+    r"what (?:am i|i am|i'?m) (?:holding|wearing|showing|doing)|"
+    r"what(?:'?s| is) (?:in )?my hand|what do i have in my hand|"
+    r"what (?:do|can) you see(?: now| right now| here)?|"
+    r"describe what you see)\b")
+_LOOK_NEGATE_RE = re.compile(
+    r"\b(?:why|how|when|if|whether|don'?t|do not|never|stop|screen|monitor|"
+    r"display|email|file|document|code|website|page)\b")
+_LOOK_MAX_CHARS = 80
+
+
+def look_intent(user_text: str) -> bool:
+    """True when the utterance asks JARVIS to look through the camera right now."""
+    text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or len(text) > _LOOK_MAX_CHARS:
+        return False
+    return bool(_LOOK_RE.search(text)) and not _LOOK_NEGATE_RE.search(text)
+
+
 def match(user_text: str):
     """Return a fast-path directive dict, or None to defer to the brain."""
     if not user_text:

@@ -38,7 +38,7 @@ services:
       # symptom is photos failing again weeks later with nothing in the diff to
       # explain it.
       - key: GROQ_VISION_MODEL
-        value: qwen/qwen3.6-27b
+        value: qwen/qwen3.8-27b  # 2026-11-16: 3.6 withdrawn from Groq (404); 3.8 answered an image in 1.3 s
       # Which brain answers what. `groq` everywhere is the configuration that has
       # been in production; set any of these to `gemini` to switch that capability
       # alone. A switch needs no deploy, and every Gemini failure falls back to

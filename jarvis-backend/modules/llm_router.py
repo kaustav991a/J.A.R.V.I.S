@@ -899,10 +899,12 @@ OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1/chat/
 # paid id fails at request time rather than at start-up.
 OPENROUTER_MODELS = [m.strip() for m in os.getenv(
     "OPENROUTER_MODELS",
+    # Re-checked against the LIVE catalogue 2026-11-16: `openai/gpt-oss-20b:free`
+    # and `nvidia/nemotron-nano-9b-v2:free` are gone from it; these four answered.
     "nvidia/nemotron-3.5-lightning:free,"      # 1M context, quick
-    "openai/gpt-oss-20b:free,"                 # different vendor, familiar family
-    "google/gemma-4-26b-a4b-it:free,"
-    "nvidia/nemotron-nano-9b-v2:free",  # small but reliably uncongested tail
+    "nvidia/nemotron-3-ultra-550b-a55b:free,"  # 550B MoE, ~2 s
+    "google/gemma-4-31b-it:free,"              # different vendor (429s under load)
+    "google/gemma-4-26b-a4b-it:free",
 ).split(",") if m.strip()]
 
 
@@ -1052,7 +1054,8 @@ NVIDIA_URL = os.getenv(
 NVIDIA_MODELS = [m.strip() for m in os.getenv(
     "NVIDIA_MODELS",
     "nvidia/nemotron-3-ultra-550b-a55b,"       # 561B MoE, 1M context, 4/4 tools
-    "nvidia/nemotron-3-nano-30b-a3b",          # 30B MoE, ~0.6s, quick tail
+    # 2026-11-16: `nemotron-3-nano-30b-a3b` left the NIM catalogue; this replaces it.
+    "nvidia/nemotron-3.5-lightning-30b-a3b",   # 30B MoE, ~0.4s, quick tail
 ).split(",") if m.strip()]
 
 # Off by default. See point 1 above - this is F-49's guard at the request, before
@@ -1072,7 +1075,8 @@ NVIDIA_TOOL_MODELS = [m.strip() for m in os.getenv(
     "NVIDIA_TOOL_MODELS",
     "nvidia/nemotron-3-ultra-550b-a55b,"       # 4/4 - verbatim args, and called
                                                # nothing when nothing fitted
-    "nvidia/nemotron-3-nano-30b-a3b",          # 3/4 - searched the web for
+    "nvidia/nemotron-3.5-lightning-30b-a3b",   # (2026-11-16 swap) - the old nano
+                                               # id is gone; the old one searched the web for
                                                # "tell me a joke"; fast last resort
 ).split(",") if m.strip()]
 
@@ -1213,10 +1217,11 @@ def _call_nvidia_model(model, messages, temperature, max_tokens, stream,
 # costs more than a slow one. Latency is Groq's job; this list's job is to be right.
 OPENROUTER_TOOL_MODELS = [m.strip() for m in os.getenv(
     "OPENROUTER_TOOL_MODELS",
-    "nvidia/nemotron-3-super-120b-a12b:free,"  # 4/4, 262k context
-    "nvidia/nemotron-nano-9b-v2:free,"         # 4/4, the one survivor of the old list
-    "openai/gpt-oss-20b:free,"                 # 4/4, different vendor, familiar family
-    "nvidia/nemotron-3.5-lightning:free",      # 3/4 but 1.3s — a fast last resort
+    # 2026-11-16: super-120b:free, nano-9b-v2:free and gpt-oss-20b:free are no longer
+    # in the live catalogue. All three below returned a correct close_app call.
+    "nvidia/nemotron-3-ultra-550b-a55b:free,"  # 550B MoE, 5.6 s, correct args
+    "nvidia/nemotron-3.5-super-vl:free,"       # 1.1 s, correct args
+    "nvidia/nemotron-3.5-lightning:free",      # 0.7 s — fast last resort
 ).split(",") if m.strip()]
 
 
@@ -1457,7 +1462,15 @@ def universal_vision_call(prompt: str, img_b64: str,
     """
     last_err: Exception | None = None
 
-    if _gemini_configured():
+    # ORDER (2026-11-16). Groq first, Gemini second. Desk log: the "look" action
+    # took 20-35 s because Gemini was first -- 503 "high demand" and a dead key in
+    # the rotation each cost seconds, and the fast leg behind it was a 404 on a
+    # retired Groq id. Groq's live vision model answered a test image in 1.3 s the
+    # same day. JARVIS_VISION_ORDER=gemini,groq restores the old order.
+    def _gemini_leg() -> str:
+        nonlocal last_err
+        if not _gemini_configured():
+            return ""
         try:
             def _once(genai):
                 model_obj = genai.GenerativeModel(
@@ -1465,57 +1478,60 @@ def universal_vision_call(prompt: str, img_b64: str,
                     generation_config={"temperature": temperature,
                                        "max_output_tokens": max_tokens},
                 )
-                # A SHORTER deadline than the caller asked for, deliberately.
-                # There is a cloud leg behind this one now that answers in about
-                # two seconds, so spending the full 60 s on the SDK's internal
-                # retries is 60 s of pure loss -- measured exactly that on
-                # 2026-08-22, then Groq answered in 2.4 s. If Gemini cannot
-                # answer in 20 s it is not the fast path any more.
+                # A SHORTER deadline than the caller asked for, deliberately:
+                # there is a fast cloud leg beside this one, so the SDK's internal
+                # retries are pure loss (60 s measured on 2026-08-22).
                 resp = model_obj.generate_content(
                     [{"mime_type": "image/jpeg", "data": img_b64}, prompt],
                     request_options={"timeout": min(timeout, _GEMINI_FIRST_LEG_S)},
                 )
                 return (resp.text or "").strip()
-            out = _run_with_gemini_rotation(_once)
-            if out:
-                return out
+            return _run_with_gemini_rotation(_once) or ""
         except Exception as e:  # noqa: BLE001
             last_err = e
             print(f"[ROUTER] Gemini vision failed ({type(e).__name__}: {e}) — "
-                  f"falling back to local llava.", flush=True)
+                  f"trying the next vision leg.", flush=True)
+            return ""
 
-    # Cloud leg two: Groq vision. Costs no local RAM, so it is strictly better
-    # than llava whenever a key is live -- and on this box "no local RAM" is the
-    # whole argument, because llava's 4.4 GB is what turns a 30 s answer into a
-    # 92 s one. Groq's vision model emits a <think> block, which is why the
-    # reasoning guard is applied here exactly as screen_reader applies it.
-    try:
-        from modules.groq_key_manager import (groq_vision_model,
-                                              run_with_key_rotation)
-        from modules import reasoning_guard
+    # Groq vision costs no local RAM, so it beats llava whenever a key is live.
+    # Its model emits a <think> block, hence the reasoning guard (as screen_reader).
+    def _groq_leg() -> str:
+        nonlocal last_err
+        try:
+            from modules.groq_key_manager import (groq_vision_model,
+                                                  run_with_key_rotation)
+            from modules import reasoning_guard
 
-        def _groq_vision(client):
-            resp = client.chat.completions.create(
-                model=groq_vision_model(),
-                messages=[{"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {
-                        "url": "data:image/jpeg;base64," + img_b64}},
-                ]}],
-                max_tokens=(max(max_tokens, 1024)
-                            + reasoning_guard.THINKING_HEADROOM),
-                temperature=temperature,
-            )
-            return reasoning_guard.strip_reasoning(
-                resp.choices[0].message.content or "").strip()
+            def _groq_vision(client):
+                resp = client.chat.completions.create(
+                    model=groq_vision_model(),
+                    messages=[{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {
+                            "url": "data:image/jpeg;base64," + img_b64}},
+                    ]}],
+                    max_tokens=(max(max_tokens, 1024)
+                                + reasoning_guard.THINKING_HEADROOM),
+                    temperature=temperature,
+                )
+                return reasoning_guard.strip_reasoning(
+                    resp.choices[0].message.content or "").strip()
 
-        out = run_with_key_rotation(_groq_vision)
+            return run_with_key_rotation(_groq_vision) or ""
+        except Exception as e:                          # noqa: BLE001
+            last_err = last_err or e
+            print(f"[ROUTER] Groq vision failed ({type(e).__name__}: {e}) - "
+                  f"trying the next vision leg.", flush=True)
+            return ""
+
+    _legs = {"groq": _groq_leg, "gemini": _gemini_leg}
+    _order = [x.strip().lower() for x in
+              (os.getenv("JARVIS_VISION_ORDER") or "groq,gemini").split(",")]
+    _order = [x for x in _order if x in _legs] or ["groq", "gemini"]
+    for _name in _order:
+        out = _legs[_name]()
         if out:
             return out
-    except Exception as e:                              # noqa: BLE001
-        last_err = last_err or e
-        print(f"[ROUTER] Groq vision failed ({type(e).__name__}: {e}) - "
-              f"falling back to local llava.", flush=True)
 
     # Offline fallback: local llava via Ollama /api/generate.
     #

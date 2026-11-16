@@ -122,7 +122,7 @@ GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
 # fails, and so that a deploy which somehow arrives without the variable fails
 # loudly at the call rather than quietly answering with something unintended.
 GROQ_VISION_MODEL = (os.getenv("GROQ_VISION_MODEL")
-                     or "meta-llama/llama-4-scout-17b-16e-instruct").strip()
+                     or "qwen/qwen3.8-27b").strip()
 GROQ_WHISPER_MODEL = (os.getenv("GROQ_WHISPER_MODEL") or "whisper-large-v3").strip()
 WEB_LOOKUP = (os.getenv("CLOUD_WEB_LOOKUP", "1").strip() == "1")
 

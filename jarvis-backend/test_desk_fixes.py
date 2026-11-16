@@ -124,6 +124,33 @@ def test_dictation_becomes_a_file_name():
     check(sp.names_in("open notes.md") == ["notes.md"], "an explicit extension is a file name")
 
 
+def test_garbled_dictation_still_names_the_file():
+    """The two transcripts from the 2026-11-16 desk run, verbatim."""
+    from modules import spoken_path as sp
+    a = sp.names_in("yeah read SOP underscore HTML underscore status underscore JS MD in the work "
+                    "folder and update the Nike HTML according to it")
+    check(a == ["SOP_HTML_status_JS.md"], str(a))
+    b = sp.names_in("read SOP underscore HTML CSS JS MD and rewrite the Nike HTML according to it")
+    check([x.lower() for x in b] == ["sop_html_css_js.md"],
+          f"dropped underscores are restored from the file-type words ({b})")
+
+
+def test_a_mangled_name_still_reaches_the_real_file_and_the_prompt():
+    wa, work, docs, old = _workspace()
+    try:
+        from modules import code_writer as cw
+        for said in ("yeah read SOP underscore HTML underscore status underscore JS MD in the work folder "
+                     "and update the Nike HTML according to it",
+                     "read SOP underscore HTML CSS JS MD and rewrite the Nike HTML according to it"):
+            block = cw.reference_block(said)
+            check("BEM class names" in block and "never ask him to paste" in block,
+                  f"the SOP is read into the prompt BEFORE the model answers ({said[:30]!r})")
+        check(cw.reference_block("update the nike page with a bigger hero") == "",
+              "no document named, nothing injected")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
 def test_workspace_read_finds_the_dictated_file():
     wa, work, docs, old = _workspace()
     try:
@@ -218,6 +245,34 @@ def test_look_is_a_governed_advertised_action():
     check(src.count('- "look":') >= 2, "the model's action list(s) name it")
     main_src = (HERE / "main.py").read_text(encoding="utf-8")
     check(main_src.count('"look"') >= 2, "its result is synthesised into speech on both paths")
+
+
+def test_look_is_decided_without_a_model():
+    """Live 2026-11-16: 'can you see me' went to the model as chat -> 'Yes, I can see
+    the live image', and 'what am I holding' -> 'unable to identify' x4. Neither took
+    a frame."""
+    from modules import fast_path
+    for said in ("can you see me", "yeah what am I holding", "what am I holding",
+                 "Jarvis, do you see me", "look at this", "what's in my hand",
+                 "yeah yeah what am I holding", "what do you see"):
+        check(fast_path.look_intent(said), f"{said!r} is a look")
+    for said in ("what's on my screen", "can you see the error in this code",
+                 "why can you see me", "how do I look at a file", "what am I supposed to do today",
+                 "look at the calendar for tomorrow", "read my email",
+                 "what is this website about", "open the camera"):
+        check(not fast_path.look_intent(said), f"{said!r} is NOT a look")
+
+    import brain
+    wm_before = list(brain.memory.get_working_memory())
+    try:
+        out = brain.process_command("can you see me")
+        acts = json.loads(out)["actions"]
+        check(acts and acts[0]["action_type"] == "look", f"process_command forces the look action ({out[:80]})")
+        evs = list(brain.process_command_stream("what am I holding", cancel=__import__("threading").Event()))
+        check(evs[0][0] == "action" and json.loads(evs[0][1])["actions"][0]["action_type"] == "look",
+              f"the streamed voice door does too ({evs[:1]})")
+    finally:
+        brain.memory.clear_working_memory() if hasattr(brain.memory, "clear_working_memory") else None
 
 
 def test_look_uses_one_frame_from_the_bus():

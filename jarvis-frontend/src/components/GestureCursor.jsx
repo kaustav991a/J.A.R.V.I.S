@@ -20,6 +20,8 @@ import "./GestureCursor.scss";
 const HIDE_AFTER_MS = 1000;
 const PINCH_ON = 0.9;   // pinch-complete threshold
 const PINCH_OFF = 0.5;  // must fall below this before the next click can arm
+const PINCH_FRAMES = 2; // consecutive over-threshold frames before a click arms
+const SMOOTH = 0.35;    // per-display-frame lerp toward the latest sample
 const RING_R = 15;
 const RING_C = 2 * Math.PI * RING_R;
 const HOVER_CLASS = "is-gesture-hover";
@@ -39,6 +41,18 @@ export default function GestureCursor() {
     let hovered = null;
     let armed = true;
     let shown = false;
+    // Render-side smoothing: the backend already EMA-smooths and holds through
+    // dropouts; this lerp only interpolates its ~30 Hz samples to display rate.
+    let tx = 0, ty = 0, cx = 0, cy = 0, raf = 0, pinchRun = 0;
+
+    const tick = () => {
+      raf = 0;
+      cx += (tx - cx) * SMOOTH;
+      cy += (ty - cy) * SMOOTH;
+      const root = rootRef.current;
+      if (root) root.style.transform = `translate3d(${cx}px, ${cy}px, 0)`;
+      if (shown && Math.hypot(tx - cx, ty - cy) > 0.3) raf = requestAnimationFrame(tick);
+    };
 
     const setHover = (el) => {
       if (hovered === el) return;
@@ -58,20 +72,28 @@ export default function GestureCursor() {
       if (!p || typeof p.x !== "number" || typeof p.y !== "number") return;
       const px = p.x * window.innerWidth;
       const py = p.y * window.innerHeight;
-      const root = rootRef.current;
-      if (root) root.style.transform = `translate3d(${px}px, ${py}px, 0)`;
       const pinch = Math.min(Math.max(p.pinch || 0, 0), 1);
       if (ringRef.current) {
         ringRef.current.style.strokeDashoffset = String(RING_C * (1 - pinch));
       }
-      if (!shown) { shown = true; setVisible(true); }
+      tx = px; ty = py;
+      if (!shown) {
+        shown = true; setVisible(true);
+        cx = px; cy = py;          // first sample: appear in place, no glide-in
+      }
+      if (!raf) raf = requestAnimationFrame(tick);
+      // Grace hold: the reticle persists HIDE_AFTER_MS (> 300 ms) after the last
+      // sample, so a 1-5 frame detector dropout never blinks it out.
       clearTimeout(hideTimer);
       hideTimer = setTimeout(hide, HIDE_AFTER_MS);
 
-      const under = document.elementFromPoint(px, py);
+      const under = document.elementFromPoint(cx, cy);
       const target = under && under.closest ? under.closest("[data-gesture-target]") : null;
       setHover(target);
-      if (pinch >= PINCH_ON && armed) {
+      // Pinch hysteresis: a click needs PINCH_FRAMES consecutive frames over the
+      // threshold, so one noisy frame can't fire it.
+      if (pinch >= PINCH_ON) pinchRun += 1; else pinchRun = 0;
+      if (pinchRun >= PINCH_FRAMES && armed) {
         armed = false;
         if (target) target.click();
       } else if (pinch < PINCH_OFF) {
@@ -101,6 +123,7 @@ export default function GestureCursor() {
       offCursor();
       offIntent();
       clearTimeout(hideTimer);
+      if (raf) cancelAnimationFrame(raf);
       setHover(null);
     };
   }, []);

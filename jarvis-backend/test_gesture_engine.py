@@ -1187,6 +1187,97 @@ def test_dispatch_publishes_on_bus_and_is_silent_without_one():
     assert seen[0].priority == Priority.SAFETY and seen[0].payload["intent"] == "stop"
 
 
+def test_daemon_stop_only_while_speaking():
+    """Desk 2026-11-16: an open palm drifting past his face fired STOP while
+    JARVIS was silent. The palm is a stop only while he is talking."""
+    d, events, cfgmod, gd = _daemon()
+    d.speaking_probe = lambda: False
+    _with_target(cfgmod, "os", lambda: d._handle_intents(
+        GestureEngine(), _FakePointer(), _FakeStranger(), None, PALM,
+        [("stop",)], True, "Right", 0.0))
+    assert not [e for e in events if e["ev"] == gd.EV_GESTURE_INTENT], events
+    d.speaking_probe = lambda: True
+    _with_target(cfgmod, "os", lambda: d._handle_intents(
+        GestureEngine(), _FakePointer(), _FakeStranger(), None, PALM,
+        [("stop",)], True, "Right", 1.0))
+    assert [e["p"]["intent"] for e in events if e["ev"] == gd.EV_GESTURE_INTENT] == ["stop"]
+    d.speaking_probe = lambda: 1 / 0         # a broken probe fails OPEN for a safety gesture
+    assert d._is_speaking() is True
+
+
+def test_daemon_login_gate_and_manual_override():
+    d, _events, _c, _gd = _daemon()
+    assert d._desk_awake() is True            # no probe wired = no gate (harness default)
+    awake = {"v": False}
+    d.awake_probe = lambda: awake["v"]
+    assert d._desk_awake() is False           # STAGE 0: hands are inert
+    awake["v"] = True
+    assert d._desk_awake() is True            # logged in
+    awake["v"] = False
+    d.set_gestures_enabled(True)              # "gestures on" by voice
+    assert d._desk_awake() is True
+    d.set_gestures_enabled(False)
+    assert d._desk_awake() is False
+    d.awake_probe = lambda: 1 / 0             # broken probe must not brick control
+    assert d._desk_awake() is True
+
+
+class _CursorEngine:
+    engaged = True
+    pose = "palm"
+    pinch_amount = 0.0
+    hand_xy = (0.5, 0.5)
+
+    class _L:
+        down = False
+    _left = _L()
+
+
+def _cursors(events, gd):
+    return [e["p"] for e in events if e["ev"] == gd.EV_GESTURE_CURSOR]
+
+
+def test_cursor_is_smoothed_and_holds_through_dropout():
+    d, events, _c, gd = _daemon()
+    eng = _CursorEngine()
+    d._publish_cursor(eng, "Right", 0.00)
+    eng.hand_xy = (1.0, 0.5)
+    d._publish_cursor(eng, "Right", 0.05)
+    xs = [c["x"] for c in _cursors(events, gd)]
+    assert xs[0] == 0.5 and abs(xs[1] - (0.5 + 0.35 * 0.5)) < 1e-9, xs   # EMA alpha 0.35
+    eng.hand_xy = None                          # detector drops the hand
+    d._publish_cursor(eng, "Right", 0.15)       # 100 ms: inside the grace -> held
+    d._publish_cursor(eng, "Right", 0.25)       # 200 ms: still held
+    held = _cursors(events, gd)
+    assert len(held) == 4 and held[2] == held[1] == held[3], held
+    d._publish_cursor(eng, "Right", 0.50)       # 450 ms since last sight: released
+    assert len(_cursors(events, gd)) == 4
+    eng.hand_xy = (0.1, 0.1)                    # back after a long gap: appears in place
+    d._publish_cursor(eng, "Right", 1.0)
+    assert _cursors(events, gd)[-1]["x"] == 0.1
+
+
+def test_cursor_pinch_needs_two_frames():
+    d, events, _c, gd = _daemon()
+    eng = _CursorEngine()
+    t = 0.0
+    d._publish_cursor(eng, "Right", t)
+    eng._left = type("L", (), {"down": True})()
+    t += 0.04
+    d._publish_cursor(eng, "Right", t)          # one noisy pinch frame
+    assert _cursors(events, gd)[-1]["pose"] != "pinch"
+    t += 0.04
+    d._publish_cursor(eng, "Right", t)          # second agreeing frame
+    assert _cursors(events, gd)[-1]["pose"] == "pinch"
+    eng._left = type("L", (), {"down": False})()
+    t += 0.04
+    d._publish_cursor(eng, "Right", t)          # one release frame is not enough
+    assert _cursors(events, gd)[-1]["pose"] == "pinch"
+    t += 0.04
+    d._publish_cursor(eng, "Right", t)
+    assert _cursors(events, gd)[-1]["pose"] != "pinch"
+
+
 if __name__ == "__main__":  # plain-python runner, same no-pytest pattern as the other harnesses
     import sys
     import traceback

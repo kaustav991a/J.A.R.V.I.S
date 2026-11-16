@@ -1337,6 +1337,8 @@ async def lifespan(app: FastAPI):
         gesture_daemon = active_daemon()  # WP-3.2: PerceptionProxy iff jarvis_perception_proc
         if os.getenv("JARVIS_GESTURE", "1") == "1":
             gesture_daemon.loop = asyncio.get_running_loop()
+            # Hands stay inert until STAGE 0 login completes (or "gestures on").
+            gesture_daemon.awake_probe = is_system_online
             gesture_daemon.start()
 
             def _restart_gesture():

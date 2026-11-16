@@ -98,13 +98,14 @@ def test_format_report_is_text():
 
 _FAKE_CATALOGUE = {
     "https://api.groq.com/openai/v1/models": [
-        "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b",
+        "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b",
         "whisper-large-v3",
     ],
     "https://openrouter.ai/api/v1/models": [
-        "nvidia/nemotron-3.5-lightning:free", "openai/gpt-oss-20b:free",
-        "google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-nano-9b-v2:free",
-        "nvidia/nemotron-3-super-120b-a12b:free",
+        # the live :free set as of 2026-11-16 (gpt-oss-20b / nano-9b-v2 / super-120b left it)
+        "nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
     ],
     "http://127.0.0.1:11434/api/tags": ["llama3.2:3b", "llava:latest"],
     "https://generativelanguage.googleapis.com/v1beta/models": [
@@ -115,7 +116,7 @@ _FAKE_CATALOGUE = {
 _HEALTHY_ENV = {
     "GROQ_MODEL": "openai/gpt-oss-120b",
     "GROQ_TOOL_MODEL": "openai/gpt-oss-120b",
-    "GROQ_VISION_MODEL": "qwen/qwen3.6-27b",
+    "GROQ_VISION_MODEL": "qwen/qwen3.8-27b",
     "GEMINI_MODEL": "gemini-3.7-flash",
     "OLLAMA_MODEL": "llama3.2:3b",
     "OLLAMA_VISION_MODEL": "llava",

@@ -1197,6 +1197,14 @@ def build_dynamic_prompt(
             f"\nYour optical sensors are continuously monitoring the environment. Current feed:\n{visual_ctx}"
             f"\nIf asked 'what do you see?', 'who is here?', or 'what am I holding?' — use this data directly.\n"
         )
+    # A document he NAMED ("read SOP underscore HTML ... MD and update the Nike HTML
+    # according to it") is read before the model answers; see code_writer.reference_block.
+    if user_text:
+        try:
+            from modules import code_writer as _cw_ref
+            state_parts.append(_cw_ref.reference_block(user_text))
+        except Exception:  # noqa: BLE001 - the prompt must build without it
+            pass
     # WP-3.5: one ACTIVE WINDOW line; absence / privacy are stated as such.
     try:
         from modules import screen_context
@@ -1411,11 +1419,23 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
             memory.add_to_working_memory("assistant", cancel_response)
             return cancel_response
 
+    # --- LOOK: "can you see me" is a camera frame, never a sentence ---
+    # (see fast_path.look_intent: live 2026-11-16, it was answered as chat and
+    # claimed sight that no frame backed.) The action's result is synthesised.
+    if not is_locked:
+        from modules import fast_path as _fast_path
+        if _fast_path.look_intent(user_text):
+            print("[BRAIN] look intent: forcing the `look` action (no model asked).", flush=True)
+            _look_reply = json.dumps({"actions": [{"action_type": "look", "target": user_text}]})
+            memory.add_to_working_memory("user", user_text)
+            memory.add_to_working_memory("assistant", "[Executed: look. Done.]")
+            return _look_reply
+
     # --- LOCKDOWN CONFIGURATION ---
     security_state = "LOCKED. CHALLENGE MODE. REJECT ALL CONVERSATION." if is_locked else "CLEARED. Normal operations."
-    
+
     persona_instructions = get_persona_instructions(active_user)
-    
+
     # --- RECALL SEMANTIC MEMORY ---
     semantic_context = memory.recall_semantic_context(active_user, user_text)
     
@@ -2300,6 +2320,18 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         emitted.append(say)
         yield ("sentence", say)
         yield ("final", say)
+        return
+
+    # ── 1b. a LOOK is decided here too: a frame, not a sentence ──────────────
+    if fast_path.look_intent(user_text):
+        if not persist:
+            yield ("final", "")
+            return
+        print("[BRAIN] look intent: forcing the `look` action (no model asked).", flush=True)
+        memory.add_to_working_memory("user", user_text)
+        memory.add_to_working_memory("assistant", "[Executed: look. Done.]")
+        yield ("action", json.dumps({"actions": [{"action_type": "look", "target": user_text}]}))
+        yield ("final", "")
         return
 
     allow_detail = _asks_for_detail(user_text)
