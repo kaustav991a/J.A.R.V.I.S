@@ -279,8 +279,14 @@ def _with_lock_owner(tree, func_name, call_name):
     found = []
 
     def is_lock(expr):
-        return ((isinstance(expr, ast.Name) and expr.id == "OPEN_LOCK")
-                or (isinstance(expr, ast.Attribute) and expr.attr == "OPEN_LOCK"))
+        # Only the BOUNDED form counts: `with open_lock() as ...` or
+        # `with camera_owner.open_lock() as ...`. A bare `with OPEN_LOCK:` waits
+        # without limit behind a wedged opener (review 2026-12-19).
+        if not isinstance(expr, ast.Call):
+            return False
+        f = expr.func
+        return ((isinstance(f, ast.Name) and f.id == "open_lock")
+                or (isinstance(f, ast.Attribute) and f.attr == "open_lock"))
 
     def walk(node, under):
         if isinstance(node, ast.With):
@@ -301,9 +307,9 @@ def t_every_open_sits_inside_open_lock():
     here = pathlib.Path(__file__).resolve().parent
     vision_tree = ast.parse((here / "vision.py").read_text(encoding="utf-8"))
     owner_tree = ast.parse((here / "modules" / "camera_owner.py").read_text(encoding="utf-8"))
-    check("vision.scan_for_faces opens the camera only inside OPEN_LOCK",
+    check("vision.scan_for_faces opens the camera only inside open_lock()",
           _with_lock_owner(vision_tree, "scan_for_faces", "open_first_available"))
-    check("camera_owner._run opens the camera only inside OPEN_LOCK",
+    check("camera_owner._run opens the camera only inside open_lock()",
           _with_lock_owner(owner_tree, "_run", "open_fn"))
 
 
@@ -315,6 +321,133 @@ def t_bus_reader_keeps_the_owner_alive():
           camera_owner._last_viewer_t > 0.0, str(camera_owner._last_viewer_t))
 
 
+# -- bounded wait + guaranteed release (review 2026-12-19) ---------------------
+
+class _VisionStubs:
+    """Stub the face detector and the device opener around the REAL scan."""
+
+    def __init__(self, open_first, verdict=lambda gate, frame, threshold: (None, None)):
+        import vision
+        from modules import gesture_camera
+        self.v, self.gc = vision, gesture_camera
+        self.open_first, self.verdict = open_first, verdict
+
+    def __enter__(self):
+        v, gc = self.v, self.gc
+
+        class Gate:
+            def has_identities(self):
+                return True
+        self.saved = (gc.open_first_available, v._get_login_identifier, v._accept_threshold,
+                      v._largest_face_verdict, v.cv2, v.get_known_identities)
+        gc.open_first_available = self.open_first
+        v._get_login_identifier = lambda known: Gate()
+        v._accept_threshold = lambda gate: 0.5
+        v._largest_face_verdict = self.verdict
+        v.cv2 = types.SimpleNamespace(destroyAllWindows=lambda: None)
+        v.get_known_identities = lambda *a, **k: {"KAUSTAV": "fake.jpg"}
+        return v
+
+    def __exit__(self, *exc):
+        (self.gc.open_first_available, self.v._get_login_identifier, self.v._accept_threshold,
+         self.v._largest_face_verdict, self.v.cv2, self.v.get_known_identities) = self.saved
+        return False
+
+
+class _RecordingCap(FakeCap):
+    def __init__(self, read_fault=False):
+        super().__init__()
+        self.read_fault = read_fault
+        self.released_while_locked = None
+
+    def read(self):
+        if self.read_fault:
+            raise RuntimeError("cv2 read fault")
+        return super().read()
+
+    def release(self):
+        self.released = True
+        self.released_while_locked = camera_owner.OPEN_LOCK.locked()
+
+
+def t_first_read_fault_releases_inside_the_lock():
+    _cleanup()
+    cap = _RecordingCap(read_fault=True)
+    raised = None
+    with _VisionStubs(lambda sources, probe_timeout=1.5: (cap, 0)) as vision:
+        try:
+            vision.scan_for_faces(timeout=1.0)
+        except RuntimeError as e:
+            raised = e
+    check("a fault on the first read is not swallowed", raised is not None)
+    check("...the capture is handed back", cap.released is True)
+    check("...BEFORE the open lock is let go, so the next opener finds the device free",
+          cap.released_while_locked is True, str(cap.released_while_locked))
+    check("...and the lock itself is free afterwards", not camera_owner.OPEN_LOCK.locked())
+    _cleanup()
+
+
+def t_a_fault_mid_scan_still_releases():
+    _cleanup()
+    cap = _RecordingCap()
+    calls = []
+
+    def verdict(gate, frame, threshold):
+        calls.append(1)
+        raise ValueError("face model fault")
+
+    raised = None
+    with _VisionStubs(lambda sources, probe_timeout=1.5: (cap, 0), verdict) as vision:
+        try:
+            vision.scan_for_faces(timeout=1.0)
+        except ValueError as e:
+            raised = e
+    check("a fault inside recognition propagates", raised is not None and calls == [1])
+    check("...and the capture is still handed back", cap.released is True)
+    check("...and no reader is left believing a camera is live", not frame_bus.active())
+    _cleanup()
+
+
+def t_scan_gives_up_on_a_stuck_opener():
+    _cleanup()
+    opens = []
+    saved = camera_owner.OPEN_LOCK_TIMEOUT_S
+    camera_owner.OPEN_LOCK_TIMEOUT_S = 0.05
+    camera_owner.OPEN_LOCK.acquire()            # a wedged opener that never lets go
+    try:
+        with _VisionStubs(lambda sources, probe_timeout=1.5: opens.append(1) or (FakeCap(), 0)) as vision:
+            started = time.monotonic()
+            result = vision.scan_for_faces(timeout=1.0)
+            took = time.monotonic() - started
+    finally:
+        camera_owner.OPEN_LOCK.release()
+        camera_owner.OPEN_LOCK_TIMEOUT_S = saved
+    check("a stuck opener: the scan returns None instead of waiting forever",
+          result is None and took < 4.0, f"result={result} took={took:.2f}s")
+    check("...without opening the device behind the holder's back", opens == [])
+    _cleanup()
+
+
+def t_owner_gives_up_on_a_stuck_opener():
+    _cleanup()
+    opens = []
+    saved = camera_owner.OPEN_LOCK_TIMEOUT_S
+    camera_owner.OPEN_LOCK_TIMEOUT_S = 0.05
+    camera_owner.OPEN_LOCK.acquire()
+    try:
+        ok = camera_owner.ensure(wait_s=1.0, open_fn=lambda: opens.append(1) or (FakeCap(), 0))
+        gone = wait_until(lambda: camera_owner._thread is None, 1.0)
+    finally:
+        camera_owner.OPEN_LOCK.release()
+        camera_owner.OPEN_LOCK_TIMEOUT_S = saved
+    check("a stuck opener: ensure() answers False", ok is False)
+    check("...says the camera is busy", "busy" in (camera_owner.last_error() or ""),
+          str(camera_owner.last_error()))
+    check("...opened nothing", opens == [])
+    check("...and its thread has ended rather than queueing on the lock forever", gone)
+    _cleanup()
+
+
 if __name__ == "__main__":
     print("camera owner harness")
     for fn in (t_starts_only_when_the_bus_is_cold, t_never_competes_with_another_owner,
@@ -323,7 +456,11 @@ if __name__ == "__main__":
                t_publish_happens_before_the_lock_is_released,
                t_single_open_device_is_opened_once,
                t_every_open_sits_inside_open_lock,
-               t_bus_reader_keeps_the_owner_alive):
+               t_bus_reader_keeps_the_owner_alive,
+               t_first_read_fault_releases_inside_the_lock,
+               t_a_fault_mid_scan_still_releases,
+               t_scan_gives_up_on_a_stuck_opener,
+               t_owner_gives_up_on_a_stuck_opener):
         try:
             fn()
         except Exception as exc:  # noqa: BLE001 -- a crash is one FAILED check

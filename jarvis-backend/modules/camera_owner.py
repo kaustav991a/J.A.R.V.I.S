@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Callable, Optional
 
 from modules import frame_bus
@@ -45,6 +46,28 @@ TARGET_FPS = 15.0
 #: A USB webcam serves one open at a time: two simultaneous opens both fail with
 #: "no device present", which is how the 12:19 face scan was lost.
 OPEN_LOCK = threading.Lock()
+
+#: The longest anyone waits for OPEN_LOCK. An open is sources x 1.5 s probe plus
+#: a first frame; a holder past this is treated as stuck (a wedged cv2 open), and
+#: the waiter gives up rather than blocking a login scan without limit. A guess
+#: sized for two sources - to be measured on the desk.
+OPEN_LOCK_TIMEOUT_S = 8.0
+
+
+@contextmanager
+def open_lock(timeout_s: Optional[float] = None):
+    """`with open_lock() as acquired:` - OPEN_LOCK with a bounded wait.
+
+    Yields False (and holds nothing) when the lock was not free within
+    `timeout_s` (default: OPEN_LOCK_TIMEOUT_S, read at call time)."""
+    wait = OPEN_LOCK_TIMEOUT_S if timeout_s is None else timeout_s
+    acquired = OPEN_LOCK.acquire(timeout=wait)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            OPEN_LOCK.release()
+
 
 _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
@@ -80,21 +103,24 @@ def _run(open_fn: Callable[[], Any], clock: Callable[[], float],
     global _owning, _last_error, _thread
     cap = None
     try:
-        with OPEN_LOCK:
-            if frame_bus.active():
+        with open_lock() as acquired:
+            if not acquired:
+                _last_error = "camera busy (another opener held the open lock too long)"
+            elif frame_bus.active():
                 return                  # someone opened it while we waited: read theirs
-            try:
-                cap, source = open_fn()
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    # publish before releasing the lock: the next opener must
-                    # find an owner, not an empty bus
-                    frame_bus.publish(frame, source=str(source))
-                    ready.set()
-                _last_error = None
-                _owning = True
-            except Exception as exc:  # noqa: BLE001 -- CameraError, cv2 faults
-                _last_error = f"{type(exc).__name__}: {exc}"
+            else:
+                try:
+                    cap, source = open_fn()
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        # publish before releasing the lock: the next opener must
+                        # find an owner, not an empty bus
+                        frame_bus.publish(frame, source=str(source))
+                        ready.set()
+                    _last_error = None
+                    _owning = True
+                except Exception as exc:  # noqa: BLE001 -- CameraError, cv2 faults
+                    _last_error = f"{type(exc).__name__}: {exc}"
         if not _owning:
             print(f"[CAMERA] HUD feed: no camera could be opened ({_last_error}).", flush=True)
             return

@@ -297,22 +297,35 @@ def scan_for_faces(timeout=10, on_phase=None):
     # "no device present" - a USB webcam serves one open at a time. The scan was
     # skipped and he had to sign in by voice. Whoever takes OPEN_LOCK second
     # finds the bus live and reads it instead.
+    #
+    # The wait for that lock is bounded (camera_owner.OPEN_LOCK_TIMEOUT_S): a
+    # wedged opener must not hold a login scan without limit. Review 2026-12-19.
     provider = None
-    with camera_owner.OPEN_LOCK:
-        if frame_bus.active():
+    _open_error = None
+    with camera_owner.open_lock() as acquired:
+        if not acquired:
+            _open_error = CameraError("busy", "another opener held the camera open lock too long")
+        elif frame_bus.active():
             provider = _BusFrames()
             print(f"[VISION] camera source: {frame_bus.source()} (shared)")
         else:
             sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM"))
             try:
                 cap, chosen = open_first_available(sources, probe_timeout=1.5)
+            except CameraError as e:
+                _open_error = e
+            else:
                 provider = _CapFrames(cap, source=str(chosen))
                 # publish one frame BEFORE letting go of the lock, so the next
                 # opener sees an owner rather than an empty bus
-                provider.read()
+                try:
+                    provider.read()
+                except Exception:
+                    # hand the device back while we still hold the lock, so the
+                    # next opener finds it free rather than leaked to this frame
+                    provider.release()
+                    raise
                 print(f"[VISION] camera source: {chosen}")
-            except CameraError as e:
-                _open_error = e
     if provider is None:
         # Our open failed. If someone else got the device, their frames will do.
         _deadline = time.time() + 3.0
@@ -338,52 +351,55 @@ def scan_for_faces(timeout=10, on_phase=None):
 
     print("[VISION] Scanning...")
 
-    while time.time() - start_time < timeout:
-        ret, frame = provider.read()
-        if not ret:
-            continue
+    # Whatever happens in the loop, the device goes back: a fault in recognition
+    # used to leave the capture open until garbage collection. Review 2026-12-19.
+    try:
+        while time.time() - start_time < timeout:
+            ret, frame = provider.read()
+            if not ret:
+                continue
 
-        # throttle the recognition pass (frames in between are simply skipped and
-        # do not touch the streak)
-        now = time.monotonic()
-        if now - last_infer < _MIN_INFER_INTERVAL_S:
-            continue
-        last_infer = now
+            # throttle the recognition pass (frames in between are simply skipped
+            # and do not touch the streak)
+            now = time.monotonic()
+            if now - last_infer < _MIN_INFER_INTERVAL_S:
+                continue
+            last_infer = now
 
-        box, name = _largest_face_verdict(gate, frame, threshold)
+            box, name = _largest_face_verdict(gate, frame, threshold)
 
-        if box is not None:
-            print("[VISION] Face detected")
-            matching_reported = True
-            try:
-                x, y, w, h = (int(v) for v in box)
-                # real "matching" phase: a face IS on camera and recognition is
-                # running. The overlay lifts off its idle scan loop here.
-                phase("matching", box=(x, y, w, h),
-                      frame_size=(frame.shape[1], frame.shape[0]))
-            except Exception as e:  # noqa: BLE001 — UI only
-                print(f"[VISION] matching phase skipped: {e}")
-            print("[VISION] Verifying...")
+            if box is not None:
+                print("[VISION] Face detected")
+                matching_reported = True
+                try:
+                    x, y, w, h = (int(v) for v in box)
+                    # real "matching" phase: a face IS on camera and recognition
+                    # is running. The overlay lifts off its idle scan loop here.
+                    phase("matching", box=(x, y, w, h),
+                          frame_size=(frame.shape[1], frame.shape[0]))
+                except Exception as e:  # noqa: BLE001 — UI only
+                    print(f"[VISION] matching phase skipped: {e}")
+                print("[VISION] Verifying...")
 
-        if name is None:
-            streak_name, streak = None, 0
-            # a face was there but nobody we know — back to searching, so the
-            # overlay doesn't sit on "matching" for the rest of the window.
-            if box is not None and matching_reported:
-                matching_reported = False
-                phase("scanning")
-            continue
+            if name is None:
+                streak_name, streak = None, 0
+                # a face was there but nobody we know — back to searching, so the
+                # overlay doesn't sit on "matching" for the rest of the window.
+                if box is not None and matching_reported:
+                    matching_reported = False
+                    phase("scanning")
+                continue
 
-        if name == streak_name:
-            streak += 1
-        else:
-            streak_name, streak = name, 1
-        if streak >= _CONFIRMATIONS:
-            detected_name = name
-            print(f"[VISION] ✅ MATCH: {detected_name}")
-            break
-
-    provider.release()
+            if name == streak_name:
+                streak += 1
+            else:
+                streak_name, streak = name, 1
+            if streak >= _CONFIRMATIONS:
+                detected_name = name
+                print(f"[VISION] ✅ MATCH: {detected_name}")
+                break
+    finally:
+        provider.release()
     cv2.destroyAllWindows()
 
     if detected_name:

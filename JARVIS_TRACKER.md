@@ -608,6 +608,21 @@ run on the desk.
   (`action_engine.py:1580`), reached through `asyncio.to_thread` at `:673`.
   `test_soft_lock_exit` 31/31 (+9 checks), `test_voice_lock` 57/57. The pre-fix
   `release()` swapped back in memory fails 3 of the new tests.
+- **The camera open lock has a bounded wait, and the login scan always hands the
+  camera back** (`modules/camera_owner.py`, `vision.py`). New
+  `camera_owner.open_lock()` (`OPEN_LOCK_TIMEOUT_S = 8.0`, a guess for two
+  sources, to be measured) replaces the bare `with OPEN_LOCK:` in both openers.
+  A holder past the limit makes the scan take its existing 3 s bus-wait path and
+  return None, and makes the HUD owner give up with `last_error` "camera busy";
+  before, both queued on the lock forever behind a wedged cv2 open.
+  `scan_for_faces` now releases the capture in a `finally` around the scan loop,
+  and if the first read raises, releases it **before** leaving the lock. Before,
+  any fault left the device open until garbage collection. `test_camera_owner`
+  34/34 (+13 checks; the AST check now accepts only `open_lock()`);
+  `test_vision_lazy` 6/6 and `test_login_scan` 27/27 still pass. Against the
+  pre-fix source, 8 checks fail (the two stuck-opener tests can only fail there
+  by error, since the old code would wait forever). **Owed live:** time a real
+  two-source open so 8 s is measured, not guessed.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
