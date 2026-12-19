@@ -139,6 +139,18 @@ def test_commit_these_changes_ranks_the_commit_tool_first():
         "the status tool still wins the question it is for"
 
 
+def test_the_model_is_told_the_select_form():
+    """2026-12-19: on git-03's full shelf `select:github_commit` swaps the tool
+    in, but nothing the model reads ever named the `select:` form."""
+    desc = ags.SEARCH_TOOL["description"]
+    assert "select:" in desc, "search_tools' description names the select: form"
+    s = ToolShelf(registry(), base=registry().set_names("files"), allow_confirm=True)
+    s.promote(["github_status"])
+    said = s.handle({"query": "what changed in the repo"})
+    assert "Also available to load" in said, said
+    assert "select:" in said, f"the 'also available' hint shows how to load one: {said!r}"
+
+
 def test_a_tool_already_resident_is_not_offered_again():
     """Re-loading something the model holds wastes a slot and a step."""
     s = shelf(base=["find_file"])

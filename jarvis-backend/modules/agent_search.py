@@ -74,6 +74,8 @@ SEARCH_TOOL = {
         "provide — sending a message, controlling the TV, checking email, "
         "opening an app. Describe the capability in plain words "
         "(\"send a telegram message\", \"what is playing on the tv\").\n\n"
+        "If you know the tool's name, pass `select:<tool_name>` to load it "
+        "directly; when your tools are full, it swaps out an older loaded tool.\n\n"
         "Do NOT call it for something you can already do with a tool you hold — "
         f"that wastes a step. At most {MAX_RESULTS} tools are loaded per search, "
         "and loading tools may drop ones loaded by an earlier search, so search "
@@ -440,7 +442,8 @@ class ToolShelf:
             return (f"You already have {', '.join(holding)} loaded - call it "
                     f"directly rather than searching again. "
                     + (f"(Also available to load: "
-                       f"{', '.join(h.name for h in hits[:2])}.)"
+                       f"{', '.join(h.name for h in hits[:2])} - call search_tools "
+                       f"with select:<name> to load one.)"
                        if hits else ""))
 
         if not hits:

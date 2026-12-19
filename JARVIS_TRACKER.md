@@ -878,6 +878,25 @@ run on the desk.
     would undo a deliberate limit.
   - Also green: `run_evals.py` offline retrieval 40/40, `test_agent_search`
     31/31.
+- **The model is told the `select:<name>` form** (`modules/agent_search.py`).
+  On a full shelf, `select:<name>` swaps a tool in (`promote` evicts the oldest
+  promoted tool, never the base set). But neither the `search_tools`
+  description nor the "Also available to load" hint ever named that form.
+  - The description gains one sentence: pass `select:<tool_name>` to load a
+    named tool directly; when your tools are full, it swaps out an older one.
+  - The hint now ends "- call search_tools with select:<name> to load one."
+  - `test_agent_search` **32/32** (+1). Against HEAD before the edit: 31/32.
+    Also green: `test_shelf_preload` 46, `test_agent_metrics` 22/22,
+    `test_agent_core` 44/44. UNPROVED LIVE.
+  - **Open regression from `f450bde`, not fixed here:** `test_dry_engine` is
+    **48/50**. Its git-03 fake model calls `github_status` first because the
+    shelf used to preload it. Since `f450bde` the preload is `github_commit`,
+    so the status call is refused as not loaded, the fixture is never read,
+    and the task scores 0/1. It is 50/50 with the pre-`f450bde`
+    `agent_search.py` and 48/50 both before and after this commit. The fix is
+    in the test: have the fake model load `github_status` with
+    `select:github_status` first, which is also the real route on the new
+    shelf.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
