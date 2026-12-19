@@ -176,10 +176,21 @@ def configured_models(env=None) -> list:
     def _first(name: str, default: str) -> str:
         return (env.get(name) or "").strip() or default
 
+    # The Groq defaults are the runtime's own constants, never a copy. A copy is
+    # how 2026-11-16 happened: `groq_key_manager` moved vision to qwen3.8 and this
+    # line kept checking qwen3.6, so every boot announced a DEAD vision leg that
+    # nothing used while saying nothing about the id that was actually sent.
+    from modules import groq_key_manager as _gkm
+    try:
+        from modules import llm_router as _lr
+    except Exception:                                   # noqa: BLE001
+        _lr = None
+    _tool_default = getattr(_lr, "DEFAULT_GROQ_TOOL_MODEL", None) or _gkm.DEFAULT_GROQ_MODEL
+
     out = [
-        ("groq", _first("GROQ_MODEL", "openai/gpt-oss-120b"), "desk chat + memory"),
-        ("groq", _first("GROQ_TOOL_MODEL", "openai/gpt-oss-120b"), "agent tool loop"),
-        ("groq", _first("GROQ_VISION_MODEL", "qwen/qwen3.6-27b"), "Groq vision leg"),
+        ("groq", _first("GROQ_MODEL", _gkm.DEFAULT_GROQ_MODEL), "desk chat + memory"),
+        ("groq", _first("GROQ_TOOL_MODEL", _tool_default), "agent tool loop"),
+        ("groq", _first("GROQ_VISION_MODEL", _gkm.DEFAULT_GROQ_VISION_MODEL), "Groq vision leg"),
         ("gemini", _first("GEMINI_MODEL", "gemini-flash-latest"), "cloud reasoning"),
         ("ollama", _first("OLLAMA_MODEL", "llama3.2:3b"), "local reasoning fallback"),
         ("ollama", _first("OLLAMA_VISION_MODEL", "llava"), "local vision"),

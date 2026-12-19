@@ -531,6 +531,43 @@ def test_the_thinking_headroom_has_exactly_one_definition():
           "and llm_router uses the same one")
 
 
+def test_the_groq_defaults_are_the_ones_the_runtime_sends():
+    """Live 2026-11-16 21:58, every boot: `Groq vision leg qwen/qwen3.6-27b DEAD`.
+    `groq_key_manager` had moved the vision default to qwen3.8 that morning; the
+    preflight kept its own copy of the old id, so it reported a dead leg nothing
+    used and never checked the one that was actually sent."""
+    from modules import groq_key_manager as gkm
+    from modules import llm_router as lr
+    groq = {why: m for p, m, why in bp.configured_models({}) if p == "groq"}
+    check(groq.get("Groq vision leg") == gkm.DEFAULT_GROQ_VISION_MODEL,
+          f"vision default is groq_key_manager's ({groq.get('Groq vision leg')} vs "
+          f"{gkm.DEFAULT_GROQ_VISION_MODEL})")
+    check(groq.get("desk chat + memory") == gkm.DEFAULT_GROQ_MODEL,
+          f"chat default is groq_key_manager's ({groq.get('desk chat + memory')})")
+    check(groq.get("agent tool loop") == lr.DEFAULT_GROQ_TOOL_MODEL,
+          f"tool default is llm_router's ({groq.get('agent tool loop')})")
+    env = {"GROQ_VISION_MODEL": "x/pinned-by-env"}
+    pinned = {why: m for p, m, why in bp.configured_models(env) if p == "groq"}
+    check(pinned.get("Groq vision leg") == "x/pinned-by-env",
+          "an env override still wins, so a pinned .env id is what gets checked")
+
+
+def test_no_groq_model_id_is_written_into_the_preflight():
+    """The shape of the bug, not the instance: any Groq id spelled out in
+    boot_preflight.py is a second copy that will go stale the next time Groq
+    retires one. Docstrings and comments may name history; code may not."""
+    import ast
+    src = (pathlib.Path(__file__).parent / "modules" / "boot_preflight.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    docstrings = {id(n.value) for n in ast.walk(tree)
+                  if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
+    groq_shape = ("gpt-oss", "qwen", "llama-", "groq/compound", "allam-", "whisper-")
+    offenders = [f"{n.lineno}: {n.value}" for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                 and id(n) not in docstrings and any(s in n.value for s in groq_shape)]
+    check(not offenders, f"no Groq model id literal in boot_preflight.py ({offenders})")
+
+
 TESTS = [test_all_present_ok, test_missing_required_not_ok,
          test_required_any_alternate_key_satisfies, test_whitespace_key_counts_as_missing,
          test_missing_critical_file_not_ok, test_recommended_missing_still_ok,
@@ -559,7 +596,9 @@ TESTS = [test_all_present_ok, test_missing_required_not_ok,
          test_an_invalid_key_is_dropped_before_the_first_request_pays_for_it,
          test_preseeding_nothing_touches_nothing,
          test_gemini_gets_a_short_first_leg_because_something_faster_is_behind_it,
-         test_the_thinking_headroom_has_exactly_one_definition,]
+         test_the_thinking_headroom_has_exactly_one_definition,
+         test_the_groq_defaults_are_the_ones_the_runtime_sends,
+         test_no_groq_model_id_is_written_into_the_preflight,]
 
 
 def main():

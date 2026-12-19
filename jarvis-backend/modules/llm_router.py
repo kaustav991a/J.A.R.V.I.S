@@ -52,7 +52,9 @@ GROQ_MODEL        = groq_model()
 # tool_calls. gpt-oss-120b is chosen because it returned the argument
 # VERBATIM ("notepad") where qwen title-cased it ("Notepad") — tool arguments
 # feed target matching, so a model that does not rewrite them is worth having.
-GROQ_TOOL_MODEL   = os.getenv("GROQ_TOOL_MODEL", "openai/gpt-oss-120b")
+# Named so `boot_preflight` checks THIS id rather than its own copy of it.
+DEFAULT_GROQ_TOOL_MODEL = "openai/gpt-oss-120b"
+GROQ_TOOL_MODEL   = os.getenv("GROQ_TOOL_MODEL", DEFAULT_GROQ_TOOL_MODEL)
 # Gemini cloud fallback — separate org/quota from Groq, so a drained Groq daily
 # bucket escalates here instead of dying. Skipped automatically if GEMINI_API_KEY
 # is unset. Uses the legacy google-generativeai SDK (already a dependency).

@@ -739,13 +739,32 @@ run on the desk.
     `test_agent_core` 44/44, `test_mcp_bridge` 32/32.
   - **Not run:** `run_evals.py --dry` and `--live`, both waiting on Kaustav's go.
     UNPROVED LIVE.
+- **The preflight checks the Groq ids the runtime actually sends**
+  (`modules/boot_preflight.py`, `modules/llm_router.py`). `configured_models()`
+  held its own copies of the three Groq defaults. `0d10b87` moved
+  `groq_key_manager.DEFAULT_GROQ_VISION_MODEL` to `qwen/qwen3.8-27b` and left
+  the preflight on `qwen/qwen3.6-27b`, so the 21:58 boot
+  (`desk-20261116-215809.log:44`) reported a DEAD vision leg that nothing used.
+  - Chat and vision now read `groq_key_manager.DEFAULT_GROQ_MODEL` /
+    `DEFAULT_GROQ_VISION_MODEL`; tool reads the new
+    `llm_router.DEFAULT_GROQ_TOOL_MODEL`. `_first(env)` is kept, so an `.env`
+    override is still what gets checked.
+  - `test_boot_preflight` **109/109** (+5 checks): the defaults equal the
+    runtime constants, an env override still wins, and an AST scan finds no
+    Groq id literal in the module's code. Against the pre-fix source: 107/109.
+  - Still literal in `configured_models()`, out of scope:
+    `gemini-flash-latest`, `llama3.2:3b`, `llava` (the router says
+    `llava:latest`; the preflight already matches a bare tag).
+  - **For Kaustav:** the same log line is a real dead leg if `.env` sets
+    `GROQ_VISION_MODEL=qwen/qwen3.6-27b`. `.env` is not read by this session.
+    Check it; delete the line or set `qwen/qwen3.8-27b`.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
 Backfilled 2026-12-19. These eight commits (`fd805ca` … `0d10b87`) landed after the
 entry below and were never written up here, which broke this document's third
-rule. **Every row is proven by harness only. None is proven live.** The desk logs
-written after them exist and have **not been audited**, so none is cited as proof:
+rule. **Every row is proven by harness only.** The five desk logs written after
+them were audited read-only on 2026-12-19 (results below the table):
 `desk-20261115-121735`, `desk-20261115-233746`, `desk-20261115-235710`,
 `desk-20261116-000001`, `desk-20261116-215809` (all in `jarvis-backend/logs/`).
 
@@ -765,7 +784,37 @@ another window focused; gestures staying inert until login; "unlock" by voice;
 the wake-tail barge-in; "update that file" returning to the right path; qwen3.8
 vision on the desk camera.
 
-**Baseline, 2026-12-19:** `154/155 harnesses green | 6089 checks passed, 1 failed
+**Log audit, 2026-12-19 (read-only; line numbers are each log's own).** Which
+commit each run was on is read from the commit times, not from the log.
+
+| Log | Code | What it shows |
+|---|---|---|
+| `121735` (12:17–13:06) | `fd805ca` | camera "no device" race `:1094`; `code_writer` `:1549`; "update that file" rewrote `F:\work\nike_shoes.html` `:1689`; soft lock `:1819`; "unlock the screen" refused 3× `:1866/:1910/:1979` |
+| `233746` (23:37) | `56fe4d0` | mic bound to "Line in (Blue)" `:34`, so no voice turn at all; gesture daemon started `:27` |
+| `235710` (23:57) | `56fe4d0` | "Line in (Blue)" again `:33`; "input lost, no audio frames" `:142` |
+| `000001` (00:00) | `56fe4d0` | mic "Mic in (Pink)" `:33`; login MATCH `:90`; "I can see the live image" `:222` with no frame; "what am I holding" ×4 `:238-358`, no `look`; voice unlock `:405-409`; SOP asked for by name, model asked him to paste it `:434/:480` |
+| `215809` (21:58) | `0d10b87` | preflight vision `qwen3.6` DEAD `:44`, 10 other ids alive; login MATCH `:298`; "Yes, sir?" survived a stop word `:393-396`; RAM 95–96 %, `ollama app.exe` heaviest `:382/:422` |
+
+- `fd805ca`: soft lock, `code_writer` and the HUD owner PASS
+  (`121735:1819/:1549/:1359`); the camera race FAIL (`:1094`), fixed by `92e26fe`.
+- `84fd18b`: **PROVED PASS**, voice unlock with no model call (`000001:405-409`).
+- `56fe4d0`: **PROVED FAIL** twice: one-shot look (`000001:222`, `:238-358`) and
+  reference documents (`000001:434/:480`). Both already fixed by `0d10b87`
+  (`fast_path.look_intent`, `code_writer.reference_block`), which landed after
+  that run. Panic chord: no evidence.
+- `0d10b87`: OpenRouter/NVIDIA swap **PROVED PASS** (`215809` preflight); Groq
+  vision id **PROVED FAIL** at `215809:44`, the preflight half fixed above.
+- `92e26fe`, `a866d91`, `49b8ce7`, `c6d47d1`: no evidence either way.
+- Not from these commits: Google `invalid_grant` in all five logs (Gmail,
+  Calendar and Fit dark; re-auth, then **Publish app**); the mic device changed
+  between runs (pin it); RAM is the limit with Ollama up.
+
+**Baseline, 2026-12-19, after `fa6d78a`:** `155/155 harnesses green | 6208
+checks passed, 0 failed | 292.1s`, with no zero-check harness. The runner
+printed a "discovered since the last written list" note for 48 harnesses; all
+ran.
+
+**Earlier baseline, 2026-12-19:** `154/155 harnesses green | 6089 checks passed, 1 failed
 | 457.9s`. The failure is `test_fact_governance.py`, at
 `test_a_refused_record_is_kept_as_ciphertext_not_plaintext`: `'4417' was
 dead-lettered in the clear`. **CLOSED 2026-12-19: a collision, not a leak.**
