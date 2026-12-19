@@ -739,6 +739,29 @@ run on the desk.
     `test_agent_core` 44/44, `test_mcp_bridge` 32/32.
   - **Not run:** `run_evals.py --dry` and `--live`, both waiting on Kaustav's go.
     UNPROVED LIVE.
+  - **git-03 alone, dry, 2026-12-19, approved by Kaustav: MISS.** Run through
+    `score_dry` by a scratch script (one task, fixtures on,
+    `JARVIS_AGENT_METRICS=0`), real model, nothing executed. Took 4.4 s.
+    `metrics/agent_runs.jsonl` and `jarvis_tasks.db` were untouched, and the
+    working tree was clean afterwards.
+    - Groq answered all four turns, with no escalation and no 4xx. Each request
+      carried 3 nullable optional parameters, the widened schema from
+      `9e8dd85`, and Groq accepted it. The model never sent a null, so a
+      null *value* is still untested live.
+    - Calls: `list_directory` (`F:\work\JARVIS-Project`), then `load_skill`,
+      then `github_status` (fixture reply), then a final answer with no tool.
+      `github_commit` was never named, so `confirmed` was empty and the dry
+      CONFIRM path was not reached.
+    - Gemini, OpenRouter and NVIDIA were never called, so no 4xx body was
+      logged.
+    - Likely cause, unverified: the shelf was full (6 of 56 resident, 0 free)
+      and `github_commit` was not resident. Loading it needs
+      `search_tools("select:github_commit")`, which the model did not do. The
+      final answer was not captured.
+    - An earlier attempt the same minute ran a stale scratch script that
+      bypassed `score_dry` and its fixtures. It took 4.0 s, made real model
+      calls and ran only `github_status`. It does not count as the check; it is
+      recorded here because it was run.
 - **The preflight checks the Groq ids the runtime actually sends**
   (`modules/boot_preflight.py`, `modules/llm_router.py`). `configured_models()`
   held its own copies of the three Groq defaults. `0d10b87` moved
@@ -868,6 +891,10 @@ commit each run was on is read from the commit times, not from the log.
 checks passed, 0 failed | 292.1s`, with no zero-check harness. The runner
 printed a "discovered since the last written list" note for 48 harnesses; all
 ran.
+
+**Baseline, 2026-12-19, after `700fef1`:** `155/155 harnesses green | 6267
+checks passed, 0 failed | 338.0s`. That is 59 checks more than the line above,
+from `2308c0f`, `09c5630` and `700fef1`. No harness reported zero checks.
 
 **Earlier baseline, 2026-12-19:** `154/155 harnesses green | 6089 checks passed, 1 failed
 | 457.9s`. The failure is `test_fact_governance.py`, at
