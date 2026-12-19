@@ -176,6 +176,38 @@ def is_placeholder_path(raw: str) -> bool:
     return bool(ext) and stem in PLACEHOLDER_PATHS
 
 
+#: Names that mean the assistant itself when they are a close_app target.
+SELF_CLOSE_NAMES = frozenset({"jarvis", "yourself", "you", "itself"})
+
+
+def is_self_close_target(name: str) -> bool:
+    """True when a close_app target names the assistant itself.
+
+    Live desk run, 2026-12-19 (desk-20261219-171317.log:418-440): "close
+    yourself" became close_app("JARVIS"). No jarvis.exe exists, so the primary
+    path failed with a failure phrase and the title fallback closed two windows
+    that had JARVIS in their titles. Module-level so the fallback and the sink
+    share one rule.
+
+    Normalised: trimmed, lowercased, a trailing ".exe" dropped, dots removed
+    (so "J.A.R.V.I.S." is "jarvis"). Matches the whole string against
+    SELF_CLOSE_NAMES, or "jarvis" as a word anywhere in it.
+    """
+    probe = str(name or "").strip().lower()
+    if probe.endswith(".exe"):
+        probe = probe[:-4]
+    probe = probe.replace(".", "").strip()
+    if not probe:
+        return False
+    return probe in SELF_CLOSE_NAMES or "jarvis" in re.findall(r"[a-z0-9]+", probe)
+
+
+#: What close_app says instead. Worded to match none of _FAILURE_PHRASES, so the
+#: retry engine never reaches the title fallback with the assistant's name.
+SELF_CLOSE_REFUSAL = ("That's me, Sir. I won't close myself from a close-app "
+                      "command. To stop me, press Ctrl+C in the launcher window.")
+
+
 class ActionEngine:
     def __init__(self):
         self.os_agent       = OSAgent()
@@ -1175,6 +1207,10 @@ class ActionEngine:
         
         # --- CLOSE APP FALLBACK: Try window title matching ---
         if action == "close_app":
+            # Never by title for the assistant's own name: "close yourself" once
+            # closed two windows with JARVIS in the title (2026-12-19).
+            if is_self_close_target(target):
+                return None
             try:
                 import ctypes
                 import ctypes.wintypes
@@ -2840,6 +2876,15 @@ class ActionEngine:
             for t in ("music", "media", "playback", "hud", "uplink", "song", "video", "jarvis media")
         ):
             return "HUD_MEDIA_CLOSE_REQUEST"
+
+        # ── The assistant itself (live desk run, 2026-12-19) ──────────────────
+        # After the HUD-panel branch on purpose: "close the jarvis media" still
+        # closes that panel, which has no OS process. Everything else naming the
+        # assistant stops here, before any exe is resolved or killed.
+        if is_self_close_target(raw_name):
+            print(f"[ACTION ENGINE] close_app: '{raw_name}' names the assistant "
+                  f"itself — refused.", flush=True)
+            return SELF_CLOSE_REFUSAL
 
         # ── Phase 8.6.11 Bug 3: Web-only services — cannot close browser tabs ─
         # These were launched via the web-first gate (webbrowser.open). There is

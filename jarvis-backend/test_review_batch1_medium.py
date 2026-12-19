@@ -483,6 +483,76 @@ def test_a_one_character_target_cannot_sweep_the_desktop():
           "a one-character target is refused outright")
 
 
+def _self_close_spies():
+    """psutil, subprocess.run and the window API replaced by recorders, so a
+    regression here records a kill instead of performing one."""
+    import types
+    import ctypes
+    import subprocess
+    import psutil
+
+    calls = []
+
+    class _User32:
+        @staticmethod
+        def EnumWindows(cb, _l):
+            calls.append("EnumWindows")
+            return True
+
+        GetWindowTextLengthW = GetWindowTextW = staticmethod(lambda *a: 0)
+
+        @staticmethod
+        def PostMessageW(*a):
+            calls.append("PostMessage")
+            return True
+
+    saved = (psutil.process_iter, subprocess.run, ctypes.windll)
+    psutil.process_iter = lambda *a, **k: calls.append("process_iter") or iter(())
+    subprocess.run = lambda *a, **k: calls.append(("subprocess.run", a)) or \
+        types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"")
+    ctypes.windll = types.SimpleNamespace(user32=_User32)
+
+    def restore():
+        psutil.process_iter, subprocess.run, ctypes.windll = saved
+    return calls, restore
+
+
+def test_close_app_never_closes_the_assistant_itself():
+    """Live desk run, 2026-12-19 (desk-20261219-171317.log:418-440). "close
+    yourself" became close_app("JARVIS"): no jarvis.exe, a failure phrase, and
+    the title fallback closed two windows with JARVIS in the title."""
+    import action_engine as ae
+
+    engine = ae.ActionEngine.__new__(ae.ActionEngine)
+    calls, restore = _self_close_spies()
+    outs = {}
+    try:
+        for name in ("JARVIS", "jarvis", "J.A.R.V.I.S.", "jarvis.exe", "yourself",
+                     " Jarvis ", "you", "itself"):
+            outs[name] = engine._close_app(name)
+        fb = engine._attempt_fallback("close_app", "JARVIS", "not found")
+        fb2 = engine._attempt_fallback("close_app", "J.A.R.V.I.S.", "not found")
+        hud = engine._close_app("jarvis hud")
+        fb_hud = engine._attempt_fallback("close_app", "jarvis hud", "not found")
+    finally:
+        restore()
+
+    check(calls == [], f"nothing was killed, run or enumerated; calls={calls}")
+    for name, out in outs.items():
+        check(ae.is_self_close_target(name), f"{name!r} is recognised as the assistant")
+        check("that's me" in out.lower(), f"close_app({name!r}) refuses: {out[:60]!r}")
+        check(not engine._is_failure(out, "close_app"),
+              f"the refusal for {name!r} is not a failure, so no fallback runs")
+    check(fb is None and fb2 is None, "the title fallback refuses the assistant's name")
+    # "jarvis hud" already meant the HUD media panel (no OS process); that
+    # earlier branch still wins, and the fallback refuses the name outright.
+    check(hud == "HUD_MEDIA_CLOSE_REQUEST", f"'jarvis hud' closes the HUD panel: {hud!r}")
+    check(ae.is_self_close_target("jarvis hud") and fb_hud is None,
+          "'jarvis hud' is the assistant's name to the fallback")
+    for other in ("notion", "notepad", "chrome", "javis", "you tube", "vs code"):
+        check(not ae.is_self_close_target(other), f"{other!r} is not the assistant")
+
+
 TESTS = sorted(
     (fn for name, fn in list(globals().items())
      if name.startswith("test_") and callable(fn)),

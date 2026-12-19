@@ -1079,6 +1079,32 @@ the working tree was clean.
     - (c) Every chord or Esc exit printed `Fatal Python error:
       _enter_buffered_busy … <stdin>` (`A:248`, `A:270`). The overlay still
       closed.
+- **Defect (a) fixed: `close_app` never closes the assistant itself**
+  (`action_engine.py`).
+  - Root cause: the target "JARVIS" was turned into `jarvis.exe`, which the
+    self-protection (Python executable names only) did not catch. Nothing was
+    found, the "couldn't find a running process" result counted as a failure,
+    and the title fallback closed whole-word "jarvis" windows.
+  - New module-level `is_self_close_target()`: trims, lowercases, drops a
+    trailing `.exe`, removes dots, then matches `jarvis`, `yourself`, `you`
+    or `itself` as the whole string, or `jarvis` as a word anywhere.
+  - `_close_app` checks it before web-only handling and exe resolution, and
+    returns `SELF_CLOSE_REFUSAL` ("That's me, Sir. …"), which matches no
+    failure phrase. The fallback returns `None` for such names before
+    listing any window.
+  - The check sits after the existing HUD-media branch, so "jarvis hud" and
+    "jarvis media" still close the HUD panel (no OS process), as before.
+  - `test_review_batch1_medium` **114 passed** (+1 test), with psutil,
+    `subprocess.run` and the window API replaced by recorders. Covers
+    "JARVIS", "jarvis", "J.A.R.V.I.S.", "jarvis.exe", "yourself", " Jarvis ",
+    "you", "itself", the fallback for "JARVIS", "J.A.R.V.I.S." and "jarvis
+    hud", the refusal not being a failure, and six non-matches.
+  - Against HEAD: every name reached `process_iter` and
+    `taskkill /IM jarvis.exe` (`j.a.r.v.i.s..exe`, `yourself.exe`, …), and
+    the fallback listed windows 3 times.
+  - Also green: `test_failure_detection` 17/17, `test_agent_wave3` 22/22,
+    `test_desk_fixes` 81/81.
+  - **UNPROVED LIVE.**
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
