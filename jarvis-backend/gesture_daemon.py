@@ -1286,6 +1286,11 @@ class PerceptionProxy:
                 opts.setdefault("shm_name", self.shm_name)
             self._reader = shm_frame.SharedFrameReader(
                 self.shm_name or shm_frame.DEFAULT_NAME)
+            # Drop whatever an in-process opener left on the bus (ambient vision
+            # publishes and never clears; a HUD owner that outlived release()'s
+            # join never reached its own clear). P2's frames must not start out
+            # behind a leftover.
+            frame_bus.clear()
             frame_bus.attach_reader(self._reader)
             self.process = self._ctx.Process(
                 target=perception_worker.main,

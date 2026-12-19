@@ -658,6 +658,25 @@ run on the desk.
     after one structural check learned the new open call.
   - **Owed live:** gestures on with the HUD feed open; a login scan while
     gestures run; P2 mode (`JARVIS_PERCEPTION_PROC=1`) with the HUD feed.
+- **A stale in-process frame can no longer hide P2's frames**
+  (`modules/frame_bus.py`, `gesture_daemon.py`). `_use_shm()` used to read the
+  shared-memory reader only while `_seq == 0`. Ambient vision publishes one
+  frame per tick and never clears, so a single ambient frame taken before P2
+  started (or while P2 was down) hid every P2 frame for the rest of the process.
+  - Now: shm is also used when the in-process frame is older than
+    `DEFAULT_MAX_AGE_S`. The read time is passed in, so an injected `now`
+    holds. A fresh in-process publish still wins.
+  - `PerceptionProxy.start` calls `frame_bus.clear()` before `attach_reader()`,
+    which also covers a HUD owner that outlived `release()`'s 2 s join.
+  - `test_shm_frame` **35/35** (+5 checks: a stale publish serves the shm frame
+    with real shared memory, a fresh publish still wins, and a fake-context
+    `start()` clears before attach and before the spawn). Against the pre-fix
+    source: 32/35, order `['attach', 'spawn']`.
+  - Unchanged and green: `test_frame_bus` 30, `test_camera_owner` 68/68,
+    `test_perception_proc` 91/91, `test_ambient_presence` 62/62,
+    `test_ambient_camera` 15, `test_login_scan` 27/27, `test_gesture_engine`
+    91/91.
+  - **UNPROVED LIVE:** P2 mode with ambient vision on has never been run.
 - **Tool schemas: optional parameters are nullable for strict providers, and a
   refused request says why** (goal 3, G3 part 1; `modules/tool_calls.py`,
   `modules/llm_router.py`). The `git-03` dry run died on Groq with "`/repo_path`:

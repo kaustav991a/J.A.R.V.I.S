@@ -52,8 +52,21 @@ def attach_reader(reader) -> None:
     _reader = reader
 
 
-def _use_shm() -> bool:
-    return _reader is not None and _seq == 0
+def _use_shm(now: float | None = None) -> bool:
+    """Read the cross-process reader instead of the in-process frame?
+
+    Yes when nothing was published in-process, AND when what was published is
+    stale (review 2026-12-19). Ambient vision publishes one frame per tick and
+    never clears, so the old rule (`_seq == 0` only) let a single ambient frame
+    from before P2 started hide P2's shared-memory frames for the rest of the
+    process. A FRESH in-process publish still wins. Call with `_lock` held.
+    """
+    if _reader is None:
+        return False
+    if _seq == 0:
+        return True
+    t = time.monotonic() if now is None else now
+    return (t - _stamp) > DEFAULT_MAX_AGE_S
 
 
 def publish(frame, source: str | None = None, now: float | None = None) -> int:
@@ -81,7 +94,7 @@ def latest(max_age_s: float = DEFAULT_MAX_AGE_S, after_seq: int | None = None,
     """
     t = time.monotonic() if now is None else now
     with _lock:
-        if _use_shm():
+        if _use_shm(t):
             reader = _reader
         else:
             reader = None
@@ -107,7 +120,7 @@ def active(max_age_s: float = DEFAULT_MAX_AGE_S, now: float | None = None) -> bo
     """True when a camera owner is currently feeding the bus."""
     t = time.monotonic() if now is None else now
     with _lock:
-        reader = _reader if _use_shm() else None
+        reader = _reader if _use_shm(t) else None
         if reader is None:
             return _frame is not None and _seq > 0 and (t - _stamp) <= max_age_s
     try:
@@ -127,7 +140,7 @@ def age(now: float | None = None) -> float | None:
     """Seconds since the last publish, or None if nothing was ever published."""
     t = time.monotonic() if now is None else now
     with _lock:
-        reader = _reader if _use_shm() else None
+        reader = _reader if _use_shm(t) else None
         if reader is None:
             return None if _seq == 0 else t - _stamp
     try:

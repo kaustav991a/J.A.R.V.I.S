@@ -251,6 +251,97 @@ def test_frame_bus_precedence():
             wr.close()
 
 
+def test_stale_publish_cannot_starve_p2():
+    """Review 2026-12-19: ambient vision publishes one frame per tick and never
+    clears. With the old rule (shm only while `_seq == 0`) one ambient frame
+    taken before P2 started hid P2's frames for the life of the process."""
+    import numpy as np
+    from modules import frame_bus
+    from modules.shm_frame import SharedFrameReader, SharedFrameWriter
+    name = uname()
+    wr = rd = None
+    frame_bus.clear()
+    try:
+        wr = SharedFrameWriter(name=name)
+        rd = SharedFrameReader(name)
+        # the leftover: an in-process frame well past the freshness window
+        frame_bus.publish(np.full((2, 2, 3), 9, dtype=np.uint8), source="ambient",
+                          now=time.monotonic() - 5 * frame_bus.DEFAULT_MAX_AGE_S)
+        frame_bus.attach_reader(rd)
+        wr.write(np.full((6, 8, 3), 44, dtype=np.uint8))
+        got = frame_bus.latest()
+        check(got is not None and got[0].shape == (6, 8, 3) and (got[0] == 44).all(),
+              "stale in-process publish + shm reader -> the shm (P2) frame is served")
+        check(frame_bus.active(), "...and the bus reads as live through shm")
+        frame_bus.publish(np.full((2, 2, 3), 5, dtype=np.uint8), source="hud")
+        got2 = frame_bus.latest()
+        check(got2 is not None and got2[0].shape == (2, 2, 3) and (got2[0] == 5).all(),
+              "a FRESH in-process publish still wins over shm")
+    finally:
+        frame_bus.attach_reader(None)
+        frame_bus.clear()
+        if rd:
+            rd.close()
+        if wr:
+            wr.close()
+
+
+def test_p2_start_clears_the_bus_before_attaching():
+    """PerceptionProxy.start, driven up to the spawn with a fake context: the
+    bus is cleared BEFORE the shm reader is attached."""
+    import multiprocessing
+    import queue
+    import gesture_daemon
+    from modules import camera_owner, frame_bus, gesture_arbiter, shm_frame
+
+    order = []
+
+    class _Stop(Exception):
+        pass
+
+    class Ctx:
+        def Queue(self, maxsize=0):          # noqa: N802 -- multiprocessing's name
+            return queue.Queue()
+
+        def Value(self, typecode, value):    # noqa: N802
+            return multiprocessing.Value(typecode, value)
+
+        def Process(self, *a, **k):          # noqa: N802
+            order.append("spawn")
+            raise _Stop()
+
+    class FakeReader:
+        def close(self):
+            pass
+
+    real = (multiprocessing.get_context, shm_frame.SharedFrameReader,
+            frame_bus.clear, frame_bus.attach_reader)
+    frame_bus.publish("leftover-ambient-frame", source="ambient")
+    multiprocessing.get_context = lambda *a, **k: Ctx()
+    shm_frame.SharedFrameReader = lambda *a, **k: FakeReader()
+    frame_bus.clear = lambda: (order.append("clear"), real[2]())[1]
+    frame_bus.attach_reader = lambda r: (order.append("attach" if r else "detach"),
+                                         real[3](r))[1]
+    proxy = gesture_daemon.PerceptionProxy()
+    try:
+        try:
+            proxy.start()
+        except _Stop:
+            pass
+    finally:
+        (multiprocessing.get_context, shm_frame.SharedFrameReader,
+         frame_bus.clear, frame_bus.attach_reader) = real
+        frame_bus.attach_reader(None)
+        frame_bus.clear()
+        gesture_arbiter.use_local_backend()
+        camera_owner.set_external_owner(None)
+    before = order[:order.index("attach")] if "attach" in order else order
+    check("attach" in order and "clear" in before,
+          f"start() clears the bus before attaching the shm reader ({order})")
+    check(order.index("attach") < order.index("spawn") if "spawn" in order else False,
+          "...and both happen before P2 is spawned")
+
+
 def test_import_purity():
     code = ("import sys; import modules.frame_bus; "
             "bad=[m for m in ('numpy','cv2','multiprocessing.shared_memory',"
@@ -263,7 +354,8 @@ def test_import_purity():
 
 if __name__ == "__main__":
     for g in (test_cross_process, test_downscale, test_reclaim_and_soft_fail,
-              test_frame_bus_precedence, test_import_purity):
+              test_frame_bus_precedence, test_stale_publish_cannot_starve_p2,
+              test_p2_start_clears_the_bus_before_attaching, test_import_purity):
         run_group(g)
     print(f"{_passed}/{_total} passed.")
     sys.exit(0 if _passed == _total else 1)
