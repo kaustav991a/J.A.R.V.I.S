@@ -337,16 +337,21 @@ def test_git03_scores_through_its_fixture():
           "git-03 declares a github_status fixture in the eval set")
     saw = {}
 
+    # The real route on the post-f450bde shelf: its one free slot is preloaded
+    # with github_commit, so reading the status first means swapping it in with
+    # select:, then swapping github_commit back (the shelf evicts the older one).
     def model(messages, tools, **k):
         results = [m for m in messages if m.get("role") == "tool"]
         if not results:
-            return _call("github_status", cid="s1")
+            return _call("search_tools", cid="q0", query="select:github_status")
         if len(results) == 1:
+            return _call("github_status", cid="s1")
+        if len(results) == 2:
             saw["status"] = str(results[-1].get("content"))
             if "todo.md" in saw["status"]:
                 return _call("search_tools", cid="q1", query="select:github_commit")
             return ToolTurn(ok=True, text="What should I commit?", provider="fake")
-        if len(results) == 2:
+        if len(results) == 3:
             return _call("github_commit", cid="c1", message="Add plant reminder")
         return ToolTurn(ok=True, text="Committed.", provider="fake")
 

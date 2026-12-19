@@ -888,15 +888,25 @@ run on the desk.
   - `test_agent_search` **32/32** (+1). Against HEAD before the edit: 31/32.
     Also green: `test_shelf_preload` 46, `test_agent_metrics` 22/22,
     `test_agent_core` 44/44. UNPROVED LIVE.
-  - **Open regression from `f450bde`, not fixed here:** `test_dry_engine` is
-    **48/50**. Its git-03 fake model calls `github_status` first because the
+  - **Regression from `f450bde`, CLOSED 2026-12-19:** `test_dry_engine` was
+    **48/50**. Its git-03 fake model called `github_status` first because the
     shelf used to preload it. Since `f450bde` the preload is `github_commit`,
-    so the status call is refused as not loaded, the fixture is never read,
-    and the task scores 0/1. It is 50/50 with the pre-`f450bde`
-    `agent_search.py` and 48/50 both before and after this commit. The fix is
-    in the test: have the fake model load `github_status` with
-    `select:github_status` first, which is also the real route on the new
-    shelf.
+    so the status call was refused as not loaded, the fixture was never read,
+    and the task scored 0/1. It was 50/50 with the pre-`f450bde`
+    `agent_search.py`. It was caught one commit late because
+    `test_dry_engine` was not run for `f450bde` and no full suite followed.
+    - Fixed in the test only. The fake model now takes the real route on the
+      new shelf: `select:github_status`, then `github_status`, then
+      `select:github_commit`, then `github_commit`, each swap evicting the
+      older promoted tool. `test_dry_engine` **50/50**, `test_agent_search`
+      32/32.
+    - The `select:` sentence in `agent_search.py:77` has real backticks, not
+      a backslash. `py_compile` with `-W error::SyntaxWarning` exits 0.
+
+**Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
+green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
+That is 7 checks more than the `700fef1` line, from `f450bde`, `5405fbd`,
+`e3268a2` and this fix.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
