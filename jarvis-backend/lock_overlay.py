@@ -142,6 +142,26 @@ def watch_bailout(bail, on_trigger, hard_exit, stop, poll_s: float = POLL_MS / 1
     return None
 
 
+def read_stdin_to_eof(fd: int = 0) -> None:
+    """Block until the parent's pipe reaches EOF, reading the raw descriptor.
+
+    Live desk run, 2026-12-19: every chord and Esc exit printed "Fatal Python
+    error: _enter_buffered_busy ... <stdin>" (desk-20261219-171317.log:248,
+    :270); a minimal reproduction of it exits 0xC0000005, not 0. The watcher used to sit in
+    a read on the buffered `sys.stdin.buffer`, holding its lock; when the
+    window closed and the interpreter shut down with that daemon thread still
+    inside, shutdown could not take the lock and aborted. `os.read` holds no
+    Python-level lock, so shutdown is clean. A closed or unreadable descriptor
+    is parent death, as before.
+    """
+    while True:
+        try:
+            if not os.read(fd, 4096):
+                return
+        except (OSError, ValueError):
+            return
+
+
 def watch_parent(read_to_eof, on_trigger, hard_exit, stop, grace_s: float = PARENT_GRACE_S) -> bool:
     """Block until the parent's pipe reaches EOF (the backend died), then close.
     -> True when it had to hard_exit."""
@@ -333,7 +353,7 @@ def main() -> int:
     threading.Thread(target=watch_bailout, args=(bail, request_close, os._exit, stop),
                      name="overlay-bailout", daemon=True).start()
     threading.Thread(target=watch_parent,          # EOF when the parent process dies
-                     args=(lambda: sys.stdin.buffer.read(), request_close, os._exit, stop),
+                     args=(read_stdin_to_eof, request_close, os._exit, stop),
                      name="overlay-parent-watch", daemon=True).start()
     root.after(100, heartbeat)
     root.update()                  # the window must exist before it can be foregrounded

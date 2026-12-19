@@ -500,6 +500,70 @@ def test_the_overlay_runs_both_watchers_off_the_tk_thread():
           "a clean close sets stop, so the watchers never kill a window that closed itself")
 
 
+# ── a clean exit with the parent pipe still open (live desk run, 2026-12-19) ─
+# Every chord and Esc exit printed "Fatal Python error: _enter_buffered_busy …
+# <stdin>" (desk-20261219-171317.log:248, :270): the parent-death watcher sat in
+# sys.stdin.buffer.read() holding the BufferedReader's lock when the interpreter
+# shut down, and shutdown aborted.
+
+_CHILD = r"""
+import sys, threading, time
+sys.path.insert(0, {backend!r})
+import lock_overlay as lo
+threading.Thread(target=lo.read_stdin_to_eof, daemon=True).start()
+time.sleep(0.3)
+sys.exit(0)
+"""
+
+
+def test_the_overlay_exits_cleanly_with_its_parent_pipe_still_open():
+    """A real process, as the overlay is: the watcher blocked on stdin while
+    the backend still holds the pipe, then a normal exit."""
+    import subprocess
+    import sys as _sys
+
+    backend = str(HERE)
+    p = subprocess.Popen([_sys.executable, "-c", _CHILD.format(backend=backend)],
+                         cwd=backend, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        p.wait(timeout=30)          # stdin deliberately left OPEN while it exits
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    err = p.stderr.read().decode("utf-8", "replace")
+    p.stdin.close()
+    check(p.returncode == 0, f"exit code 0 (got {p.returncode}); stderr: {err[-300:]!r}")
+    check("Fatal Python error" not in err, "no fatal error at interpreter shutdown")
+
+
+def test_read_stdin_to_eof_returns_on_eof_and_on_a_bad_descriptor():
+    import os
+    import lock_overlay as lo
+
+    r, w = os.pipe()
+    os.write(w, b"x" * 100)     # small: a Windows pipe blocks a writer once its buffer is full
+    os.close(w)
+    out, t, took = _run_watcher(lo.read_stdin_to_eof, r)
+    os.close(r)
+    check(not t.is_alive() and took < 1.0, f"EOF ends the read ({took:.3f}s)")
+    r2, w2 = os.pipe()
+    os.close(r2)
+    os.close(w2)
+    out2, t2, _ = _run_watcher(lo.read_stdin_to_eof, r2)
+    check(not t2.is_alive() and "ret" in out2,
+          "a closed descriptor returns quietly - parent death, as before")
+
+
+def test_the_overlay_no_longer_reads_the_buffered_stdin():
+    src = _read("lock_overlay.py")
+    check("sys.stdin.buffer.read" not in src, "sys.stdin.buffer.read is gone from lock_overlay.py")
+    main = next(n for n in ast.walk(ast.parse(src))
+                if isinstance(n, ast.FunctionDef) and n.name == "main")
+    check("read_stdin_to_eof" in ast.unparse(main),
+          "main() hands read_stdin_to_eof to the parent-death watcher")
+
+
 TESTS = sorted(
     (fn for name, fn in list(globals().items())
      if name.startswith("test_") and callable(fn)),

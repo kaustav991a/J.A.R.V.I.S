@@ -1124,6 +1124,29 @@ the working tree was clean.
     written: against a launcher without the guard it would start a real
     desk.
   - **UNPROVED LIVE:** a real second launch has not been tried.
+- **Defect (c) fixed: the lock overlay exits cleanly with its parent pipe
+  still open** (`lock_overlay.py`).
+  - Root cause: the parent-death watcher sat in `sys.stdin.buffer.read()`
+    on a daemon thread, holding the BufferedReader's lock. After a chord or
+    Esc close, `sys.exit(main())` shut the interpreter down with that
+    thread still inside, and shutdown aborted with `_enter_buffered_busy`.
+  - Reproduced once, outside the repo: a child with that reader and its
+    stdin left open aborted 5 of 5 times, exit 3221225477 (`0xC0000005`).
+    The permanent harness asserts only the fixed behaviour.
+  - New module-level `read_stdin_to_eof(fd=0)`: loops `os.read(fd, 4096)`
+    until `b""` and returns on `OSError`/`ValueError` (a closed pipe is
+    parent death, as before). `main()` passes it to `watch_parent` instead
+    of the buffered read.
+  - `test_lockdown_exits` **79/79** (+3 tests): a real subprocess running
+    the reader on a daemon thread with stdin open exits 0 with no "Fatal
+    Python error"; EOF and a closed descriptor both return; the source no
+    longer contains `sys.stdin.buffer.read`, and `main()` passes the new
+    reader. Against HEAD: 74/78, with 4 failing.
+  - A first draft of the EOF test hung the harness: it wrote 10,000 bytes
+    into a Windows pipe before reading, and the write blocked. It now
+    writes 100 bytes.
+  - Also green: `test_soft_lock_exit` 31/31.
+  - **UNPROVED LIVE:** a real chord or Esc exit has not been re-run.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
