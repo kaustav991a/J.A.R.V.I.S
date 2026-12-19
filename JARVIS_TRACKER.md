@@ -942,6 +942,36 @@ the working tree was clean.
 - Groq answered every other turn. Three of them took 16.9, 16.9 and 19.6 s,
   cause not measured. UNPROVED LIVE.
 
+- **Gemini thought signatures are carried, and a format 400 no longer costs
+  four keys** (`modules/tool_calls.py`, `modules/llm_router.py`). This closes
+  the first of the two faults above.
+  - The signature was dropped in two places. `normalise_openai_message` never
+    read `tool_calls[i].extra_content`, and `assistant_message` rebuilt the
+    call without it.
+  - `ToolCall.extra` now keeps a non-empty `extra_content`, read from a dict
+    or an SDK object (including `model_extra`). `assistant_message` stores it
+    under a private `_extra_content`.
+  - New `_outbound_messages(messages, provider)` deep-copies the history for
+    each leg. For Gemini, `_extra_content` becomes `extra_content`. An
+    assistant turn with no signed call, such as one Groq produced, gets
+    `{"google": {"thought_signature": "skip_thought_signature_validator"}}` on
+    its first call only, merged with any other keys already there. Every
+    other provider gets both keys stripped. `universal_tool_call` sends each
+    leg its own copy, so the caller's list is never changed.
+  - `_tool_call_gemini` still rotates on 401, 403, 429, 5xx, network errors,
+    and the 400 for a bad key (`API_KEY_INVALID` / "API key not valid"). Any
+    other 400 now fails after one request.
+  - `test_tool_call` **49/49** (+6): signature round trip (dict and SDK
+    object); placeholder on the first call only and for Gemini only; zero
+    `extra_content` for Groq, OpenRouter, NVIDIA and none; caller messages
+    byte-identical through `universal_tool_call`; a format 400 posts once; a
+    bad-key 400, a 429 and a 503 still rotate. Against HEAD: 44/49, with
+    5 failing (the bad-key test passes on HEAD, as it should).
+  - Also green: `test_llm_failover` 70, `test_agent_core` 44/44,
+    `test_agent_schema` 27/27.
+  - **UNPROVED LIVE:** no request carrying a signature, real or placeholder,
+    has been sent to Gemini.
+
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
 That is 7 checks more than the `700fef1` line, from `f450bde`, `5405fbd`,

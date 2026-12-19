@@ -663,6 +663,160 @@ def test_a_good_response_logs_nothing():
     assert raised is None and "status=" not in out, out
 
 
+# ── Gemini thought signatures (git-03 dry run, 2026-12-19) ────────────────────
+# Every Gemini tool request after a tool call failed 400 "Function call is
+# missing a thought_signature in functionCall parts", on all four keys.
+
+_SIG = {"google": {"thought_signature": "SIG-abc"}}
+
+
+def _signed_response():
+    call = _call()
+    call["extra_content"] = _SIG
+    return _resp(_msg(None, [call]))
+
+
+def _history(*calls):
+    return [{"role": "user", "content": "commit"},
+            {"role": "assistant", "content": "", "tool_calls": list(calls)},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}]
+
+
+def _tc(cid, **extra):
+    d = {"id": cid, "type": "function",
+         "function": {"name": "open_app", "arguments": "{}"}}
+    d.update(extra)
+    return d
+
+
+def test_a_gemini_signature_survives_the_round_trip():
+    turn = tc.normalise_openai_response(_signed_response(), provider="gemini")
+    assert turn.tool_calls[0].extra == _SIG, turn.tool_calls[0]
+    sdk_call = types.SimpleNamespace(
+        id="c9", extra_content=_SIG,
+        function=types.SimpleNamespace(name="open_app", arguments="{}"))
+    sdk = tc.normalise_openai_message(types.SimpleNamespace(content=None, tool_calls=[sdk_call]),
+                                      provider="gemini")
+    assert sdk.tool_calls[0].extra == _SIG, "an SDK object carries it too"
+    plain = tc.normalise_openai_response(_resp(_msg(None, [_call()])), provider="groq")
+    assert plain.tool_calls[0].extra is None, "no extra_content -> None, never {}"
+    am = tc.assistant_message(turn)
+    assert am["tool_calls"][0]["_extra_content"] == _SIG
+    assert "extra_content" not in am["tool_calls"][0], "stored privately, not on the wire"
+    out = lr._outbound_messages([{"role": "user", "content": "x"}, am], "gemini")
+    sent = out[1]["tool_calls"][0]
+    assert sent["extra_content"] == _SIG and "_extra_content" not in sent, sent
+
+
+def test_an_unsigned_turn_gets_the_placeholder_on_its_first_call_for_gemini_only():
+    hist = _history(_tc("a"), _tc("b"))
+    out = lr._outbound_messages(hist, "gemini")
+    first, second = out[1]["tool_calls"]
+    assert first["extra_content"] == {"google": {"thought_signature":
+                                                 "skip_thought_signature_validator"}}, first
+    assert "extra_content" not in second, "only the first call of the turn is signed"
+    # unrelated keys already on the first call survive the injection
+    hist2 = _history(_tc("a", _extra_content={"other": {"x": 1}}))
+    first2 = lr._outbound_messages(hist2, "gemini")[1]["tool_calls"][0]
+    assert first2["extra_content"]["other"] == {"x": 1}
+    assert first2["extra_content"]["google"]["thought_signature"] == "skip_thought_signature_validator"
+    # a turn already signed on ANY call is left alone
+    hist3 = _history(_tc("a"), _tc("b", _extra_content=_SIG))
+    a3, b3 = lr._outbound_messages(hist3, "gemini")[1]["tool_calls"]
+    assert "extra_content" not in a3 and b3["extra_content"] == _SIG
+
+
+def test_other_providers_never_see_extra_content():
+    hist = _history(_tc("a", _extra_content=_SIG), _tc("b", extra_content=_SIG))
+    for provider in ("groq", "openrouter", "nvidia", None):
+        out = lr._outbound_messages(hist, provider)
+        blob = json.dumps(out)
+        assert "extra_content" not in blob, (provider, blob)
+
+
+def test_the_callers_messages_are_never_changed():
+    hist = _history(_tc("a", _extra_content=_SIG), _tc("b"))
+    before = json.dumps(hist, sort_keys=True)
+    for provider in ("gemini", "groq", "openrouter", "nvidia"):
+        lr._outbound_messages(hist, provider)
+    assert json.dumps(hist, sort_keys=True) == before
+
+    seen = {}
+    orig_g, orig_m = lr._tool_call_groq, lr._tool_call_gemini
+
+    def groq(messages, *a, **k):
+        seen["groq"] = json.dumps(messages)
+        raise RuntimeError("down")
+
+    def gem(messages, *a, **k):
+        seen["gemini"] = messages
+        return tc.normalise_openai_response(_resp(_msg("ok")), provider="gemini")
+
+    lr._tool_call_groq, lr._tool_call_gemini = groq, gem
+    try:
+        with _EnvGuard(GEMINI_API_KEYS="k", GEMINI_API_KEY=""):
+            turn = lr.universal_tool_call(hist, TOOLS)
+    finally:
+        lr._tool_call_groq, lr._tool_call_gemini = orig_g, orig_m
+    assert turn.ok and "extra_content" not in seen["groq"], "the Groq leg gets a clean copy"
+    assert seen["gemini"][1]["tool_calls"][0]["extra_content"] == _SIG, "Gemini gets it back"
+    assert json.dumps(hist, sort_keys=True) == before, "universal_tool_call leaves history alone"
+
+
+class _HttpResp:
+    def __init__(self, status, text):
+        self.status_code, self.text = status, text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise lr.requests.HTTPError(f"{self.status_code} Client Error", response=self)
+
+    def json(self):
+        return _resp(_msg("ok"))
+
+
+def _gemini_with_posts(responses):
+    posts = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        posts.append(headers["Authorization"])
+        return responses[min(len(posts) - 1, len(responses) - 1)]
+
+    orig = lr.requests.post
+    lr.requests.post = fake_post
+    raised = turn = None
+    try:
+        with _EnvGuard(GEMINI_API_KEYS="k1,k2,k3", GEMINI_API_KEY=""):
+            try:
+                turn = lr._tool_call_gemini([{"role": "user", "content": "x"}],
+                                            TOOLS, "auto", 0.2, 64, 5)
+            except Exception as e:  # noqa: BLE001
+                raised = e
+    finally:
+        lr.requests.post = orig
+    return posts, turn, raised
+
+
+def test_a_gemini_format_400_is_not_retried_on_every_key():
+    body = ('[{"error": {"code": 400, "message": "Function call is missing a '
+            'thought_signature in functionCall parts.", "status": "INVALID_ARGUMENT"}}]')
+    posts, turn, raised = _gemini_with_posts([_HttpResp(400, body)])
+    assert len(posts) == 1, f"one request, not one per key ({len(posts)})"
+    assert raised is not None, "and it fails, so the cascade moves on"
+
+
+def test_a_gemini_invalid_key_400_still_rotates():
+    bad = ('[{"error": {"code": 400, "message": "API key not valid. Please pass a valid '
+           'API key.", "status": "INVALID_ARGUMENT", "details": [{"reason": "API_KEY_INVALID"}]}}]')
+    posts, turn, raised = _gemini_with_posts([_HttpResp(400, bad), _HttpResp(200, "")])
+    assert posts == ["Bearer k1", "Bearer k2"], posts
+    assert raised is None and turn.ok
+    posts, turn, raised = _gemini_with_posts([_HttpResp(429, "quota"), _HttpResp(200, "")])
+    assert len(posts) == 2 and turn.ok, "a 429 rotates as before"
+    posts, turn, raised = _gemini_with_posts([_HttpResp(503, "down"), _HttpResp(200, "")])
+    assert len(posts) == 2 and turn.ok, "a 5xx rotates as before"
+
+
 if __name__ == "__main__":
     import traceback
 

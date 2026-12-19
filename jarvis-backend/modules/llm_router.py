@@ -1285,18 +1285,21 @@ def universal_tool_call(
     last_err: str | None = None
     for name in providers:
         tools = to_openai_tools(registry, provider=name)
+        # Each leg gets its OWN copy of the history, shaped for it (Gemini's
+        # thought signatures); the caller's list is never touched.
+        sent = _outbound_messages(messages, name)
         try:
             if name == "groq":
-                turn = _tool_call_groq(messages, tools, tool_choice,
+                turn = _tool_call_groq(sent, tools, tool_choice,
                                        temperature, max_tokens, timeout)
             elif name == "gemini":
-                turn = _tool_call_gemini(messages, tools, tool_choice,
+                turn = _tool_call_gemini(sent, tools, tool_choice,
                                          temperature, max_tokens, timeout)
             elif name == "openrouter":
-                turn = _tool_call_openrouter(messages, tools, tool_choice,
+                turn = _tool_call_openrouter(sent, tools, tool_choice,
                                              temperature, max_tokens, timeout)
             elif name == "nvidia":
-                turn = _tool_call_nvidia(messages, tools, tool_choice,
+                turn = _tool_call_nvidia(sent, tools, tool_choice,
                                          temperature, max_tokens, timeout)
             else:
                 last_err = f"'{name}' cannot serve tool calls"
@@ -1316,6 +1319,68 @@ def universal_tool_call(
 
     print(f"[ROUTER] FATAL: no tool provider answered (last: {last_err}).", flush=True)
     return ToolTurn.failed(f"all tool providers failed (last error: {last_err})")
+
+
+#: Gemini's documented stand-in for a function call it did not sign itself
+#: (a turn another provider produced, or one whose signature was lost).
+GEMINI_SKIP_SIGNATURE = "skip_thought_signature_validator"
+
+
+def _outbound_messages(messages: list, provider: str | None) -> list:
+    """A deep copy of the tool-loop history, shaped for ONE provider.
+
+    git-03 dry run, 2026-12-19: every Gemini tool request after a tool call
+    failed 400 "Function call is missing a thought_signature in functionCall
+    parts", on all four keys. Gemini returns `extra_content.google.
+    thought_signature` on each call and demands it back; the history kept by
+    `tool_calls.assistant_message` holds it under the private `_extra_content`.
+
+    - gemini: `_extra_content` becomes `extra_content`. An assistant turn in
+      which no call carries a signature (Groq or OpenRouter produced it) gets
+      the documented skip value on its FIRST call, merged into whatever
+      `extra_content` that call already has.
+    - every other provider: both keys are removed. Whether they would tolerate
+      it is unmeasured, and a strict validator refusing an unknown field is
+      exactly how Groq behaves elsewhere.
+    """
+    import copy
+
+    out = copy.deepcopy(list(messages or []))
+    for m in out:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        calls = m.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            continue
+        for c in calls:
+            if not isinstance(c, dict):
+                continue
+            private = c.pop("_extra_content", None)
+            if provider != "gemini":
+                c.pop("extra_content", None)
+                continue
+            if isinstance(private, dict) and private:
+                current = c.get("extra_content")
+                merged = dict(current) if isinstance(current, dict) else {}
+                merged.update(private)
+                c["extra_content"] = merged
+        if provider != "gemini":
+            continue
+
+        def _signature(call):
+            ec = call.get("extra_content") if isinstance(call, dict) else None
+            google = ec.get("google") if isinstance(ec, dict) else None
+            return google.get("thought_signature") if isinstance(google, dict) else None
+
+        if not any(_signature(c) for c in calls) and isinstance(calls[0], dict):
+            ec = calls[0].get("extra_content")
+            ec = dict(ec) if isinstance(ec, dict) else {}
+            google = ec.get("google")
+            google = dict(google) if isinstance(google, dict) else {}
+            google["thought_signature"] = GEMINI_SKIP_SIGNATURE
+            ec["google"] = google
+            calls[0]["extra_content"] = ec
+    return out
 
 
 def _tool_call_groq(messages, tools, tool_choice, temperature, max_tokens, timeout):
@@ -1352,9 +1417,31 @@ def _tool_call_gemini(messages, tools, tool_choice, temperature, max_tokens, tim
             return _attempt(key)
         except Exception as e:  # noqa: BLE001
             last = e
+            if not _gemini_key_may_help(e):
+                # A 400 about the REQUEST is the same on every key: the git-03
+                # dry run spent four identical requests per turn on one.
+                print("[ROUTER] Gemini tool request refused (400, not a key "
+                      "problem) — not rotating.", flush=True)
+                raise
             print(f"[ROUTER] Gemini tool key failed ({type(e).__name__}) — rotating.",
                   flush=True)
     raise last or RuntimeError("gemini tool call failed")
+
+
+def _gemini_key_may_help(exc: BaseException) -> bool:
+    """Would the NEXT Gemini key plausibly succeed where this one failed?
+
+    Yes for anything about the key or its quota (401, 403, 429), for the
+    service (5xx), for the network (no HTTP response at all), and for the 400
+    Gemini returns for a bad key (API_KEY_INVALID / "API key not valid"). No
+    only for any other 400: a malformed request is malformed on every key.
+    """
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None) if resp is not None else None
+    if status != 400:
+        return True
+    body = str(getattr(resp, "text", "") or "")
+    return "API_KEY_INVALID" in body or "api key not valid" in body.lower()
 
 
 def _tool_call_openrouter(messages, tools, tool_choice, temperature, max_tokens, timeout):

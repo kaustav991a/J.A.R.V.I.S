@@ -47,6 +47,11 @@ class ToolCall:
     #: guessing — never silently treated as "no arguments".
     arguments_error: str | None = None
     raw_arguments: str | None = None
+    #: The provider's `extra_content` for this call, kept verbatim. Gemini puts
+    #: its `google.thought_signature` here and refuses the NEXT request (400
+    #: "missing a thought_signature in functionCall parts") unless it is sent
+    #: back. Only llm_router decides which provider ever sees it.
+    extra: dict | None = None
 
     @property
     def ok(self) -> bool:
@@ -160,6 +165,7 @@ def normalise_openai_message(message: Any, *, provider: str | None = None,
             arguments=args,
             arguments_error=err,
             raw_arguments=raw_args if isinstance(raw_args, str) else None,
+            extra=_extra_content(tc),
         ))
 
     if text is None and not calls:
@@ -169,6 +175,27 @@ def normalise_openai_message(message: Any, *, provider: str | None = None,
 
     return ToolTurn(ok=True, text=text, tool_calls=calls, provider=provider,
                     model=model, finish_reason=finish_reason)
+
+
+def _extra_content(tc: Any) -> dict | None:
+    """`tool_calls[i].extra_content` as a plain non-empty dict, or None.
+
+    Read from a dict or an SDK object; an SDK model that does not declare the
+    field keeps it in `model_extra`.
+    """
+    if isinstance(tc, dict):
+        ex = tc.get("extra_content")
+    else:
+        ex = getattr(tc, "extra_content", None)
+        if ex is None:
+            me = getattr(tc, "model_extra", None)
+            ex = me.get("extra_content") if isinstance(me, dict) else None
+    if ex is not None and not isinstance(ex, dict) and hasattr(ex, "model_dump"):
+        try:
+            ex = ex.model_dump()
+        except Exception:  # noqa: BLE001
+            ex = None
+    return copy.deepcopy(ex) if isinstance(ex, dict) and ex else None
 
 
 def normalise_openai_response(data: Any, *, provider: str | None = None,
@@ -206,11 +233,15 @@ def assistant_message(turn: ToolTurn) -> dict:
     """
     msg: dict[str, Any] = {"role": "assistant", "content": turn.text or ""}
     if turn.tool_calls:
-        msg["tool_calls"] = [{
-            "id": c.id,
-            "type": "function",
-            "function": {"name": c.name, "arguments": json.dumps(c.arguments)},
-        } for c in turn.tool_calls]
+        msg["tool_calls"] = []
+        for c in turn.tool_calls:
+            d = {"id": c.id, "type": "function",
+                 "function": {"name": c.name, "arguments": json.dumps(c.arguments)}}
+            # PRIVATE key: never sent as-is. llm_router._outbound_messages turns
+            # it into `extra_content` for Gemini and strips it for everyone else.
+            if c.extra:
+                d["_extra_content"] = copy.deepcopy(c.extra)
+            msg["tool_calls"].append(d)
     return msg
 
 
