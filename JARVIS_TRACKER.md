@@ -758,6 +758,40 @@ run on the desk.
   - **For Kaustav:** the same log line is a real dead leg if `.env` sets
     `GROQ_VISION_MODEL=qwen/qwen3.6-27b`. `.env` is not read by this session.
     Check it; delete the line or set `qwen/qwen3.8-27b`.
+- **No claim of sight without a frame from this turn** (`brain.py`,
+  `modules/fast_path.py`). At `desk-20261116-000001.log:222` the reply was "Yes,
+  the camera feed is active, Sir — I can see the live image." The only action
+  that had run was `hud_open_widget`, and no frame was taken. Replayed on the old
+  code, the claim guard returned that sentence byte-identical, with or without
+  action evidence.
+  - New `_SIGHT_CLAIM_RE` / `_claims_sight` in the shared predicate
+    `_sentence_is_unfounded`, so all three reply paths (`process_command`,
+    `process_stream`, `process_command_stream`) apply it. Scoped to physical
+    sight: "I can see why", "the error in the file", "looking at the logs",
+    "I see what you mean" pass.
+  - Admitted only on `look_ran`, a parameter the caller sets for the turn being
+    guarded and never read from working memory. A look two turns back does not
+    count. Both callers pass `look_ran=False` as a literal, because they guard
+    the no-action reply. A `look` result is spoken through
+    `synthesize_info_gen`, which this guard never sees.
+  - When only sight was cut, the fallback is "I haven't taken a look yet, Sir —
+    ask me to look and I'll take a frame from the camera."
+  - `_LOOK_RE` now takes "tell me what you see" / "describe what you see";
+    the negation list adds logs, terminal, output, error, traceback, diff.
+  - The ambient prompt block no longer says "use this data directly" for "what
+    am I holding". It sends that question to `look`, and tells the model to say
+    "the room camera last reported", never "I can see".
+  - `test_conversational_truthfulness` **151/151** (+7 tests): the exact :222
+    reply after `hud_open_widget` loses only the sight clause; the same reply
+    with `look_ran=True` is byte-identical; a look in the previous turn
+    admits nothing, also through the real `process_stream`; 7 sight phrasings
+    cut, 10 figurative ones kept; an AST check that every caller passes
+    `look_ran=False`. A raising test now counts as a failure instead of
+    stopping the run. `test_desk_fixes` **72/72** (+8 checks).
+  - Against the pre-fix source: 126/137 and 68/72.
+  - Also green: `test_claims_guard` 103.
+  - **UNPROVED LIVE:** "can you see me" and "what am I holding" at the desk, to
+    check that the reply comes from a frame.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 

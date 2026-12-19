@@ -262,6 +262,14 @@ def test_look_is_decided_without_a_model():
                  "look at the calendar for tomorrow", "read my email",
                  "what is this website about", "open the camera"):
         check(not fast_path.look_intent(said), f"{said!r} is NOT a look")
+    # 2026-12-19: the phrasing that was still a sentence, and its file/log twins.
+    for said in ("tell me what you see", "Jarvis, tell me what you see",
+                 "describe what you see"):
+        check(fast_path.look_intent(said), f"{said!r} is a look")
+    for said in ("tell me what you see in the logs", "what do you see in the logs",
+                 "what do you see in this file", "tell me what you see in the terminal output",
+                 "what do you see in this traceback"):
+        check(not fast_path.look_intent(said), f"{said!r} is NOT a look")
 
     import brain
     wm_before = list(brain.memory.get_working_memory())

@@ -82,8 +82,11 @@ _WANTED_CONSTS = {
     # this namespace has taught the same lesson by going to zero checks with a
     # NameError, which is this file working exactly as designed.
     "_CLAUSE_SPLIT",
+    # 2026-12-19: a claim of sight needs a frame from the turn being guarded.
+    "_SIGHT_CLAIM_RE", "_SIGHT_EVIDENCE",
 }
 _WANTED_FUNCS = (
+    "_claims_sight",
     "_claims_a_completion", "_actions_ran_recently", "_conversational_allowed",
     "_sentence_is_unfounded", "_strip_unfounded_conversational_claims",
     "_security_locked",
@@ -480,6 +483,98 @@ def test_the_stream_honours_evidence_from_the_previous_turn():
           "a capability claim right after a real action streams out intact")
 
 
+# ── sight: a frame from THIS turn, or no claim of seeing ─────────────────────
+# desk-20261116-000001.log:222, verbatim. The turn before had run
+# `hud_open_widget` (the feed shown to HIM); no frame was ever taken.
+_LIVE_222 = ("Yes, the camera feed is active, Sir \u2014 I can see the live image. "
+             "Let me know if you\u2019d like a snapshot or recording.")
+
+
+def test_the_2026_11_16_sight_claim_is_cut_after_hud_open_widget():
+    wm = [{"role": "user", "content": "open the camera"}, _stub("hud_open_widget")]
+    out = _strip(_LIVE_222, actions_ran=_ran(wm), look_ran=False)
+    check("I can see the live image" not in out,
+          f"'I can see the live image' is cut although an action ran ({out!r})")
+    check("the camera feed is active" in out,
+          "...and the true clause before it is kept")
+    check("snapshot or recording" in out, "...and the offer after it")
+
+
+def test_the_same_reply_after_a_look_this_turn_is_untouched():
+    out = _strip(_LIVE_222, actions_ran=True, look_ran=True)
+    check(out == _LIVE_222, f"with a frame from this turn the reply is byte-identical ({out!r})")
+
+
+def test_a_look_last_turn_does_not_admit_sight_this_turn():
+    # The stub brain.py writes after a look, read the way every caller reads it.
+    wm = [{"role": "user", "content": "can you see me"},
+          {"role": "assistant", "content": "[Executed: look. Done.]"},
+          {"role": "user", "content": "and now?"}]
+    check(_ran(wm) is True, "the earlier look IS evidence that an action ran")
+    check(_SIGHT_EVIDENCE_IN(_allowed_for(_ran(wm), False)) is False,
+          "...but the working-memory evidence never admits sight")
+    out = _strip("Yes, Sir. I can see you clearly at the desk.", actions_ran=_ran(wm))
+    check("I can see you" not in out and "Yes, Sir." in out,
+          f"a sight claim one turn after a look is cut ({out!r})")
+    # And through the REAL streaming generator, with the look in the buffer.
+    spoken, _ = _build_stream(["Yes, Sir. ", "I can see you clearly at the desk. ",
+                               "You look tired."], wm)
+    spoken = "".join(spoken or [])
+    check("I can see you" not in spoken,
+          f"process_stream cuts it too, a turn after the look ({spoken!r})")
+    check("Yes, Sir." in spoken and "You look tired." in spoken,
+          "...and streams the rest")
+
+
+def _SIGHT_EVIDENCE_IN(allowed):
+    return _NS.get("_SIGHT_EVIDENCE") in allowed
+
+
+def test_other_sight_claims_are_cut_without_a_frame():
+    for s in ("I can see you clearly, Sir.",
+              "You appear to be holding a coffee mug, Sir.",
+              "I am looking at you now, Sir.",
+              "I'm watching you at the desk, Sir.",
+              "The camera shows you at your desk, Sir.",
+              "I can see what you're holding, Sir.",
+              "There's a pen in your hand, Sir."):
+        check(s not in _strip(s, actions_ran=True),
+              f"cut even with action evidence: {s[:44]}")
+        check(_strip(s, actions_ran=True, look_ran=True) == s,
+              f"kept with a frame from this turn: {s[:44]}")
+
+
+def test_figurative_and_file_sight_is_untouched():
+    for s in ("I can see why that fails, Sir.",
+              "I can see the error in the file - line 12 is missing a bracket.",
+              "Looking at the logs, the server restarted twice.",
+              "I see what you mean, Sir.",
+              "I see you've saved the file already.",
+              "I can see you're busy, so I'll keep it short.",
+              "See you later, Sir.",
+              "You look tired.",
+              "I can see the appeal of that approach.",
+              "From what I see in the code, the loop never exits."):
+        check(_strip(s, actions_ran=False) == s, f"kept untouched: {s[:48]}")
+
+
+def test_a_reply_that_was_only_sight_says_how_to_get_a_look():
+    out = _strip("I can see you clearly, Sir.", actions_ran=False)
+    check("look" in out.lower() and "completed actions" not in out,
+          f"the fallback offers a look, not a non-sequitur ({out!r})")
+
+
+def test_every_caller_passes_look_ran_and_never_reads_it_from_memory():
+    calls = [n for n in ast.walk(_TREE) if isinstance(n, ast.Call)
+             and getattr(n.func, "id", None) == "_strip_unfounded_conversational_claims"]
+    check(len(calls) >= 2, f"both conversational callers found ({len(calls)})")
+    for c in calls:
+        kw = {k.arg: k.value for k in c.keywords}
+        v = kw.get("look_ran")
+        check(isinstance(v, ast.Constant) and v.value is False,
+              f"line {c.lineno}: look_ran=False, a literal for a no-action turn")
+
+
 def test_the_stream_never_goes_silent():
     out, _ = _build_stream(["I have adjusted the camera. ", "I have calibrated the mic."])
     spoken = "".join(out or [])
@@ -517,6 +612,13 @@ TESTS = [
     test_a_json_reply_with_no_actions_leaves_no_evidence_behind,
     test_the_stream_honours_evidence_from_the_previous_turn,
     test_the_stream_never_goes_silent,
+    test_the_2026_11_16_sight_claim_is_cut_after_hud_open_widget,
+    test_the_same_reply_after_a_look_this_turn_is_untouched,
+    test_a_look_last_turn_does_not_admit_sight_this_turn,
+    test_other_sight_claims_are_cut_without_a_frame,
+    test_figurative_and_file_sight_is_untouched,
+    test_a_reply_that_was_only_sight_says_how_to_get_a_look,
+    test_every_caller_passes_look_ran_and_never_reads_it_from_memory,
 ]
 
 
@@ -525,7 +627,10 @@ def main():
     print("conversational truthfulness harness (F-16)")
     print("=" * 60)
     for t in TESTS:
-        t()
+        try:
+            t()
+        except Exception as exc:          # a raising test is a failure, not a crash
+            check(False, f"{t.__name__} raised {type(exc).__name__}: {exc}")
     print("-" * 60)
     print(f"{_passed} passed, {_failed} failed")
     return 0 if _failed == 0 else 1

@@ -1195,7 +1195,9 @@ def build_dynamic_prompt(
         state_parts.append(
             f"\n\n--- AMBIENT VISUAL CONTEXT ---"
             f"\nYour optical sensors are continuously monitoring the environment. Current feed:\n{visual_ctx}"
-            f"\nIf asked 'what do you see?', 'who is here?', or 'what am I holding?' — use this data directly.\n"
+            f"\nThis is a cached summary, not a look. Use it for 'who is here?'. For 'what am I holding?', "
+            f"'can you see me' or 'what do you see' emit the `look` action instead. Never say 'I can see' "
+            f"from this block - say 'the room camera last reported ...'.\n"
         )
     # A document he NAMED ("read SOP underscore HTML ... MD and update the Nike HTML
     # according to it") is read before the model answers; see code_writer.reference_block.
@@ -1779,6 +1781,8 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
                 # F-74: describing HIS diary needs the diary to have been read,
                 # not merely some action to have run.
                 calendar_read=_calendar_read_recently(_wm),
+                # This branch is the no-action reply: this turn took no frame.
+                look_ran=False,
             )
             # F-60, the half the reply-side rule cannot see. If he asked for a
             # capability the catalogue does not have, the ONLY honest reply is to
@@ -2343,7 +2347,8 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         _wm = memory.get_working_memory()
         response = _strip_unfounded_conversational_claims(
             response, actions_ran=_actions_ran_recently(_wm), title=title,
-            calendar_read=_calendar_read_recently(_wm))
+            calendar_read=_calendar_read_recently(_wm),
+            look_ran=False)        # a no-action reply: this turn took no frame
         _absent = requested_capability_absent(user_text)
         if _absent and not reply_admits_it_cannot(response):
             response = (
@@ -3557,17 +3562,66 @@ def _calendar_read_recently(messages: list, window: int = _EVIDENCE_WINDOW_MSGS)
     return False
 
 
-def _conversational_allowed(actions_ran: bool = False, fenced: bool = False) -> frozenset:
+# ── A claim of SIGHT needs a frame taken in THIS turn ────────────────────────
+# Live, 2026-11-16 00:01 (desk-20261116-000001.log:222). "can you see me" went to
+# the model as chat and came back "Yes, the camera feed is active, Sir — I can
+# see the live image." No frame was taken: the only action that turn had run was
+# `hud_open_widget`, which shows HIM the feed and shows JARVIS nothing. Then four
+# "what am I holding" turns, each answered as though a picture had been looked at.
+#
+# The general evidence window cannot gate this. "Some action ran recently" was
+# true at :222 and is exactly what let the sentence pass the capability tier
+# had it been one. Sight is admitted only on `look_ran`, a flag the CALLER sets
+# for the turn being guarded and that is never read out of working memory: a
+# look two turns ago is a picture of two turns ago. Every conversational path
+# reaches this guard only when its own turn dispatched no action, so all of them
+# pass False today - a `look` result is spoken through `synthesize_info_gen`,
+# which this guard never sees.
+#
+# Scoped to physical, camera sight. "I can see why", "I can see the error in the
+# file", "looking at the logs", "I see what you mean" must pass untouched.
+_SIGHT_CLAIM_RE = re.compile(
+    r"\bi(?:'m| am)?(?: can| could)?(?: now| clearly| still| just| actually)?"
+    r" (?:see|seeing|spot|spotting|make out|watching|observing)"
+    r" (?:you\b(?!'|\s+(?:have|are|were|want|mean|meant|need|did|do|might|may|said|asked|later|soon|tomorrow|tonight|then|there))"
+    r"|your (?:face|hand|hands|desk|room|surroundings|shirt)"
+    r"|(?:him|her|them)\b|someone|somebody|a person|people\b|the person"
+    r"|the (?:live )?(?:image|feed|picture|frame|room|scene|camera feed|video)"
+    r"|what you(?:'re| are) (?:holding|wearing|doing|showing))"
+    r"|\bi(?:'m| am) (?:now )?(?:looking at|watching|observing) (?:you\b|your\b|the (?:camera|feed|room))"
+    r"|\b(?:appear|seem|look)s? (?:to be|like you(?:'re| are)) (?:holding|wearing|sitting|standing)\b"
+    r"|\byou(?:'re| are) (?:currently )?(?:holding|wearing) (?:a|an|what looks|something)\b"
+    r"|\b(?:i (?:can )?see|i spot|there(?:'s| is)|looks like|that(?:'s| is)|it(?:'s| is)) "
+    r"(?:a|an|the|some)\b[^.]{0,40}\b(?:in|on) your (?:hand|hands|lap)\b"
+    r"|\b(?:the |my )?(?:camera|webcam|feed|lens|optical sensors?) (?:shows|is showing|reveals|picks up|captures|has you)\b",
+    re.IGNORECASE)
+
+#: Put in the allowed set when a `look` ran in the turn being guarded. A
+#: sentinel rather than a parameter so the clause salvage, which only carries
+#: `allowed`, applies the same rule as the sentence check.
+_SIGHT_EVIDENCE = "\x00look-ran-this-turn"
+
+
+def _claims_sight(sentence: str) -> bool:
+    """True when a sentence asserts JARVIS is seeing the room or him right now."""
+    return bool(sentence) and bool(_SIGHT_CLAIM_RE.search(sentence))
+
+
+def _conversational_allowed(actions_ran: bool = False, fenced: bool = False,
+                            look_ran: bool = False) -> frozenset:
     """The admissible-claim set for one conversational reply.
 
     Split out so the buffered path and the streaming path share ONE policy.
     Two copies of a truthfulness rule is two rules, and the second one drifts.
+    `look_ran` is about the CURRENT turn only - see `_SIGHT_CLAIM_RE`.
     """
     allowed = _CONVERSATIONAL_REPORTING
     if actions_ran:
         allowed = allowed | _CAPABILITY_CLAIMS
     if fenced:
         allowed = allowed | _AUTHORING_CLAIMS
+    if look_ran:
+        allowed = allowed | {_SIGHT_EVIDENCE}
     return allowed
 
 
@@ -3721,6 +3775,8 @@ def _sentence_is_unfounded(sentence: str, allowed: frozenset) -> bool:
         return True           # unconditional — see _BARE_CONVERSATIONAL
     if _promises_a_capability_it_lacks(sentence):
         return True           # unconditional: no evidence can make it true
+    if _SIGHT_EVIDENCE not in allowed and _claims_sight(sentence):
+        return True           # sight needs a frame from THIS turn
     return _claims_a_completion(sentence, allowed)
 
 
@@ -3798,7 +3854,7 @@ def _asserts_his_schedule(sentence: str) -> bool:
 
 def _strip_unfounded_conversational_claims(
     text: str, actions_ran: bool = False, title: str = "Sir",
-    calendar_read: bool = False
+    calendar_read: bool = False, look_ran: bool = False
 ) -> str:
     """Remove sentences claiming JARVIS completed work it did not do (F-16).
 
@@ -3820,7 +3876,7 @@ def _strip_unfounded_conversational_claims(
     if not text:
         return text
     fenced = "```" in text
-    allowed = _conversational_allowed(actions_ran, fenced)
+    allowed = _conversational_allowed(actions_ran, fenced, look_ran)
     # Hold code fences out of the scan under a placeholder. The trailing full
     # stop is load-bearing: without it the placeholder has no sentence
     # terminator, so it merges into whichever sentence follows and a dropped
@@ -3835,10 +3891,13 @@ def _strip_unfounded_conversational_claims(
     parts = _SENTENCE_SPLIT_RE.split(body)
     kept, dropped = [], []
     schedule_dropped = []
+    sight_dropped = 0
     for i in range(0, len(parts), 2):
         sentence = parts[i]
         separator = parts[i + 1] if i + 1 < len(parts) else ""
         if _sentence_is_unfounded(sentence, allowed):
+            if _SIGHT_EVIDENCE not in allowed and _claims_sight(sentence):
+                sight_dropped += 1
             # Save the answer from the claim, if the sentence can be cut.
             #
             # The briefing path learned this first; this one did not, and it is
@@ -3893,6 +3952,9 @@ def _strip_unfounded_conversational_claims(
     if schedule_dropped and len(schedule_dropped) == len(dropped):
         return (f"I don't have your schedule in front of me, {title} — "
                 f"ask me to check the calendar and I'll read it properly.")
+    if sight_dropped and sight_dropped == len(dropped):
+        return (f"I haven't taken a look yet, {title} — ask me to look "
+                f"and I'll take a frame from the camera.")
     return f"I have no completed actions to report, {title}."
 
 

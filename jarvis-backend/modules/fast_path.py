@@ -180,10 +180,12 @@ _LOOK_RE = re.compile(
     r"what (?:am i|i am|i'?m) (?:holding|wearing|showing|doing)|"
     r"what(?:'?s| is) (?:in )?my hand|what do i have in my hand|"
     r"what (?:do|can) you see(?: now| right now| here)?|"
-    r"describe what you see)\b")
+    # 2026-12-19: "tell me what you see" was a sentence, not a look.
+    r"(?:tell me|say|describe) what you (?:can )?see)\b")
 _LOOK_NEGATE_RE = re.compile(
     r"\b(?:why|how|when|if|whether|don'?t|do not|never|stop|screen|monitor|"
-    r"display|email|file|document|code|website|page)\b")
+    r"display|email|file|files|document|code|website|page|logs?|terminal|output|"
+    r"error|errors|traceback|diff)\b")
 _LOOK_MAX_CHARS = 80
 
 
