@@ -1034,6 +1034,51 @@ the working tree was clean.
     reasonable behaviours. One sample settles nothing either way. Whether
     git-03 should supply a message or score a clarifying question as a pass
     is a decision for Kaustav, not a code fault.
+- **WP-4.8 Step 1 run live at the desk, 2026-12-19, about 17:19 to 17:2x.**
+  The run was on the desk launched at 17:13, so the evidence is
+  `logs/desk-20261219-171317.log` (cited as `A:`). A second launch at 17:16
+  (`desk-20261219-171604.log`) never served anything. That log has no
+  per-line timestamps; every line from `A:238` on is after 17:19:01 (the
+  jsonl entry for `A:162`).
+  - **PROVED LIVE:**
+    - Exits, 3 of 4. All four locks were raised by voice ("lock the screen"
+      / "lock the desk again").
+      - Chord Ctrl+Alt+Shift+U: lock `A:238`, closed `A:247`.
+      - Esc held 1.5 s: lock `A:261`, closed `A:266`.
+      - Voice "unlock the desk", twice: lock `A:283` to unlock `A:304-308`;
+        lock `A:331` to unlock `A:361-365`.
+      - No overlay ignored terminate, and the kill fallback never fired.
+    - Preflight: 11 model ids alive, 4 of 4 Gemini keys accepted, no DEAD
+      leg (`A:47-48`). The 2026-11-16 boot reported a dead vision leg
+      (`desk-20261116-215809.log:44`). This is consistent with `2308c0f`,
+      and with `.env` setting neither `GROQ_VISION_MODEL` nor the legacy
+      `GEMINI_API_KEY`. Ollama was not running, by choice (`A:45`).
+    - Camera opened once, shared source 0 (`A:179-180`); the stream answered
+      200 twice (`A:182-183`). No "no device present" line on this desk.
+      The open time is not logged, so the 8.0 s budget is not measured.
+    - Face login matched (`A:191`).
+  - **STILL OPEN:**
+    - Exit 4, the typed `JARVIS_UNLOCK_CODE`, was not attempted. The code is
+      configured (`A:26`).
+    - Google is unauthorised: `invalid_grant` on every refresh, `A:61`
+      through `A:675`. Re-authorise at the keyboard.
+    - `npm run electron:dir` exited 1, and the launcher fell back to the
+      browser HUD. The npm error is not in any log.
+  - **Three new defects found live:**
+    - (a) "close yourself" became `close_app` "JARVIS", tier AUTO
+      (`A:434`). With no `jarvis.exe` running it fell back to closing every
+      window whose title contains "JARVIS": "Closed 2 window(s)" (`A:418-440`).
+      Which two is not logged.
+    - (b) Two launches at once. `start_jarvis.ps1` started a second desk
+      while one was already serving port 8000. "Backend is up" was the old
+      desk's `/health`. The new server failed to bind 15 times
+      (`desk-20261219-171604.log:43` …), and each attempt booted the mic,
+      the cloud bridge and Telegram before tearing down. The old desk lost
+      its mic input at 17:19:01 (`A:162`). The watchdog gave up at 17:20:46
+      and sent Kaustav a Telegram alert (`:863-865`).
+    - (c) Every chord or Esc exit printed `Fatal Python error:
+      _enter_buffered_busy … <stdin>` (`A:248`, `A:270`). The overlay still
+      closed.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
