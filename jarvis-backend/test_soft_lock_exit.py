@@ -214,6 +214,128 @@ def test_the_overlay_still_names_its_exits():
           "about is one he does not have")
 
 
+# ── 2026-12-19 · release() keeps the lock until the overlay is really gone ────
+# It cleared its handle BEFORE terminating and reported success on the terminate
+# call alone, so an overlay that ignored terminate stayed up while is_up() read
+# False - and the bare word "unlock" is only honoured while is_up() is True.
+
+class _Proc:
+    """A Popen-shaped fake. `dies_on` names the calls that end it."""
+
+    def __init__(self, dies_on=("terminate",), terminate_raises=False, wait_cap_s=None):
+        self.alive = True
+        self.dies_on = set(dies_on)
+        self.terminate_raises = terminate_raises
+        self.wait_cap_s = wait_cap_s
+        self.calls = []
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if self.terminate_raises:
+            raise OSError("access denied")
+        if "terminate" in self.dies_on:
+            self.alive = False
+
+    def kill(self):
+        self.calls.append("kill")
+        if "kill" in self.dies_on:
+            self.alive = False
+
+    def wait(self, timeout=None):
+        import subprocess
+        import time
+        if self.alive:
+            time.sleep(min(timeout or 0, self.wait_cap_s or timeout or 0))
+            raise subprocess.TimeoutExpired("lock_overlay", timeout)
+        return 0
+
+
+def _with_overlay(proc, fn, term_s=0.01, kill_s=0.01):
+    from modules import soft_lock
+    saved = (soft_lock.TERMINATE_WAIT_S, soft_lock.KILL_WAIT_S)
+    soft_lock.TERMINATE_WAIT_S, soft_lock.KILL_WAIT_S = term_s, kill_s
+    try:
+        soft_lock.release()
+        soft_lock._proc = None
+        soft_lock.engage(lambda: proc)
+        return fn(soft_lock)
+    finally:
+        proc.alive = False
+        soft_lock.release()
+        soft_lock._proc = None
+        soft_lock.TERMINATE_WAIT_S, soft_lock.KILL_WAIT_S = saved
+
+
+def test_an_obedient_overlay_is_released_with_terminate_alone():
+    p = _Proc()
+    ok, up = _with_overlay(p, lambda sl: (sl.release(), sl.is_up()))
+    check(ok is True and up is False and p.calls == ["terminate"],
+          f"terminate is enough: released, not up, no kill ({p.calls})")
+
+
+def test_an_overlay_that_ignores_terminate_is_killed():
+    p = _Proc(dies_on=("kill",))
+    ok, up = _with_overlay(p, lambda sl: (sl.release(), sl.is_up()))
+    check(ok is True and up is False and p.calls == ["terminate", "kill"],
+          f"terminate ignored: kill follows and the lock is released ({p.calls})")
+
+
+def test_a_terminate_that_raises_still_reaches_kill():
+    p = _Proc(dies_on=("kill",), terminate_raises=True)
+    ok = _with_overlay(p, lambda sl: sl.release())
+    check(ok is True and p.calls == ["terminate", "kill"],
+          f"a terminate that raises is not the end of it ({p.calls})")
+
+
+def test_an_overlay_that_survives_kill_still_reads_as_locked():
+    from modules import fast_path
+    p = _Proc(dies_on=())
+    ok, up, bare = _with_overlay(
+        p, lambda sl: (sl.release(), sl.is_up(), fast_path.explicit_unlock("unlock")))
+    check(ok is False, "release does not claim an unlock it could not perform")
+    check(up is True, "the overlay is still on screen, so is_up() still says so")
+    check(bare is True, "...so the bare word 'unlock' is still honoured on that screen")
+
+
+def test_an_overlay_that_already_exited_is_not_reported_as_unlocked():
+    p = _Proc()
+    def run(sl):
+        p.alive = False                     # closed by the panic chord or the code
+        return sl.release(), sl._proc, p.calls
+    ok, handle, calls = _with_overlay(p, run)
+    check(ok is False and handle is None and calls == [],
+          "already gone: handle dropped, nothing terminated, and no unlock claimed "
+          "(so _unlock_desk goes on to the gesture daemon's lock)")
+
+
+def test_is_up_never_waits_behind_a_release():
+    import threading
+    import time
+    p = _Proc(dies_on=("kill",), wait_cap_s=0.3)
+
+    def run(sl):
+        t = threading.Thread(target=sl.release, daemon=True)
+        t.start()
+        time.sleep(0.05)                    # release is now inside wait()
+        started = time.monotonic()
+        up = sl.is_up()
+        took = time.monotonic() - started
+        t.join(3.0)
+        return up, took
+    up, took = _with_overlay(p, run, term_s=0.3, kill_s=0.3)
+    check(up is True and took < 0.05,
+          f"while release() waits, is_up() answers at once and still says locked ({took:.3f}s)")
+
+
+def test_the_only_caller_runs_release_off_the_event_loop():
+    src = (HERE / "action_engine.py").read_text(encoding="utf-8")
+    check("await asyncio.to_thread(self._unlock_desk, target)" in src,
+          "release() blocks for up to 4 s, and its one caller reaches it via to_thread")
+
+
 if __name__ == "__main__":
     tests = sorted(((n, f) for n, f in globals().items()
                     if n.startswith("test_") and callable(f)),

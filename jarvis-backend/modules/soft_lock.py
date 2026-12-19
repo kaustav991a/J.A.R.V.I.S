@@ -74,17 +74,69 @@ def engage(spawn: Optional[Callable[[], Any]] = None) -> "tuple[bool, str]":
     return True, f"Desk locked, Sir. To unlock, {way_out}."
 
 
-def release() -> bool:
-    """Drop the overlay. True if one was up."""
+#: How long to wait for the overlay to die after terminate(), then after kill().
+TERMINATE_WAIT_S = 2.0
+KILL_WAIT_S = 2.0
+
+
+def _forget(proc: Any) -> None:
+    """Drop our handle on `proc`, unless a newer overlay has replaced it."""
     global _proc
     with _lock:
-        proc, _proc = _proc, None
-    if proc is None or proc.poll() is not None:
+        if _proc is proc:
+            _proc = None
+
+
+def _gone(proc: Any, wait_s: float) -> bool:
+    """Wait up to `wait_s` for `proc` to exit. -> True once it has."""
+    try:
+        proc.wait(timeout=wait_s)
+    except Exception:  # noqa: BLE001 -- TimeoutExpired, or a handle with no wait()
+        pass
+    try:
+        return proc.poll() is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def release() -> bool:
+    """Drop the overlay. -> True only when one was up AND is now confirmed gone.
+
+    Review, 2026-12-19: this used to clear its handle BEFORE terminating, and
+    report success on the terminate call alone. An overlay that ignored the
+    terminate stayed on screen while `is_up()` read False, so the bare word
+    "unlock" (which fast_path only honours while a lock is up) stopped working
+    on the one screen it exists for. The handle is now kept until the process is
+    seen to exit, with kill() behind terminate(). Blocking: up to
+    TERMINATE_WAIT_S + KILL_WAIT_S, so call it off the event loop (its one caller,
+    action_engine._unlock_desk, runs under asyncio.to_thread). No lock is held
+    while waiting, so is_up() never blocks behind it.
+
+    An overlay that had ALREADY exited (the panic chord, the typed code) returns
+    False: nothing was unlocked here, and _unlock_desk then goes on to the gesture
+    daemon's lock rather than announcing an unlock this call did not perform.
+    """
+    with _lock:
+        proc = _proc
+    if proc is None:
+        return False
+    if proc.poll() is not None:
+        _forget(proc)
         return False
     try:
         proc.terminate()
     except Exception as exc:  # noqa: BLE001
         print(f"[SOFT LOCK] overlay terminate failed: {exc}", flush=True)
-        return False
+    if not _gone(proc, TERMINATE_WAIT_S):
+        print("[SOFT LOCK] overlay ignored terminate; killing it.", flush=True)
+        try:
+            proc.kill()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[SOFT LOCK] overlay kill failed: {exc}", flush=True)
+        if not _gone(proc, KILL_WAIT_S):
+            print("[SOFT LOCK] overlay is STILL on screen after kill; keeping its "
+                  "handle so the lock still reads as up.", flush=True)
+            return False
+    _forget(proc)
     print("[SOFT LOCK] desk unlocked.", flush=True)
     return True

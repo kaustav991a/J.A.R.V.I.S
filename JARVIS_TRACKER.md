@@ -594,6 +594,20 @@ run on the desk.
   on the watcher's own thread fails 5 of the 5 hung-window checks, and dropping
   the hard exit fails 3. **Owed live:** the chord with an elevated window
   focused, and the overlay actually ending when it is hung.
+- **`soft_lock.release()` keeps the lock until the overlay is gone**
+  (`modules/soft_lock.py`). It cleared its handle before terminating and
+  reported success on the terminate call alone, so an overlay that ignored
+  terminate stayed up while `is_up()` read False, and the bare word "unlock"
+  (honoured only while `is_up()`) stopped working on that screen. Now:
+  terminate → wait 2 s → kill → wait 2 s; the handle is dropped only once the
+  process is seen to exit, and no lock is held while waiting. One deliberate
+  difference from the reviewed plan: an overlay that had **already** exited
+  (panic chord, typed code) returns **False**, not True, so `_unlock_desk` goes
+  on to the gesture daemon's lock instead of announcing an unlock this call did
+  not perform. Callers audited: the only one is `action_engine._unlock_desk`
+  (`action_engine.py:1580`), reached through `asyncio.to_thread` at `:673`.
+  `test_soft_lock_exit` 31/31 (+9 checks), `test_voice_lock` 57/57. The pre-fix
+  `release()` swapped back in memory fails 3 of the new tests.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
