@@ -1147,6 +1147,11 @@ the working tree was clean.
     writes 100 bytes.
   - Also green: `test_soft_lock_exit` 31/31.
   - **UNPROVED LIVE:** a real chord or Esc exit has not been re-run.
+- **Baseline at `716d5de`, 2026-12-19:** `155/155 harnesses green | 6333
+  checks passed, 0 failed | 380.5s`, with no zero-check harness. That is 46
+  checks more than the 6287 baseline at `1ae62c1`, all from the three defect
+  commits; I have not split the 46 between them. The run took 92.8 s longer
+  than that baseline; I did not measure why.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
