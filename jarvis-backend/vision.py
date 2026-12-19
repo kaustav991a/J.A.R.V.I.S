@@ -308,6 +308,10 @@ def scan_for_faces(timeout=10, on_phase=None):
         elif frame_bus.active():
             provider = _BusFrames()
             print(f"[VISION] camera source: {frame_bus.source()} (shared)")
+        elif camera_owner.external_owner():
+            # the perception process owns the device: wait for its frames below
+            # rather than opening a capture it is about to need
+            _open_error = CameraError("busy", "the perception process owns the camera")
         else:
             sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM"))
             try:

@@ -54,19 +54,71 @@ OPEN_LOCK = threading.Lock()
 OPEN_LOCK_TIMEOUT_S = 8.0
 
 
+#: Slice of a stop-aware wait: how often a waiter re-checks its stop event.
+_STOP_POLL_S = 0.02
+
+
+def _acquire(timeout_s: float, stop: Optional[threading.Event]) -> bool:
+    if stop is None:
+        return OPEN_LOCK.acquire(timeout=max(0.0, timeout_s))
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while not stop.is_set():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        if OPEN_LOCK.acquire(timeout=min(_STOP_POLL_S, left)):
+            return True
+    return False
+
+
 @contextmanager
-def open_lock(timeout_s: Optional[float] = None):
+def open_lock(timeout_s: Optional[float] = None, stop: Optional[threading.Event] = None):
     """`with open_lock() as acquired:` - OPEN_LOCK with a bounded wait.
 
     Yields False (and holds nothing) when the lock was not free within
-    `timeout_s` (default: OPEN_LOCK_TIMEOUT_S, read at call time)."""
+    `timeout_s` (default: OPEN_LOCK_TIMEOUT_S, read at call time), or - when a
+    `stop` event is given - as soon as that event is set. The stop-aware form is
+    what lets `release()` be called by someone HOLDING the lock: the owner thread
+    it joins is never stuck in a lock wait it cannot leave."""
     wait = OPEN_LOCK_TIMEOUT_S if timeout_s is None else timeout_s
-    acquired = OPEN_LOCK.acquire(timeout=wait)
+    acquired = _acquire(wait, stop)
     try:
         yield acquired
     finally:
         if acquired:
             OPEN_LOCK.release()
+
+
+# ── an owner in ANOTHER process (P2, perception_worker) ──────────────────────
+# OPEN_LOCK is a threading lock: it serialises opens inside this process only. A
+# camera opened by the perception process cannot take it, so while P2 runs it is
+# the designated owner and nothing in this process opens the device - readers
+# take its frames off the bus (shared memory). The registration is a liveness
+# probe, not a flag, so a P2 that crashed or was stopped stops counting at once.
+_external_alive: Optional[Callable[[], bool]] = None
+
+
+def set_external_owner(alive: Optional[Callable[[], bool]]) -> None:
+    """Register (or with None, clear) the probe that says another process owns
+    the camera right now."""
+    global _external_alive
+    _external_alive = alive
+
+
+def external_owner() -> bool:
+    """True only while a registered external owner reports itself alive. A probe
+    that answers False or raises is dropped, so a dead P2 cannot block a reopen."""
+    global _external_alive
+    probe = _external_alive
+    if probe is None:
+        return False
+    try:
+        alive = bool(probe())
+    except Exception:  # noqa: BLE001
+        alive = False
+    if not alive and _external_alive == probe:
+        _external_alive = None
+    return alive
 
 
 _lock = threading.Lock()
@@ -103,11 +155,15 @@ def _run(open_fn: Callable[[], Any], clock: Callable[[], float],
     global _owning, _last_error, _thread
     cap = None
     try:
-        with open_lock() as acquired:
+        with open_lock(stop=_stop) as acquired:
             if not acquired:
+                if _stop.is_set():
+                    return              # released while waiting: nothing to open
                 _last_error = "camera busy (another opener held the open lock too long)"
             elif frame_bus.active():
                 return                  # someone opened it while we waited: read theirs
+            elif external_owner():
+                _last_error = "the perception process owns the camera"
             else:
                 try:
                     cap, source = open_fn()
@@ -172,6 +228,12 @@ def ensure(wait_s: float = 8.0, *, open_fn: Optional[Callable[[], Any]] = None,
     touch(clock())
     if frame_bus.active():
         return True                     # another owner (or ours) is already publishing
+    if external_owner():
+        # P2 owns the device: never open it from here, wait for its frames.
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline and not frame_bus.active():
+            time.sleep(0.02)
+        return frame_bus.active()
     ready = threading.Event()
     with _lock:
         if _thread is None or not _thread.is_alive():

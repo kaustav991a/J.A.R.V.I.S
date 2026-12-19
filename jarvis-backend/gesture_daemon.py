@@ -103,6 +103,55 @@ gesture_state: dict = {
     "ts": 0.0,
 }
 
+#: Back-off when the camera is busy with another opener (a face scan holds it for
+#: seconds), as opposed to absent (30 s).
+BUSY_RETRY_S = 2.0
+
+
+def open_gesture_camera(sources, cam_w: int, cam_h: int, cam_res, *, make=None):
+    """Open the gesture daemon's camera as ONE of the openers that share it.
+    -> (FrameSource, seq of the first frame, or 0).
+
+    Review 2026-12-19: this daemon opened its capture with no lock and no look
+    at the bus, so it raced the login scan and the HUD's on-demand owner for a
+    one-open USB webcam - the 12:19 failure again, through a third door. Now,
+    under `camera_owner.open_lock()`:
+      * the HUD feed's own owner is asked to hand the device over (this daemon is
+        the long-lived owner, and its publishes keep the HUD fed);
+      * any OTHER live owner (a face scan) is left alone: CameraError("busy"),
+        and the caller retries in BUSY_RETRY_S;
+      * one frame is read and published BEFORE the lock is let go, so the next
+        opener finds an owner rather than an empty bus;
+      * a fault after the open releases the capture (and its reader thread)
+        before re-raising.
+    """
+    from modules import camera_owner, frame_bus
+    from modules.gesture_camera import CameraError, make_frame_source
+    make = make or make_frame_source
+    with camera_owner.open_lock() as acquired:
+        if not acquired:
+            raise CameraError("busy", "another opener held the camera open lock too long")
+        if frame_bus.active():
+            if camera_owner.owning():
+                # stop-aware on both sides: its thread never waits on this lock
+                # in a way release() cannot end, so the join cannot stall us
+                camera_owner.release()
+            else:
+                raise CameraError("busy", f"the camera is in use by {frame_bus.source()}")
+        fs = make(sources, cam_w, cam_h, url_res=cam_res)
+        try:
+            seq, frame = fs.read_new(0, timeout=1.0)
+            if frame is not None:
+                frame_bus.publish(frame, source=str(fs.source))
+        except BaseException:
+            try:
+                fs.release()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+    return fs, (seq or 0)
+
+
 # discrete gesture intents -> a short label for the HUD/overlay action pulse.
 # Scroll is deliberately excluded (fires every frame — would spam broadcasts).
 _ACTION_LABEL = {
@@ -732,8 +781,7 @@ class GestureDaemon:
         import cv2
         from modules.face_gate import (
             AbsenceTracker, FaceGate, MotionDetector, StrangerConfirmer)
-        from modules.gesture_camera import (
-            CameraError, make_frame_source, parse_sources)
+        from modules.gesture_camera import CameraError, parse_sources
         from modules.gesture_engine import GestureConfig, GestureEngine
         from modules.gesture_pointer import PointerBackend
         from modules import frame_bus
@@ -744,12 +792,15 @@ class GestureDaemon:
         sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM", "0"))
         cam_w, cam_h, cam_res = _cam_res()
         try:
-            fs = make_frame_source(sources, cam_w, cam_h, url_res=cam_res)
+            fs, first_seq = open_gesture_camera(sources, cam_w, cam_h, cam_res)
         except CameraError as e:
             gesture_state["state"] = "camera_error"
-            print(f"[GESTURE] camera unavailable [{e.kind}] — retry in 30s\n{e}",
+            # "busy" is another opener holding the device (a face scan, a few
+            # seconds), not a missing camera: come back quickly.
+            wait_s = BUSY_RETRY_S if e.kind == "busy" else 30.0
+            print(f"[GESTURE] camera unavailable [{e.kind}] — retry in {wait_s:.0f}s\n{e}",
                   flush=True)
-            time.sleep(30.0)
+            time.sleep(wait_s)
             return
         # ── everything from here to the main loop must release the camera ────
         # `make_frame_source` has already opened a cv2.VideoCapture AND started a
@@ -822,7 +873,7 @@ class GestureDaemon:
                 pass
             raise
 
-        seq = 0
+        seq = first_seq
         try:
             while self.running:
                 # ---- state-tiered pacing (the optimisation core) ----
@@ -1215,7 +1266,15 @@ class PerceptionProxy:
                 self._teardown(graceful=False)
             import multiprocessing as mp
             import perception_worker
-            from modules import frame_bus, shm_frame
+            from modules import camera_owner, frame_bus, shm_frame
+            # P2 is about to open the camera from ANOTHER process, which this
+            # process's open lock cannot serialise. So: hand back any device this
+            # process holds for the HUD feed, then register P2 as the owner -
+            # with a liveness probe, so a P2 that dies stops counting at once.
+            try:
+                camera_owner.release()
+            except Exception as e:  # noqa: BLE001
+                print(f"[GESTURE] camera hand-over before P2 failed: {e}", flush=True)
             self._ctx = mp.get_context("spawn")
             self._evt_q = self._ctx.Queue(maxsize=self.EVT_QUEUE_MAX)
             self._ctl_q = self._ctx.Queue(maxsize=self.CTL_QUEUE_MAX)
@@ -1234,6 +1293,9 @@ class PerceptionProxy:
                 name="perception-p2", daemon=True)
             self.process.start()
             self.running = True
+            # registered only now: the probe reads running + process, and asked
+            # any earlier it would answer False and be dropped as dead
+            camera_owner.set_external_owner(self._owns_camera)
             self._started_t = self._last_event_t = time.monotonic()
             self._pump_stop = threading.Event()
             self._pump = threading.Thread(
@@ -1255,8 +1317,15 @@ class PerceptionProxy:
                 return
             self._teardown(graceful=True)
 
+    def _owns_camera(self) -> bool:
+        """Liveness probe for `camera_owner.external_owner()`: P2 owns the camera
+        only while it is running AND its process is alive."""
+        p = self.process
+        return bool(self.running and p is not None and p.is_alive())
+
     def _teardown(self, graceful: bool) -> None:
-        from modules import frame_bus
+        from modules import camera_owner, frame_bus
+        camera_owner.set_external_owner(None)       # P2 no longer owns the camera
         proc, self.process = self.process, None
         if proc is not None:
             if graceful and proc.is_alive():

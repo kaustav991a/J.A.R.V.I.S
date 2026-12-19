@@ -269,21 +269,38 @@ class AmbientVisionDaemon(SensorDaemon):
         got = frame_bus.latest()
         if got is not None:
             return got[0]
+        from modules import camera_owner
+
+        if camera_owner.external_owner():
+            return None             # the perception process owns it; its frames come via the bus
         import cv2
 
-        cap = cv2.VideoCapture(self.camera_url)
-        if not cap.isOpened():
-            return None
-        ret, frame = cap.read()
-        cap.release()
-        if not ret:
-            return None
-        # We just became the (momentary) camera owner, so publish what we took:
-        # a reader that arrives in the next 1.5s gets this frame instead of
-        # opening yet another capture. The HUD panel reads the bus too, so this
-        # is also what keeps a picture on screen when the gesture daemon is off.
-        frame_bus.publish(frame, source=self.camera_url)
-        return frame
+        # One opener at a time (review 2026-12-19): this momentary capture used to
+        # take no lock, so it raced the gesture daemon, the login scan and the HUD
+        # owner. A short wait only - it is a 6 s background tick, and skipping one
+        # costs nothing.
+        with camera_owner.open_lock(timeout_s=0.5) as acquired:
+            if not acquired:
+                return None
+            got = frame_bus.latest()            # someone published while we waited
+            if got is not None:
+                return got[0]
+            cap = cv2.VideoCapture(self.camera_url)
+            try:
+                if not cap.isOpened():
+                    return None
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    return None
+                # We just became the (momentary) camera owner, so publish what we
+                # took - BEFORE letting go of the lock: a reader that arrives in the
+                # next 1.5 s gets this frame instead of opening yet another capture.
+                # The HUD panel reads the bus too, so this is also what keeps a
+                # picture on screen when the gesture daemon is off.
+                frame_bus.publish(frame, source=self.camera_url)
+                return frame
+            finally:
+                cap.release()
 
     # ── one tick ───────────────────────────────────────────────────────────
     def _tick(self) -> None:

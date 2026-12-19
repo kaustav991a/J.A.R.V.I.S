@@ -445,11 +445,15 @@ def test_a_failed_session_setup_releases_the_camera():
     check(fn is not None, "_session found in gesture_daemon.py")
     if fn is None:
         return
-    # the line the capture is created on
+    # the line the capture is created on. Since 2026-12-19 `_session` opens it
+    # through `open_gesture_camera` (under camera_owner.open_lock; that function's
+    # own fault path is pinned in test_camera_owner.py).
     opened = min((n.lineno for n in _ast.walk(fn)
                   if isinstance(n, _ast.Call)
-                  and getattr(n.func, "id", None) == "make_frame_source"), default=None)
-    check(opened is not None, "make_frame_source call located")
+                  and getattr(n.func, "id", None) in ("make_frame_source",
+                                                       "open_gesture_camera")),
+                 default=None)
+    check(opened is not None, "the camera-open call located")
 
     # a handler that runs AFTER it and calls fs.release()
     guarded = False

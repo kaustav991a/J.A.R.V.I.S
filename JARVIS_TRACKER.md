@@ -623,6 +623,41 @@ run on the desk.
   pre-fix source, 8 checks fail (the two stuck-opener tests can only fail there
   by error, since the old code would wait forever). **Owed live:** time a real
   two-source open so 8 s is measured, not guessed.
+- **Every camera door now goes through the same lock, and P2 is a real owner**
+  (`gesture_daemon.py`, `ambient_vision.py`, `modules/camera_owner.py`,
+  `vision.py`). The gesture daemon and ambient vision opened the camera with no
+  lock: the 12:19 race through two more doors, dormant only because
+  `JARVIS_GESTURE=0` and `JARVIS_AMBIENT_VISION=0`.
+  - Gesture opens through new `open_gesture_camera()` under `open_lock()`. It
+    takes the device from the HUD feed's owner, backs off from a live face scan
+    with CameraError "busy" (retry 2 s, not 30), publishes a frame before letting
+    go, and releases the capture on any fault after the open.
+  - Ambient's one-frame capture runs under `open_lock(timeout_s=0.5)`: it
+    re-checks the bus inside, publishes before letting go, and releases in a
+    `finally`. If the lock is busy it skips the tick.
+  - **No stall between the lock and `release()`.** `open_lock(stop=...)` waits in
+    20 ms slices and leaves as soon as its stop event is set. So the HUD owner's
+    thread, waiting for the lock, ends at once when someone holding the lock
+    releases it, instead of riding out the 2 s join.
+  - **P2:** OPEN_LOCK is per-process, so the perception process is registered
+    as the owner through `camera_owner.set_external_owner(probe)` once it is
+    running. While the probe says it is alive, nothing in this process opens the
+    camera; the HUD feed, the scan and ambient wait for its frames. The probe is
+    `PerceptionProxy._owns_camera` (running AND process alive). A probe that
+    answers False or raises is dropped at once, so a crashed P2 cannot block a
+    reopen. `PerceptionProxy.start` releases the HUD owner before spawning and
+    `_teardown` clears the registration.
+  - `test_camera_owner` **68/68** (+34 checks, 6.8 s, 3 of 3 runs; summary now
+    `N/M passed.`). Against the pre-fix source: the release-under-lock race fails
+    on timing (`2.01s`), the ambient checks fail on behaviour (`opened=1`), and
+    the gesture and P2 tests fail because the API did not exist. Unchanged and
+    green: `test_gesture_engine` 91/91, `test_perception_proc` 91/91,
+    `test_ambient_presence` 62/62, `test_ambient_camera` 15/15,
+    `test_camera_stream` 13/13, `test_frame_bus` 30/30, `test_shm_frame` 30/30,
+    `test_login_scan` 27/27, `test_vision_lazy` 6/6. `test_gesture_camera` 61/61
+    after one structural check learned the new open call.
+  - **Owed live:** gestures on with the HUD feed open; a login scan while
+    gestures run; P2 mode (`JARVIS_PERCEPTION_PROC=1`) with the HUD feed.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
