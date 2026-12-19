@@ -685,6 +685,41 @@ run on the desk.
   - **UNPROVED LIVE:** no provider has been sent a widened schema. Gemini's
     handling of `["string","null"]` is still unknown, and its 400 cause is still
     unknown until the new log line shows it.
+- **Dry scorer: CONFIRM tools count, and a task can declare fixture replies,
+  for a DryEngine only** (goal 3, G3 part 2; `modules/agent_runner.py`,
+  `modules/dry_engine.py`, `run_evals.py`, `evals/agent_tasks.jsonl`).
+  `score_dry` could never score a CONFIRM tool. At the desk, the authorizer
+  waited 120 s for an approval nobody gives, and the call was denied before the
+  DryEngine saw it. Away, it was worse: the call was PARKED, which writes a real
+  task to `jarvis_tasks.db` and pings the owner's phone from a run meant to have
+  no side effects.
+  - New `make_dry_authorizer`. It runs every check (missing argument, schema,
+    precondition, BLOCK), then lets a CONFIRM call through without asking and
+    records it in `DryEngine.confirmed`. It raises TypeError for any engine that
+    is not a DryEngine. `run_agent_command` picks it on `isinstance(engine,
+    DryEngine)` alone, with no flag or env var. In a dry run, MCP tools are
+    recorded by the DryEngine rather than run.
+  - `DryEngine.fixtures` / `use_fixtures()` take per-task `dry_replies` from the
+    eval set. They are always marked `[dry run fixture - not this machine's
+    data]` and cleared by `reset()`. `score_live` never reads them.
+  - git-03 gets a `github_status` fixture. Its `expect` stays `["github_commit"]`:
+    adding `github_status` would let a status-only run score as a hit.
+  - Found on the way: on a full shelf, a plain `search_tools` only NAMES the
+    other tools ("Also available to load: github_commit"). The model has to call
+    `select:github_commit` to load one. The git-03 fake model takes that route.
+  - `test_dry_engine` **50/50** (+23 checks, 0.3 s, 3 of 3 runs).
+    `test_agent_governed`'s both-sides `authorize` guard does not see through
+    `elif`, so the branch is written `if dry / else (desk if at_desk else away)`;
+    the guard itself is unchanged.
+  - Against the pre-fix source: 27/36, and it took 241 s, because two at-desk
+    runs each sat out the 120 s confirm wait. `jarvis_tasks.db` was not written
+    (last write 2026-08-22).
+  - Also green: `test_agent_runner` 50/50, `test_agent_governed` 8/8,
+    `test_agent_yield` 15/15, `test_agent_metrics` 22/22 (the eval set stays
+    well-formed and retrieval stays a full score), `test_shelf_preload` 41,
+    `test_agent_core` 44/44, `test_mcp_bridge` 32/32.
+  - **Not run:** `run_evals.py --dry` and `--live`, both waiting on Kaustav's go.
+    UNPROVED LIVE.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 

@@ -507,6 +507,40 @@ def make_desk_authorizer(registry, send, confirms=None, timeout: float | None = 
     return authorize
 
 
+def make_dry_authorizer(registry, engine):
+    """DRY governance: every check runs, and a CONFIRM-tier call that passes them
+    is let through WITHOUT asking anyone - because nothing will execute it.
+
+    Why it exists (2026-12-19): `run_evals.py --dry` measures which tool the model
+    NAMES. A CONFIRM tool could never be counted - at the desk the authorizer
+    waited 120 s for an approval nobody gives and the call was denied before the
+    DryEngine saw it; away, the call was PARKED, which writes a real task to the
+    durable queue and pings the owner's phone from what is meant to be a
+    side-effect-free run.
+
+    Missing arguments, a schema problem, a refused precondition and a BLOCK tier
+    are still refused exactly as live: `allow_confirm=True` lifts only the
+    CONFIRM wait. Refuses outright for anything but a DryEngine, so a live engine
+    cannot be handed an authorizer that approves on its own.
+    """
+    from modules.dry_engine import DryEngine
+    if not isinstance(engine, DryEngine):
+        raise TypeError("make_dry_authorizer approves CONFIRM-tier calls unasked; "
+                        "it is for a DryEngine only")
+    base = registry.authorizer(allow_confirm=True)
+
+    async def authorize(call: ToolCall) -> Decision:
+        decision = base(call)
+        entry = registry.get(call.name)
+        if decision.allowed and entry is not None and entry.tier == "CONFIRM":
+            engine.confirmed.append(call.name)
+            return Decision(True, "CONFIRM (dry run: approved without asking - "
+                                  "nothing executes)")
+        return decision
+
+    return authorize
+
+
 def make_away_authorizer(registry, send, goal: str, *, parked: list,
                          notes: list, queue=None, notify=None,
                          max_parks: int = MAX_PARKS_PER_RUN):
@@ -614,14 +648,24 @@ async def run_agent_command(
         print(f"[AGENT] mcp: {len(mcp.names())} external tool(s) from "
               f"{len(mcp.servers)} server(s)", flush=True)
 
-    if at_desk:
-        authorize = make_desk_authorizer(searchable, send, confirms,
-                                         confirm_timeout)
+    # A dry run is decided by the ENGINE'S type and nothing else - no flag, no
+    # env var - so no live engine can ever reach the authorizer that approves
+    # on its own, or the fixture replies that only a DryEngine carries.
+    from modules.dry_engine import DryEngine
+    dry = isinstance(engine, DryEngine)
+    # One expression per side rather than elif: test_agent_governed proves every
+    # `if` assigns `authorize` directly on BOTH sides, and an elif is an else
+    # holding only another if. Away, nobody can be asked in the moment, so the
+    # call is parked durably and the phone pinged (phase 5); the loop still gets
+    # a refusal, because parked is not done.
+    if dry:
+        authorize = make_dry_authorizer(searchable, engine)
     else:
-        # Nobody to ask in the moment — park it durably and ping the phone
-        # (phase 5). The loop still gets a refusal: parked is not done.
-        authorize = make_away_authorizer(searchable, send, goal, parked=parked,
-                                         notes=notes, queue=queue, notify=notify)
+        authorize = (
+            make_desk_authorizer(searchable, send, confirms, confirm_timeout)
+            if at_desk else
+            make_away_authorizer(searchable, send, goal, parked=parked,
+                                 notes=notes, queue=queue, notify=notify))
 
     # Two-tier CONFIRM execution: an approved tool must run with
     # governance_bypass=True, or the engine would re-pend it and hand back a
@@ -667,6 +711,12 @@ async def run_agent_command(
             return await agent_core._maybe_await(inner_authorize, call)
 
     mcp_exec = mcp.executor() if mcp is not None else None
+    if dry and mcp_exec is not None:
+        # An external server is not the DryEngine: in a dry run its tools are
+        # recorded like any other and run nowhere.
+        async def mcp_exec(call: ToolCall):  # noqa: F811
+            return await engine.execute_with_retry(
+                {"action_type": call.name, "target": ""}, False, None)
 
     async def execute(call: ToolCall):
         if delegate_run is not None and call.name == delegate_name:

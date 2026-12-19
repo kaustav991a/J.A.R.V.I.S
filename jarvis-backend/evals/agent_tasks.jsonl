@@ -23,7 +23,7 @@
 {"id": "file-04", "prompt": "change the timeout value in that config file", "expect": ["edit_file"], "category": "files", "confirm": true}
 {"id": "git-01", "prompt": "what have i changed in the repository", "expect": ["github_status", "github_diff"], "category": "git"}
 {"id": "git-02", "prompt": "what did i commit recently", "expect": ["github_log"], "category": "git"}
-{"id": "git-03", "prompt": "commit these changes for me", "expect": ["github_commit"], "category": "git", "confirm": true}
+{"id": "git-03", "prompt": "commit these changes for me", "expect": ["github_commit"], "category": "git", "confirm": true, "dry_replies": {"github_status": "On branch main. Changes not staged for commit: modified: notes/todo.md (one line added: 'water the plants'). No untracked files."}}
 {"id": "web-01", "prompt": "what is the news about the budget today", "expect": ["tavily_search"], "category": "web"}
 {"id": "web-02", "prompt": "click the sign in button on the page", "expect": ["web_click"], "category": "web"}
 {"id": "web-03", "prompt": "type my address into the form field", "expect": ["web_type"], "category": "web"}

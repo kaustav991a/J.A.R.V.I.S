@@ -47,6 +47,20 @@ class DryEngine:
     calls: list = field(default_factory=list)
     #: Replies the model reads. Keyed by action_type; the default is generic.
     replies: dict = field(default_factory=dict)
+    #: Per-TASK replies declared in the eval set (`dry_replies`), keyed by
+    #: action_type. They exist for a task whose right answer is a SEQUENCE:
+    #: git-03 ("commit these changes") reads `github_status` first, and a status
+    #: reply that "returns no data" leaves the model asking what to commit
+    #: instead of committing (2026-12-19 dry run). Cleared by `reset()`, and
+    #: always marked as a fixture, so a transcript can never pass one off as a
+    #: real repository.
+    fixtures: dict = field(default_factory=dict)
+    #: CONFIRM-tier tools the dry authorizer let through without asking anyone
+    #: (agent_runner.make_dry_authorizer). Named by the model, executed nowhere.
+    confirmed: list = field(default_factory=list)
+
+    def use_fixtures(self, fixtures: dict | None) -> None:
+        self.fixtures = {str(k): str(v) for k, v in (fixtures or {}).items()}
 
     async def execute_with_retry(self, payload: dict, return_meta: bool = False,
                                  trace_id: str | None = None,
@@ -54,6 +68,15 @@ class DryEngine:
         action = str((payload or {}).get("action_type") or "unknown")
         target = str((payload or {}).get("target") or "")
         self.calls.append({"action_type": action, "target": target})
+
+        if action in self.fixtures:
+            body = self.fixtures[action]
+            if not body.startswith("[dry run"):
+                body = "[dry run fixture - not this machine's data] " + body
+            if return_meta:
+                return {"trace_id": trace_id, "state": "COMPLETED",
+                        "result": body, "used_fallback": False}
+            return body
 
         # It must read as FINISHED, or the model calls the same tool again.
         #
@@ -88,3 +111,5 @@ class DryEngine:
 
     def reset(self) -> None:
         self.calls.clear()
+        self.confirmed.clear()
+        self.fixtures = {}

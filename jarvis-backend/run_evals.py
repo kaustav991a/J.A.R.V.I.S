@@ -180,10 +180,17 @@ def score_dry(tasks: list, limit: int | None = None,
 
     for task in tasks[:limit]:
         engine.reset()
+        # Declared per task in the eval set and carried ONLY by the DryEngine:
+        # `score_live` never reads `dry_replies`, so a live run sees real data.
+        engine.use_fixtures(task.get("dry_replies"))
+        # A CONFIRM-tier call is approved without waiting: run_agent_command
+        # gives a DryEngine `make_dry_authorizer`, never the desk's 120 s prompt
+        # or the away path's park-and-ping.
         asyncio.run(agent_runner.run_agent_command(
             task["prompt"], engine, tool_set="files", send=send,
             presence="at_desk" if task.get("confirm") else "unknown"))
         called = engine.tools_called()
+        confirmed = list(engine.confirmed)
         expect = task.get("expect") or []
         expect = [expect] if isinstance(expect, str) else list(expect)
         hit = any(e in called for e in expect)
@@ -203,12 +210,15 @@ def score_dry(tasks: list, limit: int | None = None,
         # which for a dry run is the same fact as `hit`.
         results.append({"id": task.get("id"), "prompt": task["prompt"],
                         "expect": expect, "called": called,
+                        "confirmed": confirmed,
                         "hit": hit, "loaded": hit, "no_call": no_call,
                         "category": task.get("category", "uncategorised"),
                         "needs_context": _refers_to_earlier_turn(task["prompt"]),
                         "follow_up": _refers_to_earlier_turn(task["prompt"])})
         mark = "-" if no_call else ("\u2713" if hit else "\u2717")
         note = "   (no tool named - provider, not choice)" if no_call else ""
+        if confirmed:
+            note += f"   (CONFIRM approved unasked, dry: {confirmed})"
         print(f"  {str(task.get('id')):12} {mark} called={called}{note}")
     chose = [r for r in results if not r["no_call"]]
     print(f"\n  Of {len(results)} task(s), the model named a tool in "
