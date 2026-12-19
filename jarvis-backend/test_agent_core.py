@@ -307,6 +307,79 @@ def test_unknown_tool_name_is_corrected_with_the_real_names():
     assert res.ok
 
 
+_SEARCH_DEF = {"type": "function", "function": {
+    "name": "search_tools",
+    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}}
+
+
+def test_the_unknown_tool_repair_says_how_to_load_it_when_search_is_on():
+    script = Script(turn_with(call(name="github_status")), answer())
+    run(ac.run_agent_loop("go", TOOLS + [_SEARCH_DEF], lambda c: "ok", call_model=script))
+    msg = script.seen_messages[1][-1]["content"]
+    assert "unknown tool 'github_status'" in msg
+    assert "search_tools with select:" in msg, msg
+
+
+def test_the_unknown_tool_repair_never_mentions_a_search_the_run_lacks():
+    script = Script(turn_with(call(name="github_status")), answer())
+    run(ac.run_agent_loop("go", TOOLS, lambda c: "ok", call_model=script))
+    msg = script.seen_messages[1][-1]["content"]
+    assert "select:" not in msg and "search_tools" not in msg, msg
+
+
+def test_a_groq_off_shelf_refusal_is_repaired_then_loaded_then_called():
+    """git-03, 2026-12-19: Groq refused a call to an unloaded tool and the whole
+    turn escalated. Router + loop together: the refusal becomes a repair, the
+    model loads the tool with select:, calls it, and answers."""
+    import types
+    from modules import agent_tools as at
+    from modules import llm_router as lr
+    from modules.agent_core import AgentLimits
+    from modules.agent_search import ToolShelf
+    from test_tool_call import _FakeGroq, _off_shelf, _resp, _msg
+    from agent_tier_fixture import TIERS
+
+    def tc_call(cid, name, args):
+        import json
+        return {"id": cid, "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}
+
+    client = _FakeGroq(
+        _off_shelf("find_file"),
+        _resp(_msg(None, [tc_call("g1", "search_tools", {"query": "select:find_file"})])),
+        _resp(_msg(None, [tc_call("g2", "find_file", {"name": "notes.md"})])),
+        _resp(_msg("It is at C:/x/notes.md.", None), finish="stop"))
+    seen = []
+
+    class Engine:
+        async def execute_with_retry(self, payload, *a, **kw):
+            seen.append(payload["action_type"])
+            return {"result": "C:/x/notes.md", "state": "COMPLETED"}
+
+    reg = at.build_default_registry(lambda a: TIERS.get(a, "BLOCK"))
+    shelf = ToolShelf(reg, base=["system_status"], max_tools=8)
+    sent = []
+
+    def call_model(messages, tools, **kw):
+        sent.append(list(messages))
+        return lr.universal_tool_call(messages, tools, provider="groq")
+
+    orig = lr.run_with_key_rotation
+    lr.run_with_key_rotation = lambda fn: fn(client)
+    try:
+        res = run(ac.run_agent_loop(
+            "where is notes.md", [], reg.executor(Engine()), shelf=shelf,
+            authorize=reg.authorizer(), call_model=call_model,
+            limits=AgentLimits(max_steps=6)))
+    finally:
+        lr.run_with_key_rotation = orig
+    assert res.ok and res.stop_reason == ac.ANSWERED, (res.stop_reason, res.error)
+    assert seen == ["find_file"], seen
+    assert client.calls == 4, client.calls
+    repair = sent[1][-1]["content"]
+    assert "unknown tool 'find_file'" in repair and "select:" in repair, repair
+
+
 # ---- governance: checked before EVERY execution -------------------------- #
 
 def test_no_tool_call_ever_skips_governance():

@@ -817,6 +817,99 @@ def test_a_gemini_invalid_key_400_still_rotates():
     assert len(posts) == 2 and turn.ok, "a 5xx rotates as before"
 
 
+# ── Groq off-shelf tool_use_failed (git-03 dry run, 2026-12-19) ───────────────
+# Groq refused a call to a tool the model knew of but had not loaded, and the
+# router escalated the WHOLE turn (Gemini 4 keys, then OpenRouter).
+
+def _groq_400(message, code="tool_use_failed"):
+    import groq
+    import httpx
+    body = {"error": {"message": message, "type": "invalid_request_error", "code": code}}
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp = httpx.Response(400, request=req, json=body)
+    return groq.BadRequestError(f"Error code: 400 - {body}", response=resp, body=body)
+
+
+def _off_shelf(tool):
+    return _groq_400("Tool call validation failed: attempted to call tool "
+                     f"'{tool}' which was not in request.tools")
+
+
+class _FakeGroq:
+    """Stands in for the Groq SDK client; each create() takes the next item."""
+
+    def __init__(self, *outcomes):
+        self.outcomes, self.calls = list(outcomes), 0
+        self.chat = types.SimpleNamespace(
+            completions=types.SimpleNamespace(create=self._create))
+
+    def _create(self, **kw):
+        self.calls += 1
+        item = self.outcomes.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _with_groq(client, fn):
+    orig = lr.run_with_key_rotation
+    lr.run_with_key_rotation = lambda call_fn: call_fn(client)
+    try:
+        return fn()
+    finally:
+        lr.run_with_key_rotation = orig
+
+
+def _cascade(client):
+    """universal_tool_call with a fake Groq and a Gemini spy behind it."""
+    gemini_calls = []
+    orig_m = lr._tool_call_gemini
+
+    def gem(*a, **k):
+        gemini_calls.append(1)
+        return tc.normalise_openai_response(_resp(_msg("gemini answered")), provider="gemini")
+
+    lr._tool_call_gemini = gem
+    try:
+        with _EnvGuard(GEMINI_API_KEYS="k", GEMINI_API_KEY="", OPENROUTER_API_KEY="",
+                       NVIDIA_API_KEY=""):
+            turn = _with_groq(client, lambda: lr.universal_tool_call(
+                [{"role": "user", "content": "x"}], TOOLS))
+    finally:
+        lr._tool_call_gemini = orig_m
+    return turn, gemini_calls
+
+
+def test_a_groq_off_shelf_refusal_comes_back_as_a_repairable_call():
+    client = _FakeGroq(_off_shelf("github_status"))
+    turn, gemini_calls = _cascade(client)
+    assert gemini_calls == [], "the turn must not escalate to Gemini"
+    assert client.calls == 1, "one request, no retry"
+    assert turn.ok and turn.provider == "groq", turn
+    assert [c.name for c in turn.tool_calls] == ["github_status"], turn.tool_calls
+    assert turn.tool_calls[0].arguments == {} and turn.tool_calls[0].ok
+    assert turn.tool_calls[0].id.startswith("groq_rejected_")
+    again, _ = _cascade(_FakeGroq(_off_shelf("github_status")))
+    assert again.tool_calls[0].id != turn.tool_calls[0].id, "ids are unique per refusal"
+
+
+def test_off_shelf_names_with_hyphens_and_colons_are_recovered():
+    for name in ("github-status", "mcp:fs_read", "a.b/c"):
+        turn = _with_groq(_FakeGroq(_off_shelf(name)), lambda: lr._tool_call_groq(
+            [{"role": "user", "content": "x"}], TOOLS, "auto", 0.2, 64, 5))
+        assert [c.name for c in turn.tool_calls] == [name], (name, turn.tool_calls)
+
+
+def test_any_other_groq_400_still_escalates():
+    for exc in (_groq_400("messages[1] is invalid", code="invalid_request_error"),
+                _groq_400("Failed to call a function. Please adjust your prompt."),
+                _groq_400("attempted to call tool 'x' which was not in request.tools",
+                          code="something_else")):
+        turn, gemini_calls = _cascade(_FakeGroq(exc))
+        assert gemini_calls == [1], (str(exc), gemini_calls)
+        assert turn.ok and turn.provider == "gemini"
+
+
 if __name__ == "__main__":
     import traceback
 

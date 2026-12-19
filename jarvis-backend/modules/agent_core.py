@@ -620,6 +620,12 @@ async def run_agent_loop(
             elif call.name not in tool_names:
                 problem = (f"unknown tool '{call.name}'. Available tools: "
                            + ", ".join(sorted(n for n in tool_names if n)))
+                # A tool the run can LOAD is not the same as one that does not
+                # exist: Groq refuses calls to unloaded tools (git-03, 2026-12-19),
+                # and the bare list above reads as "it does not exist".
+                if ags.SEARCH_TOOL_NAME in tool_names:
+                    problem += (". If it exists, load it first: "
+                                f"{ags.SEARCH_TOOL_NAME} with select:{call.name}")
             if problem:
                 repairs += 1
                 await emit("repair", problem=problem, attempt=repairs)

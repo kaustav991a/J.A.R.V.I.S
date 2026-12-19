@@ -971,6 +971,41 @@ the working tree was clean.
     `test_agent_schema` 27/27.
   - **UNPROVED LIVE:** no request carrying a signature, real or placeholder,
     has been sent to Gemini.
+- **Groq's off-shelf `tool_use_failed` is now a repair, not an escalation**
+  (`modules/llm_router.py`, `modules/agent_core.py`). This closes the second
+  fault above.
+  - `_tool_call_groq` catches a 400 whose body has `code ==
+    "tool_use_failed"` and a message matching `attempted to call tool
+    '([^']+)' which was not in request\.tools`. It returns
+    `ToolTurn(ok=True, provider="groq")` carrying that one call, with id
+    `groq_rejected_<8 hex>` and empty arguments. Every other 400 is re-raised
+    unchanged and escalates as before. `run_with_key_rotation` already
+    re-raised a 400 without rotating, so this costs exactly one request.
+  - `agent_core`'s existing unknown-tool repair (`:617-633`) then runs. The
+    assistant turn is already in history (`:560`), with the unloaded name and
+    the `groq_rejected_` id, and the repair is paired to it as a `tool` result.
+    Groq accepted history naming a tool missing from `request.tools` in the
+    git-03 run (`github_status` after eviction), so that replay is safe.
+  - When `search_tools` is in the run's tools, the repair now adds "If it
+    exists, load it first: search_tools with select:<the tool's name>", with
+    the tool's own name filled in. Runs without a search keep the old text.
+  - Trade-off: a Groq refusal now spends the run's single repair
+    (`max_repairs=1`, never reset). A second invalid call in the same run
+    ends it with `BAD_REQUEST` instead of escalating.
+  - `test_tool_call` **52/52** (+3): refusal becomes a repairable call with
+    a unique id, no retry and zero Gemini calls (spy); hyphen, colon, dot and
+    slash names are recovered; three other 400 shapes still escalate.
+    `test_agent_core` **47/47** (+3): the hint is present with `search_tools`
+    and absent without it; router and loop together (fake Groq SDK client,
+    real registry and shelf) go refusal, then repair, then
+    `select:find_file`, then `find_file`, then `answered`. Against HEAD: 4 of
+    the 6 fail (the escalation and no-hint tests pass on HEAD by design).
+  - Also green: `test_dry_engine` 50/50, `test_llm_failover` 70,
+    `test_agent_search` 32/32, `test_agent_schema` 27/27,
+    `test_shelf_preload` 46. The full suite has not been run since `1774133`.
+  - **UNPROVED LIVE:** the regex matches the one refusal text seen in
+    git-03, and Groq may word it differently. The 16.9 to 19.6 s Groq
+    latency is untouched, cause still unmeasured.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -24,6 +24,7 @@ or a generator of string chunks (stream=True). Two new optional kwargs were adde
 
 import os
 import json
+import re
 import time
 import threading
 import requests
@@ -1395,8 +1396,46 @@ def _tool_call_groq(messages, tools, tool_choice, temperature, max_tokens, timeo
         "max_tokens": max_tokens,
         "timeout": timeout,
     }
-    completion = run_with_key_rotation(lambda c: c.chat.completions.create(**kwargs))
+    try:
+        completion = run_with_key_rotation(lambda c: c.chat.completions.create(**kwargs))
+    except Exception as e:  # noqa: BLE001
+        tool = _groq_off_shelf_tool(e)
+        if tool is None:
+            raise
+        # git-03 dry run, 2026-12-19: the model named a tool it knew of but had
+        # not loaded, Groq refused the whole generation, and the router spent
+        # Gemini's four keys and OpenRouter on what is a MODEL mistake. Hand it
+        # back as the call the model tried: agent_core's unknown-tool repair
+        # then tells it what is loaded and how to load the rest.
+        from uuid import uuid4
+
+        from modules.tool_calls import ToolCall, ToolTurn
+        print(f"[ROUTER] Groq refused a call to unloaded tool '{tool}' — returning "
+              "it to the loop as a repair, not escalating.", flush=True)
+        return ToolTurn(ok=True, provider="groq", model=GROQ_TOOL_MODEL,
+                        finish_reason="tool_use_failed",
+                        tool_calls=[ToolCall(id=f"groq_rejected_{uuid4().hex[:8]}",
+                                             name=tool, arguments={})])
     return normalise_openai_response(completion, provider="groq", model=GROQ_TOOL_MODEL)
+
+
+_GROQ_OFF_SHELF_RE = re.compile(
+    r"attempted to call tool '([^']+)' which was not in request\.tools")
+
+
+def _groq_off_shelf_tool(exc: BaseException) -> str | None:
+    """The tool name, when `exc` is Groq's 400 `tool_use_failed` for a call to a
+    tool absent from `request.tools`; None for every other error."""
+    if getattr(exc, "status_code", None) != 400:
+        return None
+    body = getattr(exc, "body", None)
+    err = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        err = body if isinstance(body, dict) else None
+    if not err or err.get("code") != "tool_use_failed":
+        return None
+    m = _GROQ_OFF_SHELF_RE.search(str(err.get("message") or ""))
+    return m.group(1) if m else None
 
 
 def _tool_call_gemini(messages, tools, tool_choice, temperature, max_tokens, timeout):
