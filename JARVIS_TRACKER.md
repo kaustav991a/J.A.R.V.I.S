@@ -1010,6 +1010,30 @@ the working tree was clean.
   checks passed, 0 failed | 287.7s`, with no zero-check harness. That is 13
   checks more than the 6274 baseline at `1774133`: 12 are the new tests
   (`test_tool_call` +9, `test_agent_core` +3), and one is not attributed.
+- **git-03 re-checked dry after `cd50d33` + `1ae62c1`, 2026-12-19, approved
+  by Kaustav: MISS (0/1), and neither fix was exercised.**
+  - Same method as before: `score_dry` on git-03 alone, from a new scratch
+    script, `JARVIS_AGENT_METRICS=0`, nothing executed.
+    `jarvis_tasks.db` and `metrics/agent_runs.jsonl` timestamps were
+    unchanged by the run and the working tree stayed clean.
+  - The shelf again preloaded `github_commit`, leaving 0 free slots.
+  - Groq answered the single turn in 1.1 s with no tool call: "I'm ready to
+    commit the pending changes, but I need a commit message from you. What
+    would you like the commit message to be?"
+  - No `load_skill`, `search_tools`, `github_status` or `github_commit`; the
+    DryEngine recorded nothing and `confirmed` is empty. The scorer labels it
+    `no tool named - provider, not choice`. Agent ok, stop `answered`, run
+    took 1.1 s.
+  - No Gemini or OpenRouter turn, no off-shelf refusal, so no repair, and no
+    HTTP 4xx logged. The signature and repair paths stay proved only by
+    fakes: **UNPROVED LIVE**.
+  - **Why it missed:** the prompt is only "commit these changes for me" and
+    gives no message. The previous run at the same temperature (0.2) made up
+    "Add water the plants note"; this one asked instead. Asking is defensible
+    for a CONFIRM-tier write, so git-03 is now a coin flip between two
+    reasonable behaviours. One sample settles nothing either way. Whether
+    git-03 should supply a message or score a clarifying question as a pass
+    is a decision for Kaustav, not a code fault.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
