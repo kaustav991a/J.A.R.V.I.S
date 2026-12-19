@@ -26,7 +26,7 @@ two call sites and looked complete — and it was not. `_workspace_patch` reache
 the same files by a different road (`WorkspaceAgent.patch_file`), and
 `jarvis_key.dpapi` is JSON, so a find-and-replace corrupts it just as
 thoroughly as an overwrite. `workspace_agent`'s own sandbox does not help: its
-default roots are the repo and `F:\work`, so the key files are INSIDE it, and
+default roots are the repo and `F:\\work`, so the key files are INSIDE it, and
 its `_BLOCKED_EXTENSIONS` list covers `.exe` and `.zip` but not `.dpapi`,
 `.recovery`, `.enc`, `.db` or `.env`.
 

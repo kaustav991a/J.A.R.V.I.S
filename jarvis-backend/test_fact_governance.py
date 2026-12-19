@@ -327,8 +327,12 @@ def test_a_refused_record_is_kept_as_ciphertext_not_plaintext():
     it is generated from the opened payload. Every refusal path is walked here,
     because it only takes one message that quotes a value.
     """
+    # Every secret must be impossible to hit by chance in what IS allowed on disk:
+    # the record id (uuid4 hex) and ISO timestamps. A bare "4417" was not — it
+    # sat inside a uuid4 in roughly one run in three hundred (2026-12-19 triage),
+    # and the suite went red on a collision rather than a leak.
     _reset()
-    _assert_refused(_seal(who="STRANGER", user_text="the alarm code is 4417"))
+    _assert_refused(_seal(who="STRANGER", user_text="the alarm code is Q4417!Z"))
     _assert_refused(_seal(tier="superuser", user_text="the safe combination is 41-19-6"))
     _assert_refused(_seal(user_text="x" * (sink.MAX_FACT_CHARS + 1)))
     gm._rules[sink.ACTION_TYPE] = "BLOCK"
@@ -347,7 +351,7 @@ def test_a_refused_record_is_kept_as_ciphertext_not_plaintext():
     finally:
         conn.close()
 
-    for secret in ("alarm code", "4417", "STRANGER", "combination", "41-19-6",
+    for secret in ("alarm code", "Q4417!Z", "STRANGER", "combination", "41-19-6",
                    "superuser", "salary", "42 lakh", "x" * 40):
         assert secret not in dumped, f"{secret!r} was dead-lettered in the clear"
 

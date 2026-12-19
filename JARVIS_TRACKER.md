@@ -605,8 +605,18 @@ vision on the desk camera.
 **Baseline, 2026-12-19:** `154/155 harnesses green | 6089 checks passed, 1 failed
 | 457.9s`. The failure is `test_fact_governance.py`, at
 `test_a_refused_record_is_kept_as_ciphertext_not_plaintext`: `'4417' was
-dead-lettered in the clear`. **Open**, and not yet triaged as a leak or a
-collision.
+dead-lettered in the clear`. **CLOSED 2026-12-19: a collision, not a leak.**
+Replaying the test body 300 times twice caught `4417` only inside the record id,
+a uuid4 hex string (`"id": "76a365644b344177af87516458e0a4cb"`, in both the
+quarantine JSON and `ledger.drained.id`), about one run in 150–300. No other
+secret was ever found. The secret is now `Q4417!Z`, which cannot occur in hex or
+an ISO timestamp; every assertion is unchanged. After the fix: 300 replays, 0
+hits; `test_fact_governance` 33/33; `test_protected_paths` 70/70;
+`test_review_batch1` 31/31; `test_review_batch4` 29/29; `test_tracker_html`
+62/62. The `invalid escape sequence '\w'` SyntaxWarning was
+`modules/protected_paths.py:29` (`F:\work` in the docstring), now escaped; a
+compile of every `.py` under `jarvis-backend` with SyntaxWarning as an error
+passes. **The full suite was not re-run after this fix; deferred.**
 
 **A push redeploys the cloud gateway.** `0d10b87` changed `cloud_gateway.py` and
 `render.yaml` (the vision model id), and Render builds on `rootDir:
