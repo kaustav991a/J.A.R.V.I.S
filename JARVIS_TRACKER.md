@@ -1105,6 +1105,25 @@ the working tree was clean.
   - Also green: `test_failure_detection` 17/17, `test_agent_wave3` 22/22,
     `test_desk_fixes` 81/81.
   - **UNPROVED LIVE.**
+- **Defect (b) fixed: `start_jarvis.ps1` refuses to start a second desk.**
+  - Root cause: the watchdog was started (`:189-202`) without asking whether
+    the port was already served. The `/health` wait was then answered by
+    the desk already running.
+  - A guard before the main `try` (so its `finally` has nothing to clean
+    up), and so before Ollama and the watchdog: for `$Port` and
+    `$ControlPort`, a non-zero `Get-ListenerPid` prints "port N is already
+    served by pid P - a desk is already running. Stop it first (Ctrl+C in
+    its launcher window)" and exits 3.
+  - `Get-ListenerPid` returns a single integer, 0 when nothing listens
+    (`:108-114`). The launcher has no `-Stop` or `-Status` mode (`:19`).
+  - `test_launcher` **38/38** (+6 static checks): guard present with exit
+    3; covers both ports; names the pid; precedes `if ($WithOllama)` and
+    "Starting watchdog"; precedes the column-0 `try {`; no stop/status mode
+    it could block. Against HEAD: 33/38, all five guard checks failing (the
+    no-stop-mode check passes by design). A behavioural test was not
+    written: against a launcher without the guard it would start a real
+    desk.
+  - **UNPROVED LIVE:** a real second launch has not been tried.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

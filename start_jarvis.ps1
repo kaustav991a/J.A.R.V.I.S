@@ -161,6 +161,20 @@ function Wait-ForCtrlC {
     Write-Warn 'The watchdog exited on its own.'
 }
 
+# --- One desk at a time ------------------------------------------------------
+# Live desk run, 2026-12-19: a second launch started a second watchdog while a
+# desk already served this port. Its /health wait was answered by the OLD desk
+# ("Backend is up"), and its own server failed to bind 15 times, each attempt
+# taking the mic, the camera and the cloud bridge before tearing down. Checked
+# before the try below, so its cleanup has nothing of ours to undo.
+foreach ($p in @($Port, $ControlPort)) {
+    $owner = Get-ListenerPid ([int]$p)
+    if ($owner -ne 0) {
+        Write-Host "[JARVIS] ERROR: port $p is already served by pid $owner - a desk is already running. Stop it first (Ctrl+C in its launcher window), then start again." -ForegroundColor Red
+        exit 3
+    }
+}
+
 try {
     # --- Ollama (opt-in, best effort) -----------------------------------------
     $ollamaScript = $null

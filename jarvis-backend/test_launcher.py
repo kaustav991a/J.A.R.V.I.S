@@ -146,6 +146,53 @@ check("main.js keeps contextIsolation",
       lambda: "contextIsolation: true" in js and "nodeIntegration: false" in js)
 
 
+# ── one desk at a time (live desk run, 2026-12-19) ────────────────────────────
+# A second launch started a second watchdog while a desk already served port
+# 8000. "Backend is up" was the OLD desk's /health; the new server failed to
+# bind 15 times, grabbing the mic, camera and cloud bridge each time.
+# Static checks only: on a launcher WITHOUT the guard, a behavioural test would
+# start a real desk.
+
+def _guard_index():
+    """Index of the first code line that calls Get-ListenerPid and is followed,
+    within 6 lines, by an `exit 3`. -> -1 when there is none."""
+    for i, ln in enumerate(lines):
+        if "Get-ListenerPid" in ln and "function" not in ln:
+            if any(re.search(r"\bexit\s+3\b", x) for x in lines[i:i + 7]):
+                return i
+    return -1
+
+
+def _first_raw_line(needle):
+    for i, ln in enumerate(ps1.splitlines()):
+        if needle in ln:
+            return i
+    return -1
+
+
+def _guard_block():
+    i = _guard_index()
+    return "\n".join(ps1.splitlines()[max(0, i - 2):i + 7]) if i >= 0 else ""
+
+
+check("a desk already listening is refused with exit 3",
+      lambda: _guard_index() >= 0)
+check("the guard checks both the server port and the control port",
+      lambda: "$Port" in _guard_block() and "$ControlPort" in _guard_block())
+check("the refusal names the listening pid",
+      lambda: re.search(r"already served by pid \$\w+", _guard_block()))
+check("the guard runs before Ollama and before the watchdog starts",
+      lambda: 0 <= _guard_index() < _first_raw_line("if ($WithOllama)")
+      and _guard_index() < _first_raw_line("Starting watchdog"))
+check("the guard runs before the main try, so its cleanup has nothing to undo",
+      lambda: 0 <= _guard_index() < next(i for i, ln in enumerate(lines)
+                                          if ln.rstrip() == "try {"))   # column 0: the main block
+check("no -Stop/-Status mode exists for the guard to block "
+      "(if one is added, handle it above the guard)",
+      lambda: not re.search(r"\[switch\]\$(Stop|Status)\b", ps1)
+      or _first_raw_line("$Stop") < _guard_index())
+
+
 def parse_ok():
     exe = shutil.which("powershell.exe")
     if not exe:
