@@ -577,6 +577,41 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
+
+Backfilled 2026-12-19. These eight commits (`fd805ca` … `0d10b87`) landed after the
+entry below and were never written up here, which broke this document's third
+rule. **Every row is proven by harness only. None is proven live.** The desk logs
+written after them exist and have **not been audited**, so none is cited as proof:
+`desk-20261115-121735`, `desk-20261115-233746`, `desk-20261115-235710`,
+`desk-20261116-000001`, `desk-20261116-215809` (all in `jarvis-backend/logs/`).
+
+| Commit | What changed | Harness (checks, 2026-12-19 run) | Live |
+|---|---|---|---|
+| `fd805ca` | Seven faults read from `desk-20261115-031605.log`: hybrid is cloud by default with a local allowlist (`brain_mode.decide`); new `speech_sanitizer` keeps code, HTML and action JSON out of speech; new `code_writer` regenerates file content in its own call; barge-in stop is name + stop-word co-occurrence; new on-demand `camera_owner` for the HUD feed; app-launch focus polls up to 6 s; an explicit lock raises the new `soft_lock` overlay | new `test_camera_owner` (12), `test_code_writer` (39), `test_speech_sanitizer` (26), `test_voice_lock` (57); touched `test_barge_in`, `test_llm_failover`, `test_wake_kws` | UNPROVED LIVE. The 12:17 run used it and **found a regression it introduced** (camera, fixed in `92e26fe`) |
+| `92e26fe` | `camera_owner.OPEN_LOCK` serialises every camera open, so the HUD feed and the face scan no longer both get "no device"; `BASE_CORE` states what the router actually is | **none touched** | UNPROVED LIVE and UNHARNESSED |
+| `a866d91` | A bare "hey jarvis" within 1.2 s of speech start no longer stops "Yes, sir?" | `test_barge_in` | UNPROVED LIVE. Superseded by `49b8ce7` |
+| `49b8ce7` | No spoken stop is accepted in the first 1.2 s of an utterance, and nothing heard there is kept for pairing | `test_barge_in` (93) | UNPROVED LIVE |
+| `c6d47d1` | "Update that file" with a bare name returns to the path this session wrote, not the first workspace root that has one | `test_code_writer` | UNPROVED LIVE |
+| `84fd18b` | Any wording of "unlock the desk" is the `unlock_desk` action with no model asked; across results a stop needs the name first; new `spoken_path` (not wired in at this commit) | `test_barge_in`, `test_voice_lock` | UNPROVED LIVE |
+| `56fe4d0` | Lock overlay polls `GetAsyncKeyState`, so Ctrl+Alt+Shift+U or a 1.5 s Esc works with another window focused; dictated file names reach files; `code_writer` takes reference documents as specs; new `look` action (one camera frame, described by the vision cascade). **`governance.json`: `"look": "AUTO"`** — a camera frame is taken with no CONFIRM | new `test_desk_fixes` | UNPROVED LIVE |
+| `0d10b87` | Gestures inert until login completes (or "gestures on"); open-palm stop only while he is speaking; reticle smoothing and pinch hysteresis; vision cascade Groq first; Groq vision `qwen/qwen3.6-27b` → `qwen/qwen3.8-27b`; OpenRouter `:free` and NVIDIA ids swapped to ones that answered. Touches `cloud_gateway.py` and `render.yaml` | `test_desk_fixes` (64), `test_gesture_engine` (91), `test_boot_preflight` (104) | UNPROVED LIVE |
+
+**Owed live, with him at the desk:** the one-shot look; the panic chord with
+another window focused; gestures staying inert until login; "unlock" by voice;
+the wake-tail barge-in; "update that file" returning to the right path; qwen3.8
+vision on the desk camera.
+
+**Baseline, 2026-12-19:** `154/155 harnesses green | 6089 checks passed, 1 failed
+| 457.9s`. The failure is `test_fact_governance.py`, at
+`test_a_refused_record_is_kept_as_ciphertext_not_plaintext`: `'4417' was
+dead-lettered in the clear`. **Open**, and not yet triaged as a leak or a
+collision.
+
+**A push redeploys the cloud gateway.** `0d10b87` changed `cloud_gateway.py` and
+`render.yaml` (the vision model id), and Render builds on `rootDir:
+jarvis-backend`. Read `/health` after it.
+
 ### Barge-in was hearing his own voice — a spoken stop must now name him (2026-11-15)
 
 **The desk's audio, as he described it:** output is an external **FINGERS
