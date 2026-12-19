@@ -152,6 +152,59 @@ def test_a_mangled_name_still_reaches_the_real_file_and_the_prompt():
         wa.WORKSPACE_ROOTS[:] = old
 
 
+# desk-20261116-000001.log:461, verbatim.
+SAID_461 = "read SOP underscore HTML CSS JS MD and rewrite the Nike HTML according to it"
+REAL_SOP_CHARS = 28_528        # F:\work\SOP_HTML_SCSS_JS.md, measured 2026-12-19
+
+
+def test_a_long_reference_says_it_was_cut_and_by_how_much():
+    """The real SOP is 28,528 chars and the prompt preview held 12,000 of them with
+    no mark: the model picked the target file from 42% of the spec and could not
+    know there was more."""
+    wa, work, docs, old = _workspace()
+    try:
+        from modules import code_writer as cw
+        body = SOP + "".join(f"Rule {i}: keep the grid at 12 columns.\n" for i in range(2000))
+        body = (body[:REAL_SOP_CHARS - 20] + "\nTAIL-RULE-LAST-ONE\n")[:REAL_SOP_CHARS]
+        check(len(body) == REAL_SOP_CHARS, f"fixture is the real size ({len(body)})")
+        (work / "SOP_HTML_SCSS_JS.md").write_text(body, encoding="utf-8")
+        block = cw.reference_block(SAID_461)
+        n = getattr(cw, "REF_PREVIEW_CHARS", 12_000)
+        check("BEM class names" in block, "the head of the SOP is in the prompt")
+        check(f"first {n} of {REAL_SOP_CHARS} chars" in block,
+              f"the cut is stated with both counts (first {n} of {REAL_SOP_CHARS})")
+        check("the coding call receives the full document" in block,
+              "...and says where the rest goes")
+        check(len(block) < REAL_SOP_CHARS, "the preview is still a preview, not the whole file")
+        (work / "SOP_HTML_SCSS_JS.md").write_text(SOP, encoding="utf-8")
+        short = cw.reference_block(SAID_461)
+        check("BEM class names" in short and "chars; the coding call" not in short,
+              "a document that fits is not marked as cut")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
+def test_the_prompt_builder_carries_the_named_document():
+    """The wiring, not the helper: what the model is actually sent for the :461
+    sentence has the document in it."""
+    wa, work, docs, old = _workspace()
+    try:
+        import brain
+        prompt = brain.build_dynamic_prompt(
+            {"module": "CODER", "emotion": "CASUAL", "brevity_mode": False},
+            "KAUSTAV", "", "", "12:00 AM", "night", "CLEARED. Normal operations.",
+            "", "", "", include_actions=False, user_text=SAID_461)
+        check("DOCUMENTS HE NAMED" in prompt, "the named-document block is in the system prompt")
+        check("BEM class names" in prompt, "...with the SOP's text in it")
+        plain = brain.build_dynamic_prompt(
+            {"module": "CODER", "emotion": "CASUAL", "brevity_mode": False},
+            "KAUSTAV", "", "", "12:00 AM", "night", "CLEARED. Normal operations.",
+            "", "", "", include_actions=False, user_text="update the nike page with a bigger hero")
+        check("DOCUMENTS HE NAMED" not in plain, "no document named, no block")
+    finally:
+        wa.WORKSPACE_ROOTS[:] = old
+
+
 def test_workspace_read_finds_the_dictated_file():
     wa, work, docs, old = _workspace()
     try:

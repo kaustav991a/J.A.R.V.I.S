@@ -200,6 +200,23 @@ MAX_REFS = 3
 REF_MIN_SCORE = 0.78
 
 
+#: How much of each named document the CHAT prompt carries. The coding call gets
+#: up to MAX_REF_CHARS of it; this is only what the model chooses the target from.
+REF_PREVIEW_CHARS = 12_000
+
+
+def _preview(text: str) -> str:
+    """`text` cut to REF_PREVIEW_CHARS, saying so when it was cut.
+
+    The real SOP is 28,528 chars. Cut silently, the model read 42% of it as
+    though it were the whole spec.
+    """
+    if len(text) <= REF_PREVIEW_CHARS:
+        return text
+    return (f"{text[:REF_PREVIEW_CHARS]}\n(first {REF_PREVIEW_CHARS} of {len(text)} chars; "
+            f"the coding call receives the full document)")
+
+
 def reference_block(user_text: str) -> str:
     """The documents he named, as a prompt section - or "" when he named none.
 
@@ -216,7 +233,7 @@ def reference_block(user_text: str) -> str:
         return ""
     if not refs:
         return ""
-    body = "\n".join(f"<<<{n}\n{t[:12_000]}\n{n}>>>" for n, t in refs)
+    body = "\n".join(f"<<<{n}\n{_preview(t)}\n{n}>>>" for n, t in refs)
     return ("\n\n--- DOCUMENTS HE NAMED (already read for you; never ask him to paste them) ---\n"
             f"{body}\n")
 

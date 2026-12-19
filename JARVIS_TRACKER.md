@@ -792,6 +792,27 @@ run on the desk.
   - Also green: `test_claims_guard` 103.
   - **UNPROVED LIVE:** "can you see me" and "what am I holding" at the desk, to
     check that the reply comes from a frame.
+- **A named document that is cut for the prompt now says so**
+  (`modules/code_writer.py`). `reference_block` put the first 12,000 chars of
+  each named document into the chat prompt with no mark. The real
+  `F:\work\SOP_HTML_SCSS_JS.md` is 28,528 chars, so the model chose the target
+  file from 42% of the spec without knowing there was more. The coding call
+  itself was never short: it takes up to `MAX_REF_CHARS` (30,000).
+  - New `REF_PREVIEW_CHARS = 12_000`, plus `_preview()`, which appends "(first
+    N of M chars; the coding call receives the full document)" only when it
+    cuts.
+  - Replayed on the real workspace with this session's code, both 2026-11-16
+    transcripts (`000001:424`, `:461`) resolve to that file. The SOP half of
+    the PROVED FAIL was fixed by `0d10b87`; this is the remaining gap.
+  - `test_desk_fixes` **81/81** (+9 checks): a 28,528-char fake SOP carries
+    the marker with both counts, and a short one does not;
+    `build_dynamic_prompt(user_text=<the :461 sentence>)` contains `DOCUMENTS
+    HE NAMED` and the SOP text, which pins the wiring rather than the helper.
+  - Against HEAD before the edit: 79/81. The two marker checks fail; the
+    wiring check passes, as expected, because `0d10b87` had already wired it.
+  - Also green: `test_code_writer` 39.
+  - **UNPROVED LIVE:** the :461 sentence at the desk, to check the Nike page is
+    rewritten to the SOP without him being asked to paste it.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
