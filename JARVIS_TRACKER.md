@@ -1006,6 +1006,10 @@ the working tree was clean.
   - **UNPROVED LIVE:** the regex matches the one refusal text seen in
     git-03, and Groq may word it differently. The 16.9 to 19.6 s Groq
     latency is untouched, cause still unmeasured.
+- **Baseline at `1ae62c1`, 2026-12-19:** `155/155 harnesses green | 6287
+  checks passed, 0 failed | 287.7s`, with no zero-check harness. That is 13
+  checks more than the 6274 baseline at `1774133`: 12 are the new tests
+  (`test_tool_call` +9, `test_agent_core` +3), and one is not attributed.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
