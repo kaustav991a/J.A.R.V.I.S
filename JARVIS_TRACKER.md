@@ -856,6 +856,28 @@ run on the desk.
   - Also green: `run_evals.py` offline retrieval **40/40**, `test_shelf_preload`
     41, `test_agent_metrics` 22/22.
   - **UNPROVED:** git-03 has not been re-run `--dry`; that needs Kaustav's go.
+- **The shelf-preload harness now measures the runner's shelf; the true number
+  is 36/40, not 39/40** (`test_shelf_preload.py`). Its `_shelf` used
+  `extra=[]`. `run_agent_command` adds the skill loader as an extra
+  (`agent_runner.py:749-764`), which takes a slot. So the harness measured two
+  free preload slots where the runner has one, and reported 39/40 for a shelf
+  that really put the expected tool in front of the model 35 times in 40.
+  - `_shelf` now adds the runner's extras. A source check pins the runner's
+    `extra_defs` appends to exactly `delegate_def` and `loader`, and confirms
+    the eval never requests the delegate, so a new extra cannot be added
+    without this harness failing. The git-03 shelf now has one free slot, as
+    in the runner. The ceiling check counts the extras too.
+  - New check: git-03 at the desk has `github_commit` resident.
+  - `test_shelf_preload` **46/46**: resident for **36/40**. Against the
+    pre-`f450bde` `agent_search.py`: 44/46, **35/40**, with git-03 missing
+    and `github_status` holding the slot.
+  - **Still missing, decision owed:** `tv-03`, `tv-04`, `web-01`,
+    `partner-02`. All four lose because one free slot is too few. The options
+    are: a skill loader that does not take a preload slot, documenting
+    `select:<name>` for the model, or accepting it. Raising the 8-tool cap
+    would undo a deliberate limit.
+  - Also green: `run_evals.py` offline retrieval 40/40, `test_agent_search`
+    31/31.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 

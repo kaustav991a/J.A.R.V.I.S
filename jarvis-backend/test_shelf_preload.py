@@ -21,7 +21,11 @@ the query, filling only the slots that were already free. Measured across the
 eval's 40 tasks — the expected tool resident before the model's first turn:
 
     before the preload:   4/40  (10%)
-    after  the preload:  39/40  (97%)
+    after  the preload:  39/40  (97%)   <- measured with extra=[], see below
+
+    2026-12-19: re-measured on the shelf the runner really builds (the skill
+    loader takes a slot): 35/40, and 36/40 once aliases stopped matching
+    mid-word (`f450bde`). Misses left: tv-03, tv-04, web-01, partner-02.
 
 WHAT THIS HARNESS IS AND IS NOT
 -------------------------------
@@ -66,6 +70,24 @@ def _tasks():
             if l.strip()]
 
 
+def _runner_extras() -> list:
+    """The raw tool definitions `run_agent_command` puts on the shelf for an eval
+    run: the skill loader when skills are enabled. (The sub-agent delegate is the
+    only other one, and `score_dry` / `score_live` never ask for it.)
+
+    2026-12-19: this harness used `extra=[]`, so it measured TWO free preload
+    slots where the runner has ONE, and reported 39/40 for a shelf that really
+    put the expected tool in front of the model 35 times in 40. git-03 was one
+    of the hidden misses - the dry run that exposed it never reached
+    `github_commit`.
+    """
+    from modules import agent_runner as ar
+    if not ar.skills_enabled():
+        return []
+    loader = ar.skill_library().tool_def()
+    return [loader] if loader is not None else []
+
+
 def _shelf(goal: str, allow_confirm: bool, preload: bool):
     """A shelf built the way `agent_runner` builds one, with and without preload."""
     from modules import agent_runner as ar
@@ -74,7 +96,7 @@ def _shelf(goal: str, allow_confirm: bool, preload: bool):
 
     reg = agent_tools.default_registry()
     shelf = ToolShelf(reg, base=reg.set_names(ar.tool_set_for(goal)),
-                      max_tools=8, allow_confirm=allow_confirm, extra=[])
+                      max_tools=8, allow_confirm=allow_confirm, extra=_runner_extras())
     if preload:
         room = shelf.room()
         if room > 0:
@@ -152,11 +174,49 @@ def test_the_preload_respects_the_ceiling_and_the_base_set():
         base = set(reg.set_names(ar.tool_set_for(t["prompt"])))
         shelf = _shelf(t["prompt"], bool(t.get("confirm")), preload=True)
         resident = shelf.resident()
-        check(len(resident) + 1 <= 8,
-              f"{t['id']}: at most 8 tools including search_tools "
-              f"({len(resident) + 1})")
+        sent = len(resident) + len(shelf.extra) + 1
+        check(sent <= 8,
+              f"{t['id']}: at most 8 tools including the extras and search_tools "
+              f"({sent})")
         check(base <= set(resident),
               f"{t['id']}: the wired base set is never evicted")
+
+
+def test_the_harness_shelf_has_the_runners_extras():
+    """Parity, checked from the runner's SOURCE so a new extra cannot be added
+    there without this harness noticing."""
+    import ast
+
+    src = (HERE / "modules" / "agent_runner.py").read_text(encoding="utf-8",
+                                                           errors="replace")
+    fn = next(n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_agent_command")
+    appended = sorted(
+        ast.unparse(c.args[0]) for c in ast.walk(fn)
+        if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+        and c.func.attr == "append" and ast.unparse(c.func.value) == "extra_defs")
+    check(appended == ["delegate_def", "loader"],
+          f"the runner's extras are exactly the delegate and the skill loader ({appended})")
+    ev = (HERE / "run_evals.py").read_text(encoding="utf-8", errors="replace")
+    check("delegate=" not in ev,
+          "the eval never asks for the delegate, so the loader is the only eval extra")
+
+    from modules import agent_runner as ar
+    names = [d.get("name") or d.get("function", {}).get("name") for d in _runner_extras()]
+    want = (["load_skill"] if ar.skills_enabled() and ar.skill_library().tool_def()
+            else [])
+    check(names == want, f"the harness puts the same loader on its shelf ({names})")
+    shelf = _shelf("commit these changes for me", True, preload=False)
+    check(len(shelf.extra) == len(want) and shelf.room() == 1,
+          f"so the git-03 shelf has the runner's ONE free slot (room={shelf.room()})")
+
+
+def test_git_03_puts_github_commit_in_front_of_the_model():
+    """2026-12-19 dry run: `[AGENT] shelf preload for this goal: github_status`,
+    then 0 free slots, and `github_commit` was never named."""
+    shelf = _shelf("commit these changes for me", allow_confirm=True, preload=True)
+    check("github_commit" in shelf.resident(),
+          f"at the desk, git-03's one preload slot holds github_commit ({shelf.resident()})")
 
 
 def test_search_tools_is_still_offered_after_preloading():
