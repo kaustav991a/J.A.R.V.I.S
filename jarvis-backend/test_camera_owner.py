@@ -3,8 +3,12 @@
 Run: venv\\Scripts\\python.exe test_camera_owner.py
 """
 import modules.utf8_stdout  # noqa: F401  -- must be first
+import ast
+import pathlib
 import sys
+import threading
 import time
+import types
 
 from modules import camera_owner, frame_bus
 
@@ -119,11 +123,211 @@ def t_no_camera_is_an_honest_failure():
     check("...and does not claim the bus", not frame_bus.active() and not camera_owner.owning())
 
 
+# -- OPEN_LOCK (92e26fe) --------------------------------------------------------
+# Desk 2026-11-15 12:19: the HUD feed's owner and the login scan opened the same
+# USB webcam at the same instant, both were told "no device present", and the
+# scan was skipped. Each test below fails if OPEN_LOCK stops serialising opens.
+
+class SingleOpenDevice:
+    """A webcam that serves ONE open at a time, like the desk's USB camera.
+
+    An open that overlaps another open (or an open device) is refused the way the
+    real one refused: CameraError("busy", "no device present")."""
+
+    def __init__(self, open_s=0.2):
+        self._open_s = open_s
+        self._guard = threading.Lock()
+        self.busy = False
+        self.opens = 0
+        self.refusals = 0
+
+    def open(self):
+        from modules.gesture_camera import CameraError
+        with self._guard:
+            if self.busy:
+                self.refusals += 1
+                raise CameraError("busy", "no device present")
+            self.busy = True
+        time.sleep(self._open_s)            # a real open takes a while
+        self.opens += 1
+        device = self
+
+        class Cap(FakeCap):
+            def release(self):
+                self.released = True
+                device.busy = False
+        return Cap(), 0
+
+
+def _cleanup():
+    camera_owner.release()
+    wait_until(lambda: not camera_owner.owning(), 3.0)
+    frame_bus.clear()
+
+
+def t_owner_waits_for_an_opener_holding_the_lock():
+    _cleanup()
+    opened = []
+
+    def open_fn():
+        opened.append(1)
+        return FakeCap(), 0
+
+    camera_owner.OPEN_LOCK.acquire()       # another opener (the scan) is mid-open
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault(
+        "ok", camera_owner.ensure(wait_s=2.0, open_fn=open_fn)), daemon=True)
+    try:
+        t.start()
+        time.sleep(0.4)
+        check("OPEN_LOCK held elsewhere: the owner does not open the device",
+              len(opened) == 0, f"opened {len(opened)}x")
+        frame_bus.publish("scan-frame", source="scan")   # the other opener publishes...
+    finally:
+        camera_owner.OPEN_LOCK.release()                 # ...then lets go
+    t.join(3.0)
+    check("...then reads that opener's frames instead of opening its own",
+          result.get("ok") is True and len(opened) == 0,
+          f"ok={result.get('ok')} opened={len(opened)}")
+    _cleanup()
+
+
+def t_publish_happens_before_the_lock_is_released():
+    _cleanup()
+    opening = threading.Event()
+
+    def open_fn():
+        opening.set()
+        time.sleep(0.2)
+        return FakeCap(), 0
+
+    seen = {}
+
+    def second_opener():
+        opening.wait(2.0)
+        with camera_owner.OPEN_LOCK:
+            seen["active"] = frame_bus.active()
+
+    t = threading.Thread(target=second_opener, daemon=True)
+    t.start()
+    camera_owner.ensure(wait_s=3.0, open_fn=open_fn)
+    t.join(3.0)
+    check("whoever takes OPEN_LOCK next finds a frame already on the bus",
+          seen.get("active") is True, str(seen))
+    _cleanup()
+
+
+def t_single_open_device_is_opened_once():
+    """The 12:19 race, on the real paths: camera_owner.ensure() and the real
+    vision.scan_for_faces opener, started together on a one-open device. Only
+    the face detector and the device are fake."""
+    _cleanup()
+    import vision
+    from modules import gesture_camera
+
+    device = SingleOpenDevice()
+    saved = (gesture_camera.open_first_available, vision._get_login_identifier,
+             vision._accept_threshold, vision._largest_face_verdict, vision.cv2,
+             vision.get_known_identities)
+
+    class Gate:
+        def has_identities(self):
+            return True
+
+    gesture_camera.open_first_available = lambda sources, probe_timeout=1.5: device.open()
+    vision._get_login_identifier = lambda known: Gate()
+    vision._accept_threshold = lambda gate: 0.5
+    vision._largest_face_verdict = lambda gate, frame, threshold: (None, "KAUSTAV")
+    vision.cv2 = types.SimpleNamespace(destroyAllWindows=lambda: None)
+    vision.get_known_identities = lambda *a, **k: {"KAUSTAV": "fake.jpg"}
+    out = {}
+    start = threading.Barrier(2)
+
+    def hud():
+        start.wait()
+        out["hud"] = camera_owner.ensure(wait_s=3.0, open_fn=device.open)
+
+    def scan():
+        start.wait()
+        out["scan"] = vision.scan_for_faces(timeout=2.0)
+
+    try:
+        threads = [threading.Thread(target=f, daemon=True) for f in (hud, scan)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(8.0)
+        check("two openers at once: the device is opened exactly once, never refused",
+              device.opens == 1 and device.refusals == 0,
+              f"opens={device.opens} refusals={device.refusals}")
+        check("...the scan still identifies him", out.get("scan") == "KAUSTAV", str(out))
+        check("...and the HUD feed still gets frames", out.get("hud") is True, str(out))
+    finally:
+        (gesture_camera.open_first_available, vision._get_login_identifier,
+         vision._accept_threshold, vision._largest_face_verdict, vision.cv2,
+         vision.get_known_identities) = saved
+        _cleanup()
+
+
+def _with_lock_owner(tree, func_name, call_name):
+    """True when every call to `call_name` inside `func_name` sits under a
+    `with camera_owner.OPEN_LOCK` / `with OPEN_LOCK` block."""
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == func_name), None)
+    if fn is None:
+        return False
+    found = []
+
+    def is_lock(expr):
+        return ((isinstance(expr, ast.Name) and expr.id == "OPEN_LOCK")
+                or (isinstance(expr, ast.Attribute) and expr.attr == "OPEN_LOCK"))
+
+    def walk(node, under):
+        if isinstance(node, ast.With):
+            under = under or any(is_lock(i.context_expr) for i in node.items)
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
+            if name == call_name:
+                found.append(under)
+        for child in ast.iter_child_nodes(node):
+            walk(child, under)
+
+    walk(fn, False)
+    return bool(found) and all(found)
+
+
+def t_every_open_sits_inside_open_lock():
+    here = pathlib.Path(__file__).resolve().parent
+    vision_tree = ast.parse((here / "vision.py").read_text(encoding="utf-8"))
+    owner_tree = ast.parse((here / "modules" / "camera_owner.py").read_text(encoding="utf-8"))
+    check("vision.scan_for_faces opens the camera only inside OPEN_LOCK",
+          _with_lock_owner(vision_tree, "scan_for_faces", "open_first_available"))
+    check("camera_owner._run opens the camera only inside OPEN_LOCK",
+          _with_lock_owner(owner_tree, "_run", "open_fn"))
+
+
+def t_bus_reader_keeps_the_owner_alive():
+    import vision
+    camera_owner._last_viewer_t = 0.0
+    vision._BusFrames(poll_s=0.0).read()
+    check("a scan reading the bus counts as a viewer, so the owner does not idle out",
+          camera_owner._last_viewer_t > 0.0, str(camera_owner._last_viewer_t))
+
+
 if __name__ == "__main__":
     print("camera owner harness")
     for fn in (t_starts_only_when_the_bus_is_cold, t_never_competes_with_another_owner,
-               t_releases_when_the_viewer_leaves, t_no_camera_is_an_honest_failure):
-        fn()
+               t_releases_when_the_viewer_leaves, t_no_camera_is_an_honest_failure,
+               t_owner_waits_for_an_opener_holding_the_lock,
+               t_publish_happens_before_the_lock_is_released,
+               t_single_open_device_is_opened_once,
+               t_every_open_sits_inside_open_lock,
+               t_bus_reader_keeps_the_owner_alive):
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 -- a crash is one FAILED check
+            check(f"{fn.__name__} raised", False, f"{type(exc).__name__}: {exc}")
     print("-" * 60)
     print(f"{passed} passed, {total - passed} failed")
     sys.exit(0 if passed == total else 1)
