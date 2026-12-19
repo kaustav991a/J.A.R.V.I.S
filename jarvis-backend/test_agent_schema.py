@@ -307,6 +307,58 @@ def test_a_union_type_accepts_either_member():
     assert sch.validate_arguments("t", {"x": 5}, schema) is not None
 
 
+# ---- 2026-12-19: nullable optionals across the SHIPPING registry ----------- #
+
+_SCALARS = {"string", "integer", "number", "boolean"}
+
+
+def test_real_registry_is_widened_per_provider_without_mutation():
+    import copy
+    from modules.tool_calls import to_openai_tools
+    reg = at.build_default_registry(tiers())
+    defs = reg.defs(reg.names())
+    before = copy.deepcopy(defs)
+    widened = 0
+    for provider in ("groq", "openrouter", "nvidia"):
+        for d, wire in zip(defs, to_openai_tools(defs, provider=provider)):
+            schema = d["input_schema"]
+            props = wire["function"]["parameters"].get("properties", {})
+            required = set(schema.get("required") or [])
+            for name, spec in schema.get("properties", {}).items():
+                got = props[name]
+                if name in required:
+                    assert got.get("type") == spec.get("type"), (provider, d["name"], name)
+                elif spec.get("type") in _SCALARS:
+                    assert got["type"] == [spec["type"], "null"], (provider, d["name"], name)
+                    if "enum" in spec:
+                        assert None in got["enum"], (provider, d["name"], name)
+                    widened += 1
+    for d, wire in zip(defs, to_openai_tools(defs, provider="gemini")):
+        assert wire["function"]["parameters"] == d["input_schema"], d["name"]
+    assert defs == before, "the registry's own schemas were mutated"
+    assert widened > 0
+
+
+def test_github_status_with_a_null_repo_path_reaches_an_empty_target():
+    from modules.tool_calls import normalise_openai_response
+    reg = at.build_default_registry(tiers())
+    turn = normalise_openai_response({"choices": [{"message": {"content": None, "tool_calls": [
+        {"id": "c1", "type": "function",
+         "function": {"name": "github_status", "arguments": '{"repo_path": null}'}}]}}]})
+    c = turn.tool_calls[0]
+    assert reg.missing_required(c) == []
+    assert reg.schema_problem(c) is None, reg.schema_problem(c)
+    assert reg.to_payload(c)["target"] == ""
+
+
+def test_a_required_argument_sent_as_null_reads_as_missing():
+    from modules.tool_calls import parse_arguments
+    reg = at.build_default_registry(tiers())
+    args, err = parse_arguments('{"query": null}')
+    c = ToolCall(id="c1", name="tavily_search", arguments=args)
+    assert err is None and reg.missing_required(c) == ["query"]
+
+
 if __name__ == "__main__":
     import traceback
 

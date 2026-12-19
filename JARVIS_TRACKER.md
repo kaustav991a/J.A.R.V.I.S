@@ -658,6 +658,33 @@ run on the desk.
     after one structural check learned the new open call.
   - **Owed live:** gestures on with the HUD feed open; a login scan while
     gestures run; P2 mode (`JARVIS_PERCEPTION_PROC=1`) with the HUD feed.
+- **Tool schemas: optional parameters are nullable for strict providers, and a
+  refused request says why** (goal 3, G3 part 1; `modules/tool_calls.py`,
+  `modules/llm_router.py`). The `git-03` dry run died on Groq with "`/repo_path`:
+  expected string, but got null". The model had filled an OPTIONAL parameter with
+  null, and Groq refuses that server-side, before our parser sees the call.
+  - `to_openai_tools(tools, provider)` now widens optional
+    string/integer/number/boolean parameters to `[T, "null"]` for
+    groq/openrouter/nvidia, nested objects included, with `None` added to any
+    enum. It works on a deep copy, so the registry is never changed. Required
+    parameters stay non-null. Gemini stays plain: what its compatibility
+    endpoint does with a type list is unmeasured.
+  - `universal_tool_call` translates per provider inside the cascade.
+  - `parse_arguments` drops keys whose value is `None` (`""`, `0`, `False`
+    kept). So neither the validator nor the 18 `str(args.get("x", ""))` reads
+    ever see a None. A required argument sent as null reads as missing, as
+    before.
+  - `_openai_tool_http` logs status plus the first 300 characters of the body
+    on any response >= 400, with the key scrubbed, via `jlog`. The four Gemini
+    400s of that run left no reason behind.
+  - `test_tool_call` **43/43** (+8) and `test_agent_schema` **27/27** (+3; one
+    runs the shipping registry across all four providers). Against the pre-fix
+    source, 7 + 2 of the new tests fail. `test_llm_failover` 70/70,
+    `test_nvidia_provider` 51/51, `test_agent_core` 44/44, `test_agent_runner`
+    50/50, agent waves 1-6 and the other `tool_calls` importers all green.
+  - **UNPROVED LIVE:** no provider has been sent a widened schema. Gemini's
+    handling of `["string","null"]` is still unknown, and its 400 cause is still
+    unknown until the new log line shows it.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 

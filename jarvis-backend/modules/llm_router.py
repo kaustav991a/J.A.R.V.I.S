@@ -1271,8 +1271,10 @@ def universal_tool_call(
     if problems:
         return ToolTurn.failed("invalid tool definitions: " + "; ".join(problems))
     # The registry authors tools in the Anthropic dialect; every provider we can
-    # reach today speaks OpenAI function-calling. Translate once, here.
-    tools = to_openai_tools(tools)
+    # reach today speaks OpenAI function-calling. Translated here, PER provider:
+    # strict ones get optional parameters as nullable copies (see
+    # tool_calls.NULLABLE_OPTIONAL_PROVIDERS); the registry itself is never touched.
+    registry = tools
 
     providers = [provider] if provider else _tool_route_order()
     if not providers:
@@ -1280,6 +1282,7 @@ def universal_tool_call(
 
     last_err: str | None = None
     for name in providers:
+        tools = to_openai_tools(registry, provider=name)
         try:
             if name == "groq":
                 turn = _tool_call_groq(messages, tools, tool_choice,
@@ -1423,8 +1426,37 @@ def _openai_tool_http(url, key, model, messages, tools, tool_choice,
         "X-Title": "JARVIS",
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+    _log_http_error(resp, provider, model, key)
     resp.raise_for_status()
     return normalise_openai_response(resp.json(), provider=provider, model=model)
+
+
+#: How much of a provider's error body reaches the log. Enough for the reason a
+#: request was refused ("Invalid JSON payload ... type"), not a dump.
+HTTP_ERROR_BODY_MAX = 300
+
+
+def _log_http_error(resp, provider, model, key) -> None:
+    """Log the status and the start of the body of a refused (>= 400) request.
+
+    `raise_for_status` keeps only "400 Client Error" - the four Gemini 400s of
+    the 2026-12-19 git-03 dry run left no record of WHY. The key is scrubbed
+    from the body in case a provider echoes it; headers are never logged.
+    Logging must never be the thing that fails the request.
+    """
+    try:
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status < 400:
+            return
+        body = str(getattr(resp, "text", "") or "")
+        if key:
+            body = body.replace(key, "***")
+        body = " ".join(body.split())[:HTTP_ERROR_BODY_MAX]
+        from modules.jlog import get_logger
+        get_logger("ROUTER").warn("tool request refused", provider=provider,
+                                  model=model, status=status, body=body)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ===========================================================================

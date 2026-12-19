@@ -505,6 +505,164 @@ def test_groq_tool_model_is_configured_and_alive():
     assert turn.ok and turn.provider == "groq"
 
 
+# ---- 2026-12-19: nullable optionals for strict providers, 4xx bodies ------ #
+# The git-03 dry run died on Groq with "`/repo_path`: expected string, but got
+# null" - the model filled an OPTIONAL parameter with null and Groq refused the
+# turn server-side. Then four Gemini 400s left no reason at all.
+
+NULLABLE_TOOL = {
+    "name": "probe",
+    "description": "d",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "must": {"type": "string"},
+            "text": {"type": "string"},
+            "count": {"type": "integer"},
+            "ratio": {"type": "number"},
+            "flag": {"type": "boolean"},
+            "mode": {"type": "string", "enum": ["a", "b"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "opts": {"type": "object", "required": ["k"],
+                     "properties": {"k": {"type": "string"}, "v": {"type": "string"}}},
+        },
+        "required": ["must"],
+    },
+}
+
+
+def _params(tools):
+    return tools[0]["function"]["parameters"]
+
+
+def test_strict_providers_get_nullable_optional_scalars():
+    for provider in ("groq", "openrouter", "nvidia"):
+        p = _params(tc.to_openai_tools([NULLABLE_TOOL], provider=provider))["properties"]
+        assert p["must"]["type"] == "string", provider             # required: never null
+        assert p["text"]["type"] == ["string", "null"], provider
+        assert p["count"]["type"] == ["integer", "null"], provider
+        assert p["ratio"]["type"] == ["number", "null"], provider
+        assert p["flag"]["type"] == ["boolean", "null"], provider
+        assert p["mode"]["type"] == ["string", "null"], provider
+        assert p["mode"]["enum"] == ["a", "b", None], provider     # enum admits the null too
+        assert p["tags"]["type"] == "array", provider               # non-scalars untouched
+        assert p["opts"]["type"] == "object", provider
+        assert p["opts"]["properties"]["k"]["type"] == "string"     # nested required
+        assert p["opts"]["properties"]["v"]["type"] == ["string", "null"]
+
+
+def test_gemini_and_no_provider_stay_plain():
+    for provider in ("gemini", None):
+        p = _params(tc.to_openai_tools([NULLABLE_TOOL], provider=provider))
+        assert p == NULLABLE_TOOL["input_schema"], provider
+
+
+def test_widening_never_mutates_the_registry_schema():
+    import copy
+    before = copy.deepcopy(NULLABLE_TOOL)
+    openai_before = copy.deepcopy(TOOLS)
+    for provider in ("groq", "openrouter", "nvidia", "gemini"):
+        tc.to_openai_tools([NULLABLE_TOOL] + TOOLS, provider=provider)
+    assert NULLABLE_TOOL == before
+    assert TOOLS == openai_before
+
+
+def test_openai_dialect_entries_are_widened_as_a_copy():
+    tool = {"type": "function", "function": {
+        "name": "x", "parameters": {"type": "object",
+                                    "properties": {"a": {"type": "string"}}, "required": []}}}
+    out = tc.to_openai_tools([tool], provider="groq")
+    assert out[0]["function"]["parameters"]["properties"]["a"]["type"] == ["string", "null"]
+    assert tool["function"]["parameters"]["properties"]["a"]["type"] == "string"
+
+
+def test_null_arguments_are_dropped_but_falsy_values_kept():
+    raw = '{"a": null, "b": "", "c": 0, "d": false, "e": "x", "f": []}'
+    args, err = tc.parse_arguments(raw)
+    assert err is None
+    assert args == {"b": "", "c": 0, "d": False, "e": "x", "f": []}, args
+    args2, _ = tc.parse_arguments({"a": None, "c": 0, "d": False})
+    assert args2 == {"c": 0, "d": False}, args2
+    turn = tc.normalise_openai_response(
+        _resp(_msg(None, [_call(name="github_status", args='{"repo_path": null}')])))
+    assert turn.tool_calls[0].arguments == {} and turn.tool_calls[0].ok
+
+
+def test_router_shapes_the_schema_per_provider():
+    import copy
+    seen = {}
+
+    def fake(name):
+        def _p(messages, tools, *a, **k):
+            seen[name] = tools
+            return tc.normalise_openai_response(_resp(_msg("ok")), provider=name)
+        return _p
+
+    before = copy.deepcopy(NULLABLE_TOOL)
+    orig_g, orig_m = lr._tool_call_groq, lr._tool_call_gemini
+    lr._tool_call_groq, lr._tool_call_gemini = fake("groq"), fake("gemini")
+    try:
+        lr.universal_tool_call([{"role": "user", "content": "x"}], [NULLABLE_TOOL],
+                               provider="groq")
+        lr.universal_tool_call([{"role": "user", "content": "x"}], [NULLABLE_TOOL],
+                               provider="gemini")
+    finally:
+        lr._tool_call_groq, lr._tool_call_gemini = orig_g, orig_m
+    assert _params(seen["groq"])["properties"]["text"]["type"] == ["string", "null"]
+    assert _params(seen["gemini"])["properties"]["text"]["type"] == "string"
+    assert NULLABLE_TOOL == before
+
+
+class _ErrResp:
+    def __init__(self, status, text):
+        self.status_code, self.text = status, text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise lr.requests.HTTPError(f"{self.status_code} Client Error")
+
+    def json(self):
+        return _resp(_msg("ok"))
+
+
+def _post_capturing(resp):
+    import contextlib
+    import io
+    buf = io.StringIO()
+    orig = lr.requests.post
+    lr.requests.post = lambda *a, **k: resp
+    raised = None
+    try:
+        with contextlib.redirect_stdout(buf):
+            try:
+                lr._openai_tool_http("https://x/y", "SECRET-KEY-123", "m",
+                                     [{"role": "user", "content": "x"}], TOOLS,
+                                     "auto", 0.2, 64, 5, "gemini")
+            except Exception as e:  # noqa: BLE001
+                raised = e
+    finally:
+        lr.requests.post = orig
+    return buf.getvalue(), raised
+
+
+def test_a_refused_request_logs_its_status_and_body():
+    body = ('{"error": {"code": 400, "message": "Invalid JSON payload received. '
+            'Unknown name \\"type\\" key=SECRET-KEY-123"}}' + " pad" * 200)
+    out, raised = _post_capturing(_ErrResp(400, body))
+    assert raised is not None                          # still raises, as before
+    line = next((ln for ln in out.splitlines() if "status=400" in ln), "")
+    assert line, out
+    assert "Invalid JSON payload" in line and "provider=gemini" in line
+    assert "SECRET-KEY-123" not in out                 # the key is scrubbed
+    logged = line.split("body=", 1)[1]
+    assert len(logged) <= lr.HTTP_ERROR_BODY_MAX, len(logged)
+
+
+def test_a_good_response_logs_nothing():
+    out, raised = _post_capturing(_ErrResp(200, "fine"))
+    assert raised is None and "status=" not in out, out
+
+
 if __name__ == "__main__":
     import traceback
 

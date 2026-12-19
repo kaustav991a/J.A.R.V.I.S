@@ -23,6 +23,7 @@ unreliable, and a wrong tool call is worse than a slow answer).
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -86,7 +87,7 @@ def parse_arguments(raw: Any) -> tuple[dict, str | None]:
     if raw is None or raw == "":
         return {}, None
     if isinstance(raw, dict):
-        return dict(raw), None
+        return _drop_nulls(dict(raw)), None
     if not isinstance(raw, str):
         return {}, f"arguments must be an object, got {type(raw).__name__}"
     text = raw.strip()
@@ -108,7 +109,21 @@ def parse_arguments(raw: Any) -> tuple[dict, str | None]:
         return {}, None
     if not isinstance(parsed, dict):
         return {}, f"arguments must be an object, got {type(parsed).__name__}"
-    return parsed, None
+    return _drop_nulls(parsed), None
+
+
+def _drop_nulls(args: dict) -> dict:
+    """An argument sent as `null` is an argument NOT sent.
+
+    Strict providers get optional parameters as `[T, "null"]` (see
+    `to_openai_tools`), and models do fill them with null ("repo_path": null,
+    2026-12-19 git-03 dry run). Dropping the key HERE, once, means the validator
+    and every handler see an absent argument - the case they were written for -
+    instead of a None that `str(args.get("x", ""))` would turn into the text
+    "None". Only None goes: "", 0 and False are values. A required argument sent
+    as null then reads as missing, which is what `missing_required` already said.
+    """
+    return {k: v for k, v in args.items() if v is not None}
 
 
 def normalise_openai_message(message: Any, *, provider: str | None = None,
@@ -219,8 +234,61 @@ def is_anthropic_tool(tool: Any) -> bool:
     return isinstance(tool, dict) and "input_schema" in tool and "name" in tool
 
 
-def to_openai_tools(tools: Any) -> list:
+#: Providers that check the MODEL'S arguments against the schema on their own
+#: servers and reject the turn when an optional parameter comes back null. Groq
+#: does (2026-12-19: "`/repo_path`: expected string, but got null", a 400 before
+#: our parser ever saw the call). OpenRouter and NVIDIA serve models that do the
+#: same. Gemini is left plain until one live call shows what its compatibility
+#: endpoint makes of a type list - unmeasured, so unchanged.
+NULLABLE_OPTIONAL_PROVIDERS = frozenset({"groq", "openrouter", "nvidia"})
+
+#: Scalar types an optional parameter may be widened from. Arrays and objects
+#: are left alone: no failure has been seen there, and a nullable object is a
+#: different contract.
+_WIDEN_TYPES = frozenset({"string", "integer", "number", "boolean"})
+
+
+def _widen_optional(schema: Any) -> Any:
+    """Return a copy of an object schema whose OPTIONAL scalar properties also
+    accept null. Required properties stay non-null. Recurses into nested object
+    properties, each against its own `required` list. Never mutates `schema`."""
+    if not isinstance(schema, dict):
+        return schema
+    out = copy.deepcopy(schema)
+    props = out.get("properties")
+    if not isinstance(props, dict):
+        return out
+    required = out.get("required")
+    required = set(required) if isinstance(required, list) else set()
+    for name, spec in props.items():
+        if not isinstance(spec, dict):
+            continue
+        if isinstance(spec.get("properties"), dict):
+            props[name] = spec = _widen_optional(spec)
+        if name in required:
+            continue
+        t = spec.get("type")
+        if isinstance(t, str) and t in _WIDEN_TYPES:
+            spec["type"] = [t, "null"]
+        elif isinstance(t, list) and "null" not in t and set(t) <= _WIDEN_TYPES:
+            spec["type"] = list(t) + ["null"]
+        else:
+            continue
+        # An enum is checked AFTER the type: a null that passes the type would
+        # still fail an enum without it, so it goes in too, the same way every
+        # time it is widened.
+        if isinstance(spec.get("enum"), list) and None not in spec["enum"]:
+            spec["enum"] = list(spec["enum"]) + [None]
+    return out
+
+
+def to_openai_tools(tools: Any, provider: str | None = None) -> list:
     """Translate Anthropic-dialect tool defs to what the wire actually takes.
+
+    `provider` (2026-12-19): for a provider in NULLABLE_OPTIONAL_PROVIDERS each
+    tool's parameters are a widened COPY (`_widen_optional`) - the registry's
+    own schemas are never touched, so one provider's dialect cannot leak into
+    another's request or into local validation. No provider: the plain shape.
 
     The registry authors tools in the Anthropic shape because that is the shape
     a paid Anthropic key would consume directly — so switching provider later is
@@ -229,9 +297,11 @@ def to_openai_tools(tools: Any) -> list:
     OpenAI function-calling, so the translation happens HERE, once, at the
     boundary — not in the registry and not in the loop.
 
-    Entries already in the OpenAI shape pass through untouched, so a mixed list
-    (or a hand-written OpenAI def in a test) still works.
+    Entries already in the OpenAI shape pass through untouched (apart from the
+    same widened-copy for a strict provider), so a mixed list (or a hand-written
+    OpenAI def in a test) still works.
     """
+    widen = provider in NULLABLE_OPTIONAL_PROVIDERS
     out = []
     for t in tools or []:
         if is_anthropic_tool(t):
@@ -243,9 +313,13 @@ def to_openai_tools(tools: Any) -> list:
                 "function": {
                     "name": t.get("name"),
                     "description": t.get("description", ""),
-                    "parameters": schema,
+                    "parameters": _widen_optional(schema) if widen else schema,
                 },
             })
+        elif (widen and isinstance(t, dict) and isinstance(t.get("function"), dict)
+              and isinstance(t["function"].get("parameters"), dict)):
+            fn = dict(t["function"], parameters=_widen_optional(t["function"]["parameters"]))
+            out.append(dict(t, function=fn))
         else:
             out.append(t)
     return out
