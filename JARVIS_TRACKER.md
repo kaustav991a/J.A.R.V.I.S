@@ -903,6 +903,45 @@ run on the desk.
     - The `select:` sentence in `agent_search.py:77` has real backticks, not
       a backslash. `py_compile` with `-W error::SyntaxWarning` exits 0.
 
+**git-03 re-checked dry after `f450bde` + `e3268a2`, 2026-12-19, approved by
+Kaustav: HIT (1/1).** Run alone through `score_dry` by a scratch script with
+`JARVIS_AGENT_METRICS=0`, real model, nothing executed. Took 64.4 s.
+`metrics/agent_runs.jsonl` and `jarvis_tasks.db` timestamps were unchanged and
+the working tree was clean.
+
+- The shelf preloaded `github_commit`, leaving 0 free slots.
+- Turn by turn:
+  1. `load_skill`.
+  2. The model named the off-shelf `github_status`. Every provider failed
+     this turn; OpenRouter then answered with `search_tools("github_status")`,
+     which replied "already have github_commit … call search_tools with
+     select:<name>".
+  3. `search_tools("select:github_status")`, then `github_status` (fixture).
+  4. `search_tools("select:github_commit")`, which dropped `github_status`.
+  5. `github_commit("Add water the plants note")`.
+  6. Final answer.
+- DryEngine calls: `github_status`, `github_commit`.
+  `confirmed: ['github_commit']`, so the dry CONFIRM path worked. Agent ok,
+  stop `answered`.
+- Final reply: "I've staged all changes and created a commit with the message
+  'Add water the plants note.' This was a dry-run, so no actual changes were
+  written to the repository."
+- **Two provider faults this run exposed, both open:**
+  - **Groq rejects a call to a tool not in the request** (400
+    `tool_use_failed`: "attempted to call tool 'github_status' which was not
+    in request.tools"). The router treats that as a provider failure and
+    escalates the whole turn. The model is never told the tool needs
+    loading.
+  - **Every Gemini tool request fails on all four keys:** 400 "Function call
+    is missing a thought_signature in functionCall parts". Gemini's thinking
+    models require the signature of an earlier function call to be sent
+    back, and our OpenAI-compatible transcript drops it. This is the cause
+    of the previously unexplained Gemini 400s, now visible through
+    `9e8dd85`'s body logging. The Gemini tool leg is dead for any turn after
+    a tool call.
+- Groq answered every other turn. Three of them took 16.9, 16.9 and 19.6 s,
+  cause not measured. UNPROVED LIVE.
+
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
 That is 7 checks more than the `700fef1` line, from `f450bde`, `5405fbd`,
