@@ -88,7 +88,8 @@ def test_a_broken_state_source_never_closes_or_crashes():
 def test_the_overlay_actually_polls_and_takes_the_foreground():
     src = (HERE / "lock_overlay.py").read_text(encoding="utf-8")
     check("GetAsyncKeyState" in src, "it reads the physical key state")
-    check("root.after(POLL_MS, hw_poll)" in src, "the poll is scheduled when the overlay starts")
+    check("threading.Thread(target=watch_bailout" in src,
+          "the poll starts with the overlay, on its own thread (test_lockdown_exits pins why)")
     check("SetForegroundWindow" in src and "AttachThreadInput" in src,
           "it takes OS keyboard focus, so blind-typed keys land on it and not a terminal")
     check("Esc" in src and "hold Esc" in src, "the Esc exit is named on the screen")

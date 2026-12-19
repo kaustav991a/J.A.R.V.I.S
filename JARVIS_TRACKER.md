@@ -577,6 +577,24 @@ Sequence (from the roadmap's after-the-gate list, which still stands):
 
 ## 7 · Resume point — start here
 
+### Lockout safety and camera ownership — harnessed, UNPROVED LIVE (2026-12-19)
+
+From a review of the lock and camera paths. Code sessions only; nothing here has
+run on the desk.
+
+- **The panic exits survive a hung overlay** (`lock_overlay.py`). The
+  Ctrl+Alt+Shift+U / held-Esc poll ran on the Tk mainloop, and the parent-death
+  watcher asked that loop to close the window, so a wedged overlay silenced both.
+  `watch_bailout` and `watch_parent` now run on their own daemon threads. They
+  ask for a clean close on a throwaway thread (a deadlocked Tcl call cannot block
+  them), wait a grace period (0.5 s keyboard, 1.0 s parent), then `os._exit(0)`
+  unless the window closed itself. `test_lockdown_exits` 73/73 (+9 checks; its
+  summary line is now `N/M passed.`), `test_desk_fixes` 64/64 (one structural
+  check updated to the new thread). In-memory mutations: making the close request
+  on the watcher's own thread fails 5 of the 5 hung-window checks, and dropping
+  the hard exit fails 3. **Owed live:** the chord with an elevated window
+  focused, and the overlay actually ending when it is hung.
+
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 
 Backfilled 2026-12-19. These eight commits (`fd805ca` … `0d10b87`) landed after the

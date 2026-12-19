@@ -335,6 +335,171 @@ def test_both_doors_disclaim_the_same_two_things():
         check("network setting" in flat, f"{name} disclaims network changes")
 
 
+# ── 2026-12-19 · the panic exits must survive a HUNG overlay ─────────────────
+# The bailout poll ran on the Tk mainloop and the parent-death watcher asked
+# that loop to close the window, so a wedged overlay silenced both exits. They
+# now run on their own threads and end the process if a clean close does not
+# happen within a grace period. Fakes only: no window, no keyboard, no exit.
+
+class _Recorder:
+    def __init__(self):
+        self.codes = []
+
+    def __call__(self, code):
+        self.codes.append(code)
+
+
+def _run_watcher(target, *args, **kw):
+    import threading
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("ret", target(*args, **kw)), daemon=True)
+    started = __import__("time").monotonic()
+    t.start()
+    t.join(2.0)
+    return out, t, __import__("time").monotonic() - started
+
+
+class _Always:
+    def __init__(self, why):
+        self.why = why
+
+    def poll(self):
+        return self.why
+
+
+def test_the_chord_ends_a_hung_overlay():
+    """The case the old design could not survive: the clean close never happens
+    (a deadlocked Tcl call), and the watcher must still end the process."""
+    import threading
+
+    import lock_overlay as lo
+    hung = threading.Event()
+    exits, stop = _Recorder(), threading.Event()
+    out, t, took = _run_watcher(lo.watch_bailout, _Always("chord"), hung.wait, exits, stop,
+                                poll_s=0.001, grace_s=0.05)
+    check(exits.codes == [0], f"a hung window is ended with hard_exit(0) ({exits.codes})")
+    check(out.get("ret") == "chord" and not t.is_alive(),
+          "...and the watcher was not itself blocked by the hung close request")
+    check(took < 1.0, f"...within the grace period, not whenever Tk recovers ({took:.3f}s)")
+    hung.set()
+
+
+def test_esc_hold_ends_a_hung_overlay():
+    import threading
+
+    import lock_overlay as lo
+    bail = lo.HardwareBailout(lambda vk: 0x8000 if vk == lo.VK_ESCAPE else 0, hold_s=0.02)
+    hung = threading.Event()
+    exits, stop = _Recorder(), threading.Event()
+    out, _t, _took = _run_watcher(lo.watch_bailout, bail, hung.wait, exits, stop,
+                                  poll_s=0.001, grace_s=0.05)
+    check(out.get("ret") == "esc-hold" and exits.codes == [0],
+          f"Esc held through a hung window also ends it ({out}, {exits.codes})")
+    hung.set()
+
+
+def test_a_close_request_that_raises_still_ends_it():
+    import threading
+
+    import lock_overlay as lo
+
+    def refuses():
+        raise RuntimeError("main thread is not in main loop")
+
+    exits, stop = _Recorder(), threading.Event()
+    _run_watcher(lo.watch_bailout, _Always("chord"), refuses, exits, stop,
+                 poll_s=0.001, grace_s=0.05)
+    check(exits.codes == [0], "Tcl refusing the cross-thread call is not a way to stay up")
+
+
+def test_a_clean_close_is_not_followed_by_a_hard_exit():
+    import threading
+
+    import lock_overlay as lo
+    exits, stop = _Recorder(), threading.Event()
+    _run_watcher(lo.watch_bailout, _Always("chord"), stop.set, exits, stop,
+                 poll_s=0.001, grace_s=0.5)
+    check(exits.codes == [], "the window closed itself: nothing is killed")
+
+
+def test_no_key_no_exit_and_the_watcher_stops_with_the_window():
+    import threading
+
+    import lock_overlay as lo
+    exits, stop, asked = _Recorder(), threading.Event(), []
+    threading.Timer(0.05, stop.set).start()
+    out, t, _took = _run_watcher(lo.watch_bailout, _Always(None), lambda: asked.append(1),
+                                 exits, stop, poll_s=0.001, grace_s=0.05)
+    check(out.get("ret") is None and not t.is_alive() and not asked and exits.codes == [],
+          "no bailout key: no close, no exit, and the thread ends when the window does")
+
+
+def test_parent_death_ends_a_hung_overlay():
+    import threading
+
+    import lock_overlay as lo
+    hung = threading.Event()
+    exits, stop = _Recorder(), threading.Event()
+    out, t, _took = _run_watcher(lo.watch_parent, lambda: b"", hung.wait, exits, stop,
+                                 grace_s=0.05)
+    check(exits.codes == [0] and out.get("ret") is True and not t.is_alive(),
+          f"backend gone + hung window: the overlay still ends ({exits.codes})")
+    hung.set()
+
+
+def test_an_unreadable_stdin_counts_as_parent_death():
+    import threading
+
+    import lock_overlay as lo
+
+    def broken():
+        raise OSError("stdin closed")
+
+    exits, stop, asked = _Recorder(), threading.Event(), []
+    _run_watcher(lo.watch_parent, broken, lambda: asked.append(1), exits, stop, grace_s=0.05)
+    check(asked == [1] and exits.codes == [0],
+          "an unreadable pipe is treated as EOF, as before: close requested, then ended")
+
+
+def test_parent_watch_after_a_clean_close_does_nothing():
+    import threading
+
+    import lock_overlay as lo
+    exits, stop, asked = _Recorder(), threading.Event(), []
+    stop.set()
+    out, _t, _took = _run_watcher(lo.watch_parent, lambda: b"", lambda: asked.append(1),
+                                  exits, stop, grace_s=0.05)
+    check(out.get("ret") is False and not asked and exits.codes == [],
+          "the window already closed: EOF afterwards kills nothing")
+
+
+def test_the_overlay_runs_both_watchers_off_the_tk_thread():
+    src = _read("lock_overlay.py")
+    main = next(n for n in ast.walk(ast.parse(src))
+                if isinstance(n, ast.FunctionDef) and n.name == "main")
+    targets = {}
+    for n in ast.walk(main):
+        if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "Thread":
+            kw = {k.arg: k.value for k in n.keywords}
+            tgt = kw.get("target")
+            name = getattr(tgt, "id", None)
+            args = ast.unparse(kw["args"]) if "args" in kw else ""
+            targets[name] = args
+    check("watch_bailout" in targets and "os._exit" in targets["watch_bailout"],
+          "the keyboard bailout runs on its own thread, with a hard exit behind it")
+    check("watch_parent" in targets and "os._exit" in targets["watch_parent"],
+          "the parent-death watcher too")
+    tk_polls = [n for n in ast.walk(main)
+                if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "after"
+                and "POLL_MS" in ast.unparse(n)]
+    check(not tk_polls and not any(isinstance(n, ast.FunctionDef) and n.name == "hw_poll"
+                                   for n in ast.walk(main)),
+          "nothing is left polling the keyboard on the Tk mainloop")
+    body = ast.unparse(main)
+    check("finally:\n        stop.set()" in body,
+          "a clean close sets stop, so the watchers never kill a window that closed itself")
+
+
 TESTS = sorted(
     (fn for name, fn in list(globals().items())
      if name.startswith("test_") and callable(fn)),
@@ -354,7 +519,7 @@ def main():
             _failed += 1
             print(f"FAIL  {t.__name__} raised {type(e).__name__}: {e}")
     print("-" * 62)
-    print(f"{_passed} passed, {_failed} failed")
+    print(f"{_passed}/{_passed + _failed} passed.")
     return 1 if _failed else 0
 
 

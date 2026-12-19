@@ -94,6 +94,66 @@ def _global_key_state():
     return fn
 
 
+# ── Exits that survive a hung overlay ───────────────────────────────────────
+# Review, 2026-12-19. The bailout poll used to run on the Tk mainloop
+# (`root.after(POLL_MS, hw_poll)`), and the parent-death watcher asked that same
+# loop to close the window. So the one state in which an exit matters most - the
+# overlay itself wedged, fullscreen and topmost - was the one state in which
+# neither exit could run. Both now live on their own daemon threads: they ASK
+# the window to close, and if it has not closed within a grace period they end
+# the process outright. The request is made on a throwaway thread of its own, so
+# a deadlocked Tcl call cannot block the watcher either.
+BAILOUT_GRACE_S = 0.5
+PARENT_GRACE_S = 1.0
+
+
+def _request_without_waiting(on_trigger) -> None:
+    """Run `on_trigger` where it cannot block the caller, swallowing anything."""
+    def run():
+        try:
+            on_trigger()
+        except Exception:  # noqa: BLE001 -- e.g. Tcl refusing a cross-thread call
+            pass
+    threading.Thread(target=run, name="overlay-close-request", daemon=True).start()
+
+
+def _close_or_exit(on_trigger, hard_exit, stop, grace_s) -> bool:
+    """Ask for a clean close; if it has not happened in `grace_s`, hard_exit(0).
+    -> True when hard_exit was called."""
+    _request_without_waiting(on_trigger)
+    stop.wait(grace_s)
+    if stop.is_set():
+        return False
+    hard_exit(0)
+    return True
+
+
+def watch_bailout(bail, on_trigger, hard_exit, stop, poll_s: float = POLL_MS / 1000.0,
+                  grace_s: float = BAILOUT_GRACE_S, sleep=time.sleep):
+    """Poll the physical keyboard OFF the Tk thread. -> the bailout reason, or None
+    once `stop` is set (the window closed by some other exit)."""
+    while not stop.is_set():
+        why = bail.poll()
+        if why:
+            print(f"[LOCK OVERLAY] hardware bailout ({why}) - closing.", file=sys.stderr, flush=True)
+            _close_or_exit(on_trigger, hard_exit, stop, grace_s)
+            return why
+        sleep(poll_s)
+    return None
+
+
+def watch_parent(read_to_eof, on_trigger, hard_exit, stop, grace_s: float = PARENT_GRACE_S) -> bool:
+    """Block until the parent's pipe reaches EOF (the backend died), then close.
+    -> True when it had to hard_exit."""
+    try:
+        read_to_eof()
+    except Exception:  # noqa: BLE001 -- an unreadable stdin is treated as EOF, as before
+        pass
+    if stop.is_set():
+        return False
+    return _close_or_exit(on_trigger, hard_exit, stop, grace_s)
+
+
 def grab_foreground(root) -> None:
     """Take Windows keyboard focus for the overlay, so blind-typed keys land HERE.
 
@@ -249,19 +309,13 @@ def main() -> int:
 
     tick = {"on": True}
 
-    # The focus-independent bailout (see the comment at the top of the file).
+    # The focus-independent bailout (see the comment at the top of the file). Its
+    # watcher runs on its own thread, so a wedged mainloop cannot silence it.
     bail = HardwareBailout(_global_key_state() or (lambda _vk: 0))
+    stop = threading.Event()
 
-    def hw_poll():
-        why = bail.poll()
-        if why:
-            print(f"[LOCK OVERLAY] hardware bailout ({why}) - closing.", file=sys.stderr, flush=True)
-            panic()
-            return
-        try:
-            root.after(POLL_MS, hw_poll)
-        except Exception:
-            pass
+    def request_close():
+        root.after(0, root.destroy)
 
     def heartbeat():
         # reassert topmost+focus and pulse the dot
@@ -276,23 +330,19 @@ def main() -> int:
         pulse.configure(fg=CYAN if tick["on"] else "#0a4d44")
         root.after(600, heartbeat)
 
-    def watch_parent():
-        try:
-            sys.stdin.buffer.read()  # EOF when the parent process dies
-        except Exception:
-            pass
-        try:
-            root.after(0, root.destroy)
-        except Exception:
-            pass
-
-    threading.Thread(target=watch_parent, daemon=True).start()
+    threading.Thread(target=watch_bailout, args=(bail, request_close, os._exit, stop),
+                     name="overlay-bailout", daemon=True).start()
+    threading.Thread(target=watch_parent,          # EOF when the parent process dies
+                     args=(lambda: sys.stdin.buffer.read(), request_close, os._exit, stop),
+                     name="overlay-parent-watch", daemon=True).start()
     root.after(100, heartbeat)
-    root.after(POLL_MS, hw_poll)
     root.update()                  # the window must exist before it can be foregrounded
     grab_foreground(root)
     root.focus_force()
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        stop.set()                 # closed cleanly: the watchers must not hard-exit
     return 0
 
 
