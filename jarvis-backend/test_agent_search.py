@@ -86,6 +86,59 @@ def test_a_tool_the_run_does_not_hold_is_findable_by_plain_words():
     assert "find_file" in [h.name for h in hits], [h.name for h in hits]
 
 
+class _StubEntry:
+    def __init__(self, name, aliases, description=""):
+        self.name, self.action_type = name, name
+        self.aliases, self.description, self.tier = tuple(aliases), description, "AUTO"
+
+
+class _StubRegistry:
+    """Just enough registry for `ToolShelf._rank`: names, tiers, entries."""
+
+    def __init__(self, *entries):
+        self._e = {e.name: e for e in entries}
+
+    def names(self):
+        return list(self._e)
+
+    def get(self, name):
+        return self._e.get(name)
+
+    def tier_of(self, name):
+        return "AUTO" if name in self._e else None
+
+
+def _alias_score(aliases, query):
+    s = ToolShelf(_StubRegistry(_StubEntry("zz_tool", aliases)), base=[])
+    return next((h.score for h in s.search(query) if h.name == "zz_tool"), 0.0)
+
+
+def test_an_alias_matches_at_a_word_start_never_mid_word():
+    """2026-12-19, eval git-03: "commit these changes for me" scored "commit"
+    inside `github_status`'s alias "uncommitted", so the status tool outranked
+    `github_commit` and took the only free preload slot."""
+    assert _alias_score(["uncommitted"], "commit") == 0.0, \
+        "'commit' must earn nothing from the alias 'uncommitted'"
+    # An alias hit is worth 3 less a name-length tie-break, so "found" is
+    # "cleared MIN_SCORE" - there is no description here to add to it.
+    found = ags.MIN_SCORE
+    assert _alias_score(["uncommitted"], "uncommit") >= found, \
+        "a word-start prefix of the alias still matches"
+    assert _alias_score(["changed"], "change") >= found, "a stem still reaches its inflection"
+    assert _alias_score(["set-top box"], "top") >= found, "each part of a hyphenated alias matches"
+    assert _alias_score(["sign_in button"], "sign") >= found, "an underscored alias splits"
+    assert _alias_score(["sign_in button"], "button") >= found, "...and so does a multi-word one"
+    assert _alias_score(["turn on"], "turn") >= found, "a multi-word alias matches its first word"
+
+
+def test_commit_these_changes_ranks_the_commit_tool_first():
+    s = ToolShelf(registry(), base=registry().set_names("files"), allow_confirm=True)
+    hits = s.search("commit these changes for me")
+    assert hits and hits[0].name == "github_commit", [(h.name, round(h.score, 3)) for h in hits[:4]]
+    assert "github_status" in [h.name for h in s.search("show me uncommitted changes")][:1], \
+        "the status tool still wins the question it is for"
+
+
 def test_a_tool_already_resident_is_not_offered_again():
     """Re-loading something the model holds wastes a slot and a step."""
     s = shelf(base=["find_file"])

@@ -836,6 +836,26 @@ run on the desk.
   - Also green: `test_code_writer` 39.
   - **UNPROVED LIVE:** the :461 sentence at the desk, to check the Nike page is
     rewritten to the SOP without him being asked to paste it.
+- **Tool aliases match at word starts, not mid-word** (`modules/agent_search.py`,
+  `_rank`). This is why the git-03 dry run missed. For "commit these changes
+  for me", `github_status` scored 6.987 and `github_commit` 5.987, because
+  "commit" matched inside `github_status`'s alias "uncommitted" (+3). The
+  runner's shelf had one free slot, so only `github_status` was preloaded.
+  - Aliases are now split on non-alphanumerics, and a term scores only when it
+    starts an alias word. "change" still reaches "changed", and every part of
+    "set-top" or "sign_in" stays reachable; "commit" no longer scores inside
+    "uncommitted". Name and description matching are unchanged.
+  - git-03 now ranks `github_commit` first. "show me uncommitted changes" still
+    ranks `github_status` first.
+  - `test_agent_search` **31/31** (+2 tests). One is a stub-registry test of
+    the alias rule: no points for mid-word, points for a word-start prefix,
+    a stem, and hyphenated, underscored and multi-word aliases. The other is
+    the real git-03 ranking.
+  - Against the pre-fix source: 29/31, both new tests fail
+    (`[('github_status', 6.987), ('github_commit', 5.987), ...]`).
+  - Also green: `run_evals.py` offline retrieval **40/40**, `test_shelf_preload`
+    41, `test_agent_metrics` 22/22.
+  - **UNPROVED:** git-03 has not been re-run `--dry`; that needs Kaustav's go.
 
 ### Eight desk fixes after the barge-in entry — harnessed, UNPROVED LIVE (2026-11-15/16)
 

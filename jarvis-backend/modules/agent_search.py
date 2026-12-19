@@ -342,7 +342,16 @@ class ToolShelf:
             # request to the power toggle. A synonym must not outweigh the
             # thing itself.
             haystack_name = f"{name} {entry.action_type}".lower()
-            haystack_alias = " ".join(getattr(entry, "aliases", ())).lower()
+            # Alias WORDS, matched at their start. A substring test let "commit"
+            # score inside `github_status`'s alias "uncommitted", which put the
+            # status tool above `github_commit` for "commit these changes for
+            # me" (eval git-03, 2026-12-19) - and with one free slot only the
+            # wrong one was ever preloaded. Splitting on non-alphanumerics keeps
+            # every part of "set-top" or "sign_in" reachable; anchoring at the
+            # word start keeps stems ("change" -> "changed") and drops mid-word
+            # coincidences.
+            alias_words = re.findall(
+                r"[a-z0-9]+", " ".join(getattr(entry, "aliases", ())).lower())
             description = (entry.description or "").lower()
             score = 0.0
             for term in terms:
@@ -351,7 +360,7 @@ class ToolShelf:
                     score += 10.0
                 elif any(f in haystack_name for f in forms):
                     score += 4.0
-                elif any(f in haystack_alias for f in forms):
+                elif any(w.startswith(f) for w in alias_words for f in forms):
                     score += 3.0
                 if any(f in description for f in forms):
                     score += 1.0
