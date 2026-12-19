@@ -197,7 +197,9 @@ def test_the_lock_overlay_accepts_the_admin_override():
     src = (HERE / "lock_overlay.py").read_text(encoding="utf-8")
     check("JARVIS_ADMIN_OVERRIDE_CODE" in src,
           "the overlay accepts the admin override code")
-    check("any(tail.endswith(c) for c in accepted)" in src,
+    # 2026-12-19: the comparison moved into check_typed_unlock (which also logs
+    # the unlock); it still walks every accepted code.
+    check("any(c and tail.endswith(c) for c in accepted)" in src,
           "...and checks BOTH codes, not just the first one set")
     check("if not accepted:" in src,
           "the swallow-all-keys guard follows the accepted list, so setting only "

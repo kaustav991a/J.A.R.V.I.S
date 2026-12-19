@@ -142,6 +142,24 @@ def watch_bailout(bail, on_trigger, hard_exit, stop, poll_s: float = POLL_MS / 1
     return None
 
 
+def check_typed_unlock(typed, accepted, close, out=None) -> bool:
+    """Enter was pressed: close the overlay if the typed tail ends with a code.
+
+    Live desk run, 2026-12-19: the chord and Esc each log a line, the typed
+    code logged nothing, so a typed-code exit could only be inferred from the
+    next lock opening a fresh overlay (desk-20261219-184402.log:262 -> :350).
+    One line now, and never the code: which code matched is not said either.
+    -> True when it closed.
+    """
+    tail = "".join(typed[-64:])
+    if not any(c and tail.endswith(c) for c in accepted):
+        return False
+    print("[LOCK OVERLAY] unlocked via typed code - closing.",
+          file=out if out is not None else sys.stderr, flush=True)
+    close()
+    return True
+
+
 def read_stdin_to_eof(fd: int = 0) -> None:
     """Block until the parent's pipe reaches EOF, reading the raw descriptor.
 
@@ -290,9 +308,7 @@ def main() -> int:
         if not accepted:
             return "break"
         if ev.keysym == "Return":
-            tail = "".join(typed[-64:])
-            if any(tail.endswith(c) for c in accepted):
-                root.destroy()
+            check_typed_unlock(typed, accepted, root.destroy)
             typed.clear()
         elif len(ev.char) == 1:
             typed.append(ev.char)

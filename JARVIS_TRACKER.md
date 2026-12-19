@@ -1152,6 +1152,61 @@ the working tree was clean.
   checks more than the 6287 baseline at `1ae62c1`, all from the three defect
   commits; I have not split the 46 between them. The run took 92.8 s longer
   than that baseline; I did not measure why.
+- **Second live desk run, 2026-12-19, 18:44 to 18:49:59**
+  (`logs/desk-20261219-184402.log`, cited `B:`). One server start (`B:6`),
+  shut down cleanly (`B:366-382`).
+  - **PROVED LIVE:**
+    - `b97862d`: "close yourself" became `close_app` 'JARVIS' and was
+      refused (`B:306-308`). No "window(s) matching" line anywhere.
+    - `716d5de`: two chord exits (`B:210`, `B:361`) and zero "Fatal Python
+      error" or `_enter_buffered_busy` lines in the log. The Esc exit was
+      not re-run.
+    - Camera opened once on shared source 0 (`B:66-68`) and was released
+      with no viewer (`B:177`); no "no device present". Face login matched
+      (`B:85-86`). 11 ids alive and 4 of 4 Gemini keys (`B:51-52`).
+  - **PROBABLE, pending Kaustav's confirmation:** exit 4, the typed code.
+    The lock at `B:262` has no logged exit, yet the lock at `B:350` opened a
+    fresh overlay rather than "already locked" (`soft_lock.py:62-63`). The
+    typed code was the only exit that logged nothing.
+  - **Still open:** Google `invalid_grant` throughout (`B:55` to `B:344`).
+    No evidence about `b1ae80c`: a refused second launch exits before
+    creating a log.
+  - **New live defect, fixed below:** a garbled "yeah lock yourself close
+    yourself sorry" (`B:146`) became a lock (`B:165`) and `close_app`
+    'Google Chrome' at AUTO (`B:167-168`). It killed 25 `chrome.exe`
+    processes, i.e. all of Chrome (`B:170`), and said "Google Chrome is
+    closed" (`B:178`).
+- **`close_app` is CONFIRM, and a typed-code unlock is logged**
+  (`governance.json`, `lock_overlay.py`).
+  - `governance.json`: `close_app` AUTO becomes CONFIRM, with a
+    `_note_close_app` giving the reason. Tiers are per action only, so
+    closing the HUD's own player through `close_app` ("close the music")
+    now asks too. `hud_close_widget` stays AUTO.
+  - `lock_overlay.check_typed_unlock()` holds the code comparison that was
+    inside `on_key`, unchanged, and prints one line on a match:
+    `[LOCK OVERLAY] unlocked via typed code - closing.` It never prints
+    the code, or which code matched.
+  - New tests, failing on HEAD:
+    - `test_governance` **7/7**: `close_app` is CONFIRM and pending;
+      `hud_close_widget` is still AUTO. Against HEAD: 6/7.
+    - `test_lockdown_exits` **84/84**: the right code closes and logs a
+      line without the code; a wrong code closes and logs nothing; `main()`
+      uses the helper. Against HEAD: 79/80 (AttributeError).
+  - Existing checks updated on purpose, each with a one-line note:
+    - `test_agent_tools`: `close_app` moved from the AUTO list to an
+      explicit CONFIRM assert.
+    - `test_agent_wave3`: the wave is AUTO except `close_app`, which an
+      unattended shelf must not offer and an attended one must.
+    - `test_soft_lock_exit`: the "checks BOTH codes" source check follows
+      the comparison into the helper.
+    - `agent_tier_fixture.py` mirrors the new tier.
+    - `evals/agent_tasks.jsonl` `app-02` ("close chrome") is now
+      `"confirm": true`. Without that, its shelf hid `close_app` and
+      `test_shelf_preload` fell to 35/40, under its 36 floor.
+  - Full suite: `155/155 harnesses green | 6339 checks passed, 0 failed |
+    316.4s`, with no zero-check harness.
+  - **UNPROVED LIVE:** the voice confirmation for `close_app`, and the new
+    unlock line.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -218,14 +218,21 @@ def test_focus_mode_is_not_registered_because_the_engine_cannot_deliver_it():
 def test_the_whole_wave_is_auto():
     reg = registry()
     for name in WAVE3:
-        assert reg.tier_of(name) == "AUTO", f"{name} is {reg.tier_of(name)}"
+        # Intentional, 2026-12-19: close_app is CONFIRM. At AUTO a garbled turn
+        # killed all of Chrome (desk-20261219-184402.log:146-178).
+        want = "CONFIRM" if name == "close_app" else "AUTO"
+        assert reg.tier_of(name) == want, f"{name} is {reg.tier_of(name)}"
 
 
 def test_the_wave_is_findable_by_plain_words():
     s = ToolShelf(registry(), base=["system_status"], allow_confirm=False)
+    # close_app is CONFIRM now: an unattended shelf must NOT offer it, an
+    # attended one must.
+    assert "close_app" not in [h.name for h in s.search("close chrome")]
+    attended = ToolShelf(registry(), base=["system_status"], allow_confirm=True)
+    assert "close_app" in [h.name for h in attended.search("close chrome")]
     for query, expected in (
         ("open notepad on the computer", "native_app_launcher"),
-        ("close chrome", "close_app"),
         ("show me the calendar panel", "hud_open_widget"),
         ("lock the workstation", "os_control"),
         ("set up deep work mode", "os_macro"),

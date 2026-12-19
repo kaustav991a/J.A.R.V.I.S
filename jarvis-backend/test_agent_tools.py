@@ -442,9 +442,12 @@ def test_the_real_registry_builds_against_governance_json():
     # rather than at the microphone.
     for name in ("tv_power", "tv_volume", "tv_control", "tv_launch_app",
                  "tv_play_media", "tv_type", "play_music",
-                 "native_app_launcher", "close_app", "hud_open_widget",
+                 "native_app_launcher", "hud_open_widget",
                  "hud_close_widget", "os_control", "os_macro", "open_link"):
         assert r.tier_of(name) == "AUTO", f"{name} is {r.tier_of(name)}"
+    # Intentional, 2026-12-19: close_app left this list. At AUTO a garbled turn
+    # killed all of Chrome (desk-20261219-184402.log:146-178).
+    assert r.tier_of("close_app") == "CONFIRM", r.tier_of("close_app")
 
 
 def test_the_shared_tier_fixture_has_not_drifted_from_governance_json():

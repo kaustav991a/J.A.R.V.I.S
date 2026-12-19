@@ -12,7 +12,7 @@
 {"id": "tv-05", "prompt": "go back on the tv menu", "expect": ["tv_control"], "category": "tv"}
 {"id": "music-01", "prompt": "play some music", "expect": ["play_music"], "category": "media"}
 {"id": "app-01", "prompt": "open notepad on the computer", "expect": ["native_app_launcher"], "category": "apps"}
-{"id": "app-02", "prompt": "close chrome", "expect": ["close_app"], "category": "apps"}
+{"id": "app-02", "prompt": "close chrome", "expect": ["close_app"], "category": "apps", "confirm": true}
 {"id": "app-03", "prompt": "lock the workstation", "expect": ["os_control"], "category": "apps"}
 {"id": "app-04", "prompt": "set me up for deep work", "expect": ["os_macro"], "category": "apps"}
 {"id": "hud-01", "prompt": "show the calendar panel on screen", "expect": ["hud_open_widget"], "category": "hud"}

@@ -129,7 +129,8 @@ def test_the_runner_preloads_the_shelf_from_the_goal():
 def test_the_expected_tool_is_in_front_of_the_model():
     """The number this change exists to move.
 
-    Presence mirrors the eval: the five CONFIRM-tier tasks run `at_desk`, because
+    Presence mirrors the eval: the six CONFIRM-tier tasks (app-02 joined them on
+    2026-12-19, when close_app became CONFIRM) run `at_desk`, because
     an unattended run hides CONFIRM tools by design and scoring them as misses
     would blame the model for governance working.
     """

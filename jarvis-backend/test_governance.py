@@ -69,6 +69,20 @@ def test_unknown_action_launch_missiles_blocked():
     assert r["tier"] == GovernanceTier.BLOCK.value
 
 
+def test_close_app_waits_for_the_owner():
+    """Live desk run, 2026-12-19 (desk-20261219-184402.log:146-178): a garbled
+    "yeah lock yourself close yourself sorry" came back as close_app "Google
+    Chrome", and at AUTO it killed 25 chrome.exe processes unasked."""
+    _reset()
+    r = governance_manager.check({"action_type": "close_app", "target": "Google Chrome"})
+    assert r["tier"] == GovernanceTier.CONFIRM.value, r
+    assert r["signal"] == GovernanceSignal.PENDING_CONFIRMATION.value, r
+    _reset()
+    # The HUD-panel close is a separate action and stays immediate.
+    r = governance_manager.check({"action_type": "hud_close_widget", "target": "weather"})
+    assert r["tier"] == GovernanceTier.AUTO.value, r
+
+
 def test_check_survives_a_strict_cp1252_stdout():
     """The safety spine must not be killable by its own log line.
 

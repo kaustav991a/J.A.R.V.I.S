@@ -555,6 +555,30 @@ def test_read_stdin_to_eof_returns_on_eof_and_on_a_bad_descriptor():
           "a closed descriptor returns quietly - parent death, as before")
 
 
+def test_a_typed_code_unlock_is_logged_without_the_code():
+    """Live desk run, 2026-12-19: the lock at desk-20261219-184402.log:262 was
+    cleared without a trace. The chord and Esc log a line; the typed code
+    logged nothing, so a typed-code exit could only be inferred."""
+    import io as _io
+    import lock_overlay as lo
+
+    code = "4711"
+    out, closed = _io.StringIO(), []
+    ok = lo.check_typed_unlock(list("xx" + code), [code], lambda: closed.append(1), out=out)
+    said = out.getvalue()
+    check(ok and closed == [1], "the right code closes the overlay")
+    check("unlocked via typed code" in said, f"and says so in one line: {said!r}")
+    check(code not in said, "without the code itself")
+    out2, closed2 = _io.StringIO(), []
+    ok2 = lo.check_typed_unlock(list("1234"), [code], lambda: closed2.append(1), out=out2)
+    check(not ok2 and closed2 == [] and out2.getvalue() == "",
+          "a wrong code closes nothing and logs nothing")
+    src = _read("lock_overlay.py")
+    main = next(n for n in ast.walk(ast.parse(src))
+                if isinstance(n, ast.FunctionDef) and n.name == "main")
+    check("check_typed_unlock" in ast.unparse(main), "the overlay's key handler uses it")
+
+
 def test_the_overlay_no_longer_reads_the_buffered_stdin():
     src = _read("lock_overlay.py")
     check("sys.stdin.buffer.read" not in src, "sys.stdin.buffer.read is gone from lock_overlay.py")

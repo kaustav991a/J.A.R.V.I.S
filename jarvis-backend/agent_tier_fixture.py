@@ -73,7 +73,7 @@ TIERS: dict[str, str] = {
     # reads this map as "what governance knows".
     "native_app_launcher": "AUTO",
     "launch_app": "AUTO",
-    "close_app": "AUTO",
+    "close_app": "CONFIRM",   # 2026-12-19, mirrors governance.json (a garbled turn killed Chrome)
     "hud_open_widget": "AUTO",
     "hud_close_widget": "AUTO",
     "os_control": "AUTO",

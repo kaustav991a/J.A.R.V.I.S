@@ -6,6 +6,8 @@
   "_note_mcp_call": "mcp_call gates EVERY tool served by an external MCP server (roadmap 6.8.3). One rule for the whole class on purpose: a per-server rule would put the trust decision in a config file that the servers themselves cannot be checked against. CONFIRM because an MCP server is code JARVIS did not write, running with its credentials, whose tool descriptions land in the model's context — so a foreign tool needs a human in the same way sending mail does. A server may be declared STRICTER in mcp_servers.json; nothing there can make it looser than this line. Set it to BLOCK to switch external tools off entirely, or to AUTO only for a set of servers you have read the source of.",
   "_note_partner_contact_status": "partner_contact_status is the BUTLER answer (roadmap 6.7): fact of contact, timing and an urgency flag, never the message content. AUTO for the same per-ACTION reason as summarize_partner_chat, and admin-only by the same mechanism — absent from VIP_GUEST_ALLOWED_ACTIONS, so tier_allows refuses a guest before dispatch and one partner can never ask about another. The two actions answer different questions on purpose: this one is 'did she call', summarize_partner_chat is the explicit override for 'what did she say'.",
 
+  "_note_close_app": "close_app is CONFIRM since 2026-12-19. At AUTO, a garbled voice turn ('yeah lock yourself close yourself sorry') came back as close_app 'Google Chrome' and killed 25 chrome.exe processes unasked (desk-20261219-184402.log:146-178). The target is the model's guess, and the action kills every process of that name, so the owner hears it before it runs. This also covers closing the HUD's own player through close_app; HUD panels have hud_close_widget, which stays AUTO.",
+
   "tiers": {
     "AUTO": "Execute immediately, no confirmation required.",
     "CONFIRM": "Pause execution, store payload, and request verbal/text user approval.",
@@ -54,7 +56,7 @@
     "remember": "AUTO",
     "tv_control": "AUTO",
     "launch_app": "AUTO",
-    "close_app": "AUTO",
+    "close_app": "CONFIRM",
     "native_app_launcher": "AUTO",
     "gui_action": "AUTO",
     "ghost_type": "AUTO",
