@@ -1207,6 +1207,44 @@ the working tree was clean.
     316.4s`, with no zero-check harness.
   - **UNPROVED LIVE:** the voice confirmation for `close_app`, and the new
     unlock line.
+- **Third live desk run, 2026-12-20, from 13:08:50**
+  (`logs/desk-20261220-130850.log`, cited `C:`; 542 lines read while the
+  desk was still running). The first boot after Google was re-authorised at
+  13:07 (consent app published, a new token with a refresh token and 6
+  scopes).
+  - **PROVED LIVE:**
+    - **Step 1 is 4 of 4 exits.**
+      - Typed code: `[LOCK OVERLAY] unlocked via typed code - closing.`
+        (`C:357`) after the lock at `C:347`, so the `10dc451` log line
+        works. The code was not printed.
+      - Esc held: `C:536` after the lock at `C:525`. Zero "Fatal" or
+        "Traceback" lines in the log.
+      - The chord (`B:210`, `B:361`) and the voice unlock (`A:304-308`)
+        were proved in the earlier runs.
+    - **Google works again.** Zero `invalid_grant` lines.
+      - Gmail configured (`C:14`); three `gmail_read` calls ran and
+        answered (`C:213-216`, `C:242`, `C:298`).
+      - Calendar initialised (`C:43`), and the greeting read it (`C:110`).
+      - Fit initialised (`C:106`).
+    - 11 ids alive and 4 of 4 Gemini keys (`C:39-40`).
+    - Pink mic bound (`C:35`). Input was lost once and rebound at once
+      (`C:202-203`).
+    - Camera opened once, on source 0 (`C:84-85`). Face matched KAUSTAV
+      (`C:96`).
+  - **NOT EXERCISED:** the `close_app` CONFIRM prompt. Four "close Chrome"
+    turns never reached `close_app`:
+    - three became `close_browser`, which only hides the HUD's own browser
+      panel, and said "Browser widget closed." (`C:388-390`, `C:466-468`,
+      `C:492-494`);
+    - one became an unknown action `close` and was refused (`C:438-441`).
+    - No process was killed.
+  - **Still open:**
+    - The second-launch guard (`b1ae80c`) needs his console output.
+    - Provider noise: Groq "Parsing failed" (`C:410`, `C:490`), and Gemini
+      timed out and was skipped for 180 s (`C:432-434`).
+    - Ollama not running (`C:37`). Opt-in, so expected, but `hybrid` had no
+      local fallback this run.
+    - Steps 2 (0.5 face enroll) and 3 (WP-4.8, 10 steps) have not run.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
