@@ -379,6 +379,89 @@ def test_look_says_so_when_there_is_no_camera():
         camera_owner.ensure, camera_owner.last_error = real_ensure, real_err
 
 
+# ── 5 · "close Chrome" must reach close_app, not the HUD browser panel ───────
+# Live desk run 2026-12-20 (desk-20261220-130850.log:388-494): three of four
+# "close Chrome" turns became close_browser, which only hides the HUD's own
+# browser panel, and JARVIS said "Browser widget closed." while Chrome stayed
+# open. The catalogue described close_browser as just target="browser", and
+# the one JSON example in the prompt used it.
+
+def _close_lines(text, action):
+    return [ln for ln in text.splitlines() if f'"{action}"' in ln]
+
+
+def test_close_browser_is_described_as_the_hud_panel_only():
+    """Every catalogue the model can be sent: the RAG router's table, the
+    keyword fallback for a PC_OP turn, and the full catalogue. Read as text
+    only - no Chroma, no embedder, nothing leaves the machine."""
+    import brain
+    from modules import action_router
+    router = "\n".join(a[2] for a in action_router.ACTIONS)
+    fallback = brain.build_action_catalogue("PC_OP", "close Chrome")
+    for name, text in (("action_router.ACTIONS", router),
+                       ("the keyword catalogue for 'close Chrome'", fallback),
+                       ("ACTION_CATALOGUE", brain.ACTION_CATALOGUE)):
+        lines = [ln for ln in _close_lines(text, "close_browser")
+                 if not ln.lstrip().startswith("- Example:")]
+        check(lines, f"{name}: close_browser is still listed")
+        check(all("HUD" in ln and "never Chrome" in ln for ln in lines),
+              f"{name}: every close_browser line says HUD panel, never Chrome: {lines}")
+        apps = _close_lines(text, "close_app")
+        check(apps and all("Chrome" in ln for ln in apps),
+              f"{name}: close_app says desktop browsers belong there: {apps}")
+    example = [ln for ln in brain.BASE_CORE.splitlines() if ln.lstrip().startswith("- Example:")]
+    check(example and not any("close_browser" in ln for ln in example),
+          f"the MODE 2 JSON example no longer teaches close_browser: {example}")
+
+
+class _FakeCollection:
+    """Stands in for the persisted Chroma collection the live prompt is read
+    from. Holds one document per id, like the real one."""
+
+    def __init__(self, docs):
+        self.docs = dict(docs)
+        self.rebuilt = False
+
+    def count(self):
+        return len(self.docs)
+
+    def get(self, include=None):
+        ids = list(self.docs)
+        return {"ids": ids, "documents": [self.docs[i] for i in ids]}
+
+    def delete(self, ids):
+        for i in ids:
+            self.docs.pop(i, None)
+
+    def upsert(self, ids, documents, metadatas):
+        self.rebuilt = True
+        self.docs.update(zip(ids, documents))
+
+
+def test_a_reworded_action_reaches_the_persisted_router_index():
+    """The live prompt is built from the Chroma index on disk, which was only
+    rebuilt when the NUMBER of actions changed. So the reworded close_browser
+    line above never reached the model: same count, old text. On 130850 the
+    prompt still said target="browser" and nothing else."""
+    from modules import action_router as ar
+    current = {a[0]: f"{a[0]}. {a[2]} triggers: {a[3]}" for a in ar.ACTIONS}
+    stale = dict(current)
+    stale["open_calculator"] = "open_calculator. the old wording triggers: x"
+    saved = ar._index_ready
+    try:
+        ar._index_ready = False
+        col = _FakeCollection(stale)
+        ar._index(col)
+        check(col.rebuilt and col.docs == current,
+              "same action count, changed wording -> the index is rebuilt")
+        ar._index_ready = False
+        col = _FakeCollection(current)
+        ar._index(col)
+        check(not col.rebuilt, "an index already in step is left alone")
+    finally:
+        ar._index_ready = saved
+
+
 if __name__ == "__main__":
     tests = sorted(((n, f) for n, f in globals().items()
                     if n.startswith("test_") and callable(f)),

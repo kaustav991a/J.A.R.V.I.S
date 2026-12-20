@@ -1245,6 +1245,36 @@ the working tree was clean.
     - Ollama not running (`C:37`). Opt-in, so expected, but `hybrid` had no
       local fallback this run.
     - Steps 2 (0.5 face enroll) and 3 (WP-4.8, 10 steps) have not run.
+- **"Close Chrome" now points at `close_app`, and the router index follows
+  its own wording** (`brain.py`, `modules/action_router.py`).
+  - **Why it went to `close_browser` on 130850.**
+    - The catalogue said only `"close_browser": target="browser"`
+      (`brain.py:231`, `:395`, `action_router.py:114`).
+    - The one MODE 2 JSON example used it (`brain.py:179`).
+    - `close_app` said only "close an app".
+  - **Wording changed.**
+    - `close_browser` is now "JARVIS's own HUD browser panel only ... never
+      Chrome, Edge or Firefox - use close_app".
+    - `close_app` now names desktop browsers.
+    - The example is now `close_calculator` plus `open_sticky_note`.
+  - **The second defect, found by the first new test.** The live prompt is
+    read from the Chroma index on disk (`brain.py:1126-1127`).
+    `action_router._index` rebuilt that index only when the NUMBER of
+    actions changed. Reworded lines kept the count, so the old wording
+    stayed in every prompt, and still would have after this change. It now
+    compares the stored documents with `ACTIONS` and rebuilds on any
+    difference.
+  - **`test_desk_fixes` 93/93**, no Chroma, no embedder.
+    - One check: every `close_browser` line in the router table, the PC_OP
+      keyword catalogue and `ACTION_CATALOGUE` says HUD and never Chrome;
+      `close_app` names Chrome; the example avoids `close_browser`.
+    - The other: a stale index with the same count gets rebuilt.
+    - Against HEAD: 83/88 for the wording. With the wording changed but the
+      old `_index`: 92/93.
+  - **UNPROVED LIVE.** The desk started at 13:08 keeps the old index in
+    memory, so it needs a restart. The next boot rebuilds the index once,
+    embedding about 45 lines locally. Then "close Chrome" should reach
+    `close_app` and ask before closing.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

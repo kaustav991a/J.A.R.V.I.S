@@ -111,7 +111,7 @@ ACTIONS = [
      '- "open_sticky_note"/"close_sticky_note": target="note".',
      "open a sticky note, close sticky note, scratch pad"),
     ("open_calculator", "core",
-     '- "open_calculator"/"close_calculator": target="calculator". | "open_browser"/"close_browser": target="browser".',
+     '- "open_calculator"/"close_calculator": target="calculator". | "open_browser"/"close_browser": JARVIS\'s own HUD browser panel only, target="browser" (never Chrome, Edge or Firefox - use close_app).',
      "open the calculator, close calculator, open the browser, close browser"),
     ("sleep_protocol", "core",
      '- "sleep_protocol": target="sleep".',
@@ -122,7 +122,7 @@ ACTIONS = [
 
     # ---- PC-OPS (apps, OS, automation, web browsing) ----
     ("native_app_launcher", "pcop",
-     '- "native_app_launcher": open/launch an app. target=app name. | "close_app": close an app. target=app name.',
+     '- "native_app_launcher": open/launch an app. target=app name. | "close_app": close a desktop app, including web browsers such as Chrome, Edge or Firefox. target=app name.',
      "open spotify, launch chrome, start notepad, open vs code, run the app, close the app, quit the app"),
     ("ghost_type", "pcop",
      '- "ghost_type": inject text into active app. target="text_to_type|^s" (^s=save). Content ONLY — never the filename. | "ghost_save_file": OS-level save. target="directory|filename".',
@@ -238,22 +238,29 @@ def _ensure():
 
 
 def _index(col) -> None:
-    """(Re)embed the ACTION table. Rebuilt whenever the action count changes so edits
-    to ACTIONS take effect automatically. Cheap — only ~45 short documents."""
+    """(Re)embed the ACTION table whenever the stored documents differ from it, so
+    edits to ACTIONS take effect automatically. Cheap — only ~45 short documents.
+
+    It used to compare only the COUNT. A reworded prompt line kept the count, so
+    the old wording stayed on disk and in every prompt: on 2026-12-20 the
+    close_browser rewording never reached the model that way."""
     global _index_ready
     if _index_ready:
         return
     try:
-        if col.count() == len(ACTIONS):
+        documents = [f"{a[0]}. {a[2]} triggers: {a[3]}" for a in ACTIONS]
+        wanted = dict(zip((a[0] for a in ACTIONS), documents))
+        stored = col.get(include=["documents"])
+        if dict(zip(stored.get("ids") or [], stored.get("documents") or [])) == wanted:
             _index_ready = True
             return
-        # Count drift (first run or ACTIONS edited) → rebuild from scratch.
-        existing = col.get().get("ids", [])
+        # First run, or ACTIONS edited (count OR wording) → rebuild from scratch.
+        existing = stored.get("ids") or []
         if existing:
             col.delete(ids=existing)
         col.upsert(
             ids=[a[0] for a in ACTIONS],
-            documents=[f"{a[0]}. {a[2]} triggers: {a[3]}" for a in ACTIONS],
+            documents=documents,
             metadatas=[{"action_type": a[0], "domain": a[1], "line": a[2]} for a in ACTIONS],
         )
         _index_ready = True

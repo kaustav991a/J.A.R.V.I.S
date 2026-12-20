@@ -176,7 +176,7 @@ Use this if you need to search the web, open/close an app, remember a fact, pull
 - ABSOLUTELY CRITICAL: The very FIRST character of your response MUST be `{`. Do NOT write ANY text before the JSON. No "Sir", no "Here is", no "Right away", no explanation — NOTHING. Just the raw JSON object.
 - NO PREAMBLE. NO STAGE DIRECTIONS. NO NARRATION. The response must START with `{` and END with `}`.
 - CRITICAL JSON STRUCTURE: You MUST return a JSON object with an "actions" array. Each object in the array MUST use the keys "action_type" and "target". Never use the action name as the key.
-- Example: {"actions": [{"action_type": "close_browser", "target": "browser"}, {"action_type": "open_calculator", "target": "calculator"}]}
+- Example: {"actions": [{"action_type": "close_calculator", "target": "calculator"}, {"action_type": "open_sticky_note", "target": "note"}]}
 - WRONG: "Sir, here is the action: {"actions": ...}" ← THIS IS WRONG. Never do this.
 - CORRECT: {"actions": [{"action_type": "web_search", "target": "query"}]} ← Start with { immediately.
 """
@@ -196,7 +196,7 @@ ACTION_CATALOGUE = """Available Actions for JSON Output:
 - "memory_recall": retrieve stored facts. target=query string.
 - "agentic_gui_task": LAST RESORT for complex visual-only tasks that ghost_type cannot handle.
 - "gui_action": single input (scroll/keypress). target="keyboard_type"|"keyboard_press"|"mouse_scroll".
-- "close_app": close an app. target=app name.
+- "close_app": close a desktop app, including web browsers such as Chrome, Edge or Firefox. target=app name.
 - "os_control": target="mute"|"unmute"|"volume_up"|"volume_down"|"next_track"|"prev_track"|"play_pause"|"lock_screen".
 - "remember": store something he asked you to remember. target = the fact itself, in plain words. Use it for "remember that ...", "note that ...", "keep in mind ...".
 - "unlock_desk": clear the gesture SOFT LOCK / auto-lock. Use this for "unlock the desk", "turn off the soft lock", "disable auto lock". target="" disarms auto-lock, target="keep" unlocks once and leaves it armed. NEVER answer an unlock request with os_control lock_screen.
@@ -228,7 +228,7 @@ ACTION_CATALOGUE = """Available Actions for JSON Output:
 - "read_screen": OCR the screen. target="screen".
 - "look": take ONE look through the desk camera and describe it. Use for "can you see me", "do you see me", "what am I holding", "what's in my hand", "look at this". target=his question verbatim. Never claim to see without it.
 - "open_sticky_note"/"close_sticky_note": target="note".
-- "open_browser"/"close_browser": target="browser".
+- "open_browser"/"close_browser": JARVIS's own HUD browser panel only. target="browser". never Chrome, Edge or Firefox - to close those use close_app.
 - "open_calculator"/"close_calculator": target="calculator".
 - "check_email": legacy inbox overview. target="inbox". AUTO tier.
 - "read_email": legacy single email by index. target="latest"|"1"|"2"... AUTO tier.
@@ -392,7 +392,7 @@ CORE ACTIONS (always available):
 - "find_file": target=filename/query. | "create_note": target="Title: Content".
 - "read_screen": OCR the screen. target="screen".
 - "look": ONE look through the desk camera. "can you see me"/"what am I holding"/"look at this". target=his question verbatim. Never claim to see without it.
-- "open_sticky_note"/"close_sticky_note": target="note". | "open_browser"/"close_browser": target="browser". | "open_calculator"/"close_calculator": target="calculator".
+- "open_sticky_note"/"close_sticky_note": target="note". | "open_browser"/"close_browser": JARVIS's own HUD browser panel only, target="browser" (never Chrome, Edge or Firefox - use close_app). | "open_calculator"/"close_calculator": target="calculator".
 - "sleep_protocol": target="sleep".
 - "enable_focus_mode"/"disable_focus_mode": target="focus". CRITICAL: "disable"→disable_focus_mode, NEVER enable.
 
@@ -414,7 +414,7 @@ KEY EXAMPLES:
 
 _CAT_PCOP = """\
 PC-OPS ACTIONS:
-- "native_app_launcher": open/launch an app. target=app name. | "close_app": close an app. target=app name.
+- "native_app_launcher": open/launch an app. target=app name. | "close_app": close a desktop app, including web browsers such as Chrome, Edge or Firefox. target=app name.
 - "ghost_type": inject text into active app. target="text_to_type|^s" (^s=save). Content ONLY — never put the filename in content.
 - "ghost_save_file": OS-level save. target="directory|filename".
 - "gui_action": single input. target="keyboard_type"|"keyboard_press"|"mouse_scroll". | "agentic_gui_task": LAST RESORT for complex visual-only tasks ghost_type cannot handle.
