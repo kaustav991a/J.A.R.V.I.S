@@ -1546,6 +1546,27 @@ the working tree was clean.
   - **UNPROVED LIVE.** On the next run, her turns should show no
     `json_validate_failed` and no Gemini breaker trip. If NVIDIA still
     fails, its status code will now say why.
+- **A partner's text no longer appears in `[BRAIN] Processing`** (`brain.py`,
+  in `process_command`). This fixes 001004 defect 3.
+  - **Root cause.** `main.py:2372` withheld her text (review finding C4), and
+    the very next line, from `process_command`, printed it in full
+    (`E:171-172`).
+  - **Fix.** The full text is printed only for the owner (KAUSTAV). Every
+    other user gets `Processing: <N> chars (content withheld) for user: <name>`,
+    matching `main.py`.
+    - It is the only `Processing:` print in `brain.py`; the streamed turn
+      functions have none.
+  - **Tests.** New harness `test_partner_log_privacy` **3/3**; against HEAD
+    **1/3**. It runs the real `process_command` with the model and the
+    recall stores faked.
+    - None of her words reach stdout. The whole of stdout is checked, not
+      just this line.
+    - The line names her length and her user.
+    - His own command is still printed in full.
+  - **Affected harnesses green:** 30 that import `brain` or drive
+    `process_command`, including `test_desk_fixes` 93/93,
+    `test_live_gate_session2` 168 and `test_user_memory_isolation` 21/21.
+  - **UNPROVED LIVE.** Her bridge turns should log only a length.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

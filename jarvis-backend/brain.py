@@ -1398,7 +1398,14 @@ def _security_locked_for(active_user: str) -> bool:
 
 # Notice the new 'active_user' parameter here
 def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
-    print(f"[BRAIN] Processing: '{user_text}' for user: {active_user}")
+    # 2026-12-22: only the owner's words go to the console. main.py:2372 already
+    # withholds a partner's text (review finding C4); this line printed it anyway,
+    # right underneath (desk-20261222-001004.log:171-172).
+    if str(active_user or "").strip().upper() == "KAUSTAV":
+        print(f"[BRAIN] Processing: '{user_text}' for user: {active_user}")
+    else:
+        print(f"[BRAIN] Processing: {len(user_text or '')} chars (content withheld) "
+              f"for user: {active_user}")
     
     now = datetime.datetime.now()
     current_time_str = now.strftime("%A, %B %d, %Y %I:%M %p")
