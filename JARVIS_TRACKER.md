@@ -1381,6 +1381,32 @@ the working tree was clean.
   - **UNPROVED LIVE.** The next boot should show the router phase lines on
     the `action-router-warm` thread before any turn, no Hugging Face Hub
     warning, and no turn-time `Indexed` line.
+- **The watchdog waits for the first `/health` answer, with a 120 s boot
+  ceiling** (`watchdog.py`). This is step 3 of the stability plan.
+  - **Why.** Start 3 (224514) was still importing at 43 s. Probing starts
+    at 30 s, so three misses killed it 15 s later (`watchdog.log:757-760`).
+  - **How it works.** `HealthDecider` stays BOOTING until a probe succeeds.
+    - While booting, a miss returns `"booting"` and is not counted.
+    - The only kill while booting is `PROBE_BOOT_CEILING_S` = 120 s of
+      uptime with no answer. Its reason says the boot never finished.
+    - After the first answer, the 3-miss rule and the 2-strike lag rule
+      apply exactly as before, and the ceiling never applies again.
+    - `main()` passes the child's uptime to `observe()`.
+  - **Tests.** `test_watchdog_policy` **93 passed, 0 failed**. Against
+    HEAD: 80 passed, 4 failed. New checks:
+    - misses from 30 s to 115 s before the first answer are never a kill;
+    - 119.9 s is booting and 120 s restarts;
+    - after a first answer the 3-miss rule, its reason and the lag rule
+      are unchanged, and 500 s of misses on a server that was up never
+      trips the ceiling;
+    - the loop passes the uptime.
+  - **Two existing tests changed on purpose,** each with a note:
+    `test_two_failures_then_success_resets` and
+    `test_three_consecutive_failures_restart` now answer once before their
+    misses, because misses only count after that.
+  - Cost: a boot that hangs without ever answering is now restarted at
+    120 s instead of about 45 s.
+  - **UNPROVED LIVE.** A slow boot should no longer be killed at 45 s.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -195,6 +195,8 @@ def test_no_probe_during_warmup():
 
 def test_two_failures_then_success_resets():
     d = watchdog.HealthDecider()
+    # Intentional, 2026-12-21: misses only count once /health has answered.
+    check(d.observe(True, 5.0) == "ok", "the server answered once - it is up")
     r = _drive(d, [(False, None), (False, None), (True, 5.0)])
     check(r == ["fail", "fail", "ok"], f"2 failures then success -> no restart ({r})")
     check(d.failures == 0, "success resets the counter")
@@ -204,6 +206,8 @@ def test_two_failures_then_success_resets():
 
 def test_three_consecutive_failures_restart():
     d = watchdog.HealthDecider()
+    # Intentional, 2026-12-21: misses only count once /health has answered.
+    check(d.observe(True, 5.0) == "ok", "the server answered once - it is up")
     r = _drive(d, [(False, None)] * 3)
     check(r == ["fail", "fail", "restart"], f"3rd consecutive failure restarts ({r})")
     check("3" in d.reason, "the reason names the failure count")
@@ -228,6 +232,49 @@ def test_loop_lag_threshold():
     d = watchdog.HealthDecider()
     check(d.observe(True, 2000) == "ok", "loop_lag_ms 2000 -> not a restart")
     check(d.observe(True, 2000.0) == "ok", "float 2000.0 -> not a restart")
+
+
+# ── boot grace + ceiling (2026-12-21) ────────────────────────────────────────
+# Start 3 on desk-20261221-224514.log was still importing at 43 s: probing
+# starts at 30 s and three misses killed it 15 s later (watchdog.log:757-760).
+# A boot is now given until its first /health answer, up to a hard ceiling.
+
+def test_a_slow_boot_is_not_killed_before_its_first_answer():
+    d = watchdog.HealthDecider()
+    r = [d.observe(False, None, uptime=u) for u in range(30, 120, 5)]
+    check(r == ["booting"] * len(r),
+          f"30-115 s of misses before the first answer -> never a kill ({set(r)})")
+    check(d.failures == 0, "booting misses are not counted toward the 3-miss rule")
+    check(d.observe(True, 5.0, uptime=118.0) == "ok", "the late boot is then simply up")
+
+
+def test_a_wedged_boot_is_killed_at_the_ceiling():
+    d = watchdog.HealthDecider()
+    check(watchdog.PROBE_BOOT_CEILING_S == 120.0, "the boot ceiling is 120 s")
+    check(d.observe(False, None, uptime=119.9) == "booting", "119.9 s with no answer -> still booting")
+    check(d.observe(False, None, uptime=120.0) == "restart", "120 s with no answer -> restart")
+    check("120" in d.reason and "boot" in d.reason, f"the reason says the boot never finished: {d.reason!r}")
+
+
+def test_after_the_first_answer_three_misses_kill_exactly_as_before():
+    d = watchdog.HealthDecider()
+    check(d.observe(True, 5.0, uptime=35.0) == "ok", "first answer at 35 s")
+    r = [d.observe(False, None, uptime=u) for u in (40.0, 45.0, 50.0)]
+    check(r == ["fail", "fail", "restart"], f"then the 3-miss rule is unchanged ({r})")
+    check("3 consecutive /health probe failures" in d.reason, "with the same reason as before")
+    d = watchdog.HealthDecider()
+    d.observe(True, 5.0, uptime=35.0)
+    r = [d.observe(False, None, uptime=u) for u in (500.0, 505.0)]
+    check(r == ["fail", "fail"], f"the boot ceiling never applies to a server that was up ({r})")
+    d = watchdog.HealthDecider()
+    d.observe(True, 5.0, uptime=35.0)
+    r = [d.observe(True, 5000, uptime=40.0), d.observe(True, 5000, uptime=45.0)]
+    check(r == ["lag", "restart"], f"and the lag rule is unchanged ({r})")
+
+
+def test_the_watchdog_loop_passes_the_uptime():
+    src = open(watchdog.__file__, encoding="utf-8").read()
+    check("decider.observe(ok, lag, uptime=" in src, "main() gives the decider the child's uptime")
 
 
 def test_missing_lag_is_not_a_failure():
@@ -379,6 +426,10 @@ TESTS = [test_first_rapid_cycle_backs_off_not_give_up, test_gives_up_after_max_c
          test_the_owner_alert_does_not_blame_a_token_it_never_looked_for,
          test_no_probe_during_warmup, test_two_failures_then_success_resets,
          test_three_consecutive_failures_restart, test_loop_lag_threshold,
+         test_a_slow_boot_is_not_killed_before_its_first_answer,
+         test_a_wedged_boot_is_killed_at_the_ceiling,
+         test_after_the_first_answer_three_misses_kill_exactly_as_before,
+         test_the_watchdog_loop_passes_the_uptime,
          test_missing_lag_is_not_a_failure, test_restart_goes_through_respawn_policy,
          test_ensure_ollama_before_spawn_and_nonblocking, test_with_hud_flag, test_with_ollama_is_opt_in,
          test_ollama_is_started_headless_and_inside_the_vram_budget,

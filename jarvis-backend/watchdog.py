@@ -275,6 +275,11 @@ PROBE_INTERVAL_S = 5.0
 PROBE_MAX_FAILURES = 3        # consecutive failures that trigger a restart
 PROBE_LAG_LIMIT_MS = 2000.0   # strictly greater than this counts as a lag strike
 PROBE_LAG_STRIKES = 2         # consecutive over-limit probes that trigger a restart
+# Misses only count once /health has answered at least once. Until then the child
+# is still booting, and is restarted only if it has not answered by this ceiling.
+# 2026-12-21: Start 3 on desk-20261221-224514.log was still importing at 43 s and
+# three misses from the 30 s mark killed it (watchdog.log:757-760).
+PROBE_BOOT_CEILING_S = 120.0
 ENSURE_OLLAMA_TIMEOUT_S = 40.0
 # Limits `ollama serve` is started with: one 4-bit model, 4096 context, quantised
 # KV cache — sized so it stays inside the RX 7600's 8 GB and never spills into
@@ -303,17 +308,25 @@ def ollama_env(base=None) -> dict:
 class HealthDecider:
     """Probe-result sequence -> action. Pure: callers pass results in.
 
-    due(uptime)                 -> True once warm-up has passed
-    observe(ok, loop_lag_ms)    -> "ok" | "fail" | "restart"
+    due(uptime)                          -> True once warm-up has passed
+    observe(ok, loop_lag_ms, uptime=None) -> "ok" | "lag" | "fail" | "booting" | "restart"
     A missing / None / non-numeric loop_lag_ms is NOT a failure by itself.
+
+    Before the first successful probe the child is BOOTING: a miss is not
+    counted, and the only restart is the boot ceiling (no answer by
+    `boot_ceiling_s` of uptime). After it, the 3-miss and lag rules apply
+    exactly as before, and the ceiling never applies again.
     """
 
     def __init__(self, warmup_s: float = PROBE_WARMUP_S,
                  max_failures: int = PROBE_MAX_FAILURES,
-                 lag_limit_ms: float = PROBE_LAG_LIMIT_MS):
+                 lag_limit_ms: float = PROBE_LAG_LIMIT_MS,
+                 boot_ceiling_s: float = PROBE_BOOT_CEILING_S):
         self.warmup_s = warmup_s
         self.max_failures = max_failures
         self.lag_limit_ms = lag_limit_ms
+        self.boot_ceiling_s = boot_ceiling_s
+        self.ready = False
         self.failures = 0
         self.reason = ""
         self.lag_strikes = 0
@@ -326,8 +339,9 @@ class HealthDecider:
         self.failures = 0
         self.reason = ""
 
-    def observe(self, ok: bool, loop_lag_ms=None) -> str:
+    def observe(self, ok: bool, loop_lag_ms=None, uptime=None) -> str:
         if ok:
+            self.ready = True
             lag = None
             if isinstance(loop_lag_ms, (int, float)) and not isinstance(loop_lag_ms, bool):
                 lag = float(loop_lag_ms)
@@ -348,6 +362,13 @@ class HealthDecider:
             self.lag_strikes = 0
             return "ok"
         self.lag_strikes = 0
+        if not self.ready:
+            # Still booting: not a miss. Only a boot that never answers is killed.
+            if isinstance(uptime, (int, float)) and uptime >= self.boot_ceiling_s:
+                self.reason = (f"no /health answer within {self.boot_ceiling_s:.0f}s of launch "
+                               f"- the boot never finished")
+                return "restart"
+            return "booting"
         self.failures += 1
         if self.failures >= self.max_failures:
             self.reason = f"{self.failures} consecutive /health probe failures"
@@ -558,7 +579,7 @@ def main(argv=None) -> None:
             if ret is None and time.time() >= next_probe and decider.due(time.time() - child_start):
                 next_probe = time.time() + PROBE_INTERVAL_S
                 ok, lag = probe_health(health_url)
-                if decider.observe(ok, lag) == "restart":
+                if decider.observe(ok, lag, uptime=time.time() - child_start) == "restart":
                     log(f"🩺 Server unhealthy ({decider.reason}) — terminating for respawn.")
                     _notify_owner_restart(decider.reason)
                     _terminate_child(proc)
