@@ -26,6 +26,7 @@ ever loses action capability.
 from __future__ import annotations
 
 import os
+import threading
 
 _PERSIST_DIR = os.path.abspath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "action_chroma_db")
@@ -222,6 +223,48 @@ _ESSENTIALS = (
 _collection = None
 _index_ready = False
 
+# ---- Background warm-up (2026-12-21) -----------------------------------------
+# The first action turn used to load the embedder, ask the Hugging Face Hub about
+# it and rebuild the index INSIDE the turn. On desk-20261221-224514.log:211-246
+# that turn stopped the server answering /health and the watchdog killed it
+# mid-sentence. Now main.py's lifespan warms the router once on a daemon thread;
+# until it is "ready", build_catalogue() answers None at once and the caller's
+# keyword catalogue is used. A turn never starts the warm-up itself.
+_warm_state = "cold"            # cold -> warming -> ready | failed
+_warm_thread: "threading.Thread | None" = None
+_warm_lock = threading.Lock()
+
+
+def _hub_dirs() -> list:
+    """Where huggingface_hub keeps downloaded models, most specific first."""
+    dirs = []
+    if os.getenv("HF_HUB_CACHE"):
+        dirs.append(os.environ["HF_HUB_CACHE"])
+    if os.getenv("HF_HOME"):
+        dirs.append(os.path.join(os.environ["HF_HOME"], "hub"))
+    dirs.append(os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub"))
+    return dirs
+
+
+def _embedder_kwargs(model: str = _EMBED_MODEL, hub_dirs=None) -> dict:
+    """{"local_files_only": True} when the model is already in the local Hugging
+    Face cache, else {} (the normal load, which may need to download it once).
+
+    local_files_only is what HF_HUB_OFFLINE does, scoped to this one load:
+    huggingface_hub reads the environment variable once, at import, so setting it
+    here would either do nothing or switch every other model in the process off
+    the network too."""
+    repo = model if "/" in model else f"sentence-transformers/{model}"
+    entry = "models--" + repo.replace("/", "--")
+    for hub in (hub_dirs if hub_dirs is not None else _hub_dirs()):
+        snaps = os.path.join(hub, entry, "snapshots")
+        try:
+            if os.path.isdir(snaps) and os.listdir(snaps):
+                return {"local_files_only": True}
+        except OSError:
+            continue
+    return {}
+
 
 def _ensure():
     """Lazily build the persistent collection with a local HF embedding function."""
@@ -233,7 +276,8 @@ def _ensure():
     import chromadb
     from chromadb.utils import embedding_functions
 
-    embed_fn = embedding_functions.SentenceTransformerEmbeddingFunction(model_name=_EMBED_MODEL)
+    embed_fn = embedding_functions.SentenceTransformerEmbeddingFunction(
+        model_name=_EMBED_MODEL, **_embedder_kwargs())
     stall_monitor.mark("action_router: Chroma open")
     client = chromadb.PersistentClient(path=_PERSIST_DIR)
     _collection = client.get_or_create_collection(name=_COLLECTION_NAME, embedding_function=embed_fn)
@@ -275,17 +319,47 @@ def _index(col) -> None:
         print(f"[ACTION_ROUTER] Index build failed: {e}", flush=True)
 
 
+def warm() -> str:
+    """Load the embedder, open Chroma and bring the index in step. Blocking: run it
+    through start_background_warm(), never on a turn. -> the final state."""
+    global _warm_state, _collection
+    try:
+        col = _ensure()
+        _collection = col
+        _index(col)
+        _warm_state = "ready" if _index_ready else "failed"
+    except Exception as e:  # noqa: BLE001 - a missing embedder means keyword mode
+        _warm_state = "failed"
+        print(f"[ACTION_ROUTER] warm-up failed, keyword catalogue in use: {e}", flush=True)
+    return _warm_state
+
+
+def start_background_warm() -> "threading.Thread | None":
+    """Start warm() once, on a daemon thread. Later calls return the same thread."""
+    global _warm_state, _warm_thread
+    with _warm_lock:
+        if _warm_state != "cold":
+            return _warm_thread
+        _warm_state = "warming"
+        _warm_thread = threading.Thread(target=warm, name="action-router-warm", daemon=True)
+        _warm_thread.start()
+        return _warm_thread
+
+
 def build_catalogue(intent: str, user_text: str, k: int = _TOP_K) -> str | None:
     """Return a compact, semantically-retrieved action catalogue for this turn, or
     None if the vector store / embedding model is unavailable (caller falls back to
-    keyword gating). Always includes ESSENTIALS so common HUD control is never lost."""
+    keyword gating). Always includes ESSENTIALS so common HUD control is never lost.
+
+    None, immediately, until the background warm-up is ready: a turn must never
+    wait on an embedder load or an index rebuild."""
     query = (user_text or "").strip()
     if not query:
         return None
+    if _warm_state != "ready" or _collection is None:
+        return None
     try:
-        col = _ensure()
-        _index(col)
-        res = col.query(query_texts=[query], n_results=min(k, len(ACTIONS)))
+        res = _collection.query(query_texts=[query], n_results=min(k, len(ACTIONS)))
     except Exception as e:
         print(f"[ACTION_ROUTER] retrieval unavailable, falling back: {e}", flush=True)
         return None

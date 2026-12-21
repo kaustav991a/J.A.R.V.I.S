@@ -1568,6 +1568,16 @@ async def lifespan(app: FastAPI):
     if stall_monitor.is_server_process():
         _STALL_MONITOR = stall_monitor.StallMonitor()
         _STALL_MONITOR.start()
+    # The action router's embedder load + index rebuild used to run inside the
+    # first action turn and wedged the server (desk-20261221-224514.log:211-246).
+    # Warm it once, in the background; turns use the keyword catalogue until then.
+    # Serving only: a harness that runs lifespan must not load a real embedder.
+    if stall_monitor.is_server_process():
+        try:
+            from modules import action_router
+            action_router.start_background_warm()
+        except Exception as e:  # noqa: BLE001 - keyword catalogue still works
+            print(f"[ACTION_ROUTER] background warm-up not started: {e}", flush=True)
     stall_monitor.mark("server ready")
 
     yield

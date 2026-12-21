@@ -1349,6 +1349,38 @@ the working tree was clean.
   - **UNPROVED LIVE.** The next desk boot should print the phase lines. Any
     future wedge should leave a "Timeout (0:00:08)!" block of thread stacks
     in the desk log before the watchdog kill.
+- **The action router warms in the background, never on a turn**
+  (`modules/action_router.py`, `main.py`). This is step 2 of the stability
+  plan: Start 2 was killed while its first "close Chrome" turn was loading
+  the embedder, asking the Hugging Face Hub (`D:239`) and rebuilding the
+  index (`D:211-246`).
+  - `start_background_warm()` runs `warm()` once on the daemon thread
+    `action-router-warm`: embedder, Chroma, then the index brought in step.
+    - The state goes from `cold` to `warming` to `ready`, or to `failed`. An
+      index that never becomes ready counts as `failed`.
+    - `lifespan` starts it just before "server ready", only when serving.
+  - `build_catalogue()` returns None AT ONCE until the state is `ready`, so
+    the keyword catalogue is used and a turn never loads anything. A turn
+    never starts the warm-up itself, so a harness that builds a prompt never
+    loads a real embedder.
+  - **Offline load.** The embedder is loaded with `local_files_only=True`
+    when the model is in the local Hugging Face cache; it is there
+    (`models--sentence-transformers--all-MiniLM-L6-v2`, one snapshot). This
+    departs on purpose from setting `HF_HUB_OFFLINE=1`: huggingface_hub
+    reads that variable once, at import, so setting it at load time would
+    either do nothing or take every other model in the process offline too.
+  - **Tests.** New harness `test_router_warm` **18/18**, against HEAD -5/1:
+    - a cold router answers None in under 50 ms and loads nothing;
+    - mid-warm-up a turn gets None without waiting;
+    - the warm-up becomes ready on one named daemon thread and then serves
+      the turn;
+    - a failed load or an index that never readies falls back for good;
+    - the cache check, and `lifespan` wiring.
+  - Cost: for the first few seconds after boot, while warming, turns use the
+    keyword catalogue.
+  - **UNPROVED LIVE.** The next boot should show the router phase lines on
+    the `action-router-warm` thread before any turn, no Hugging Face Hub
+    warning, and no turn-time `Indexed` line.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
