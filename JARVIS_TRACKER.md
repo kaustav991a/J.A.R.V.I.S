@@ -1407,6 +1407,58 @@ the working tree was clean.
   - Cost: a boot that hangs without ever answering is now restarted at
     120 s instead of about 45 s.
   - **UNPROVED LIVE.** A slow boot should no longer be killed at 45 s.
+- **Desk run 2026-12-22 00:10:04 to 00:17:36** (`logs/desk-20261222-001004.log`,
+  cited below as `E:`). It ran after `c9e8b84`, about 7.5 min long, one
+  watchdog start (`watchdog.log:773-781`).
+  - **PROVED LIVE:**
+    - `7091210`: phase lines are present (`E:7-29`) and "server ready" comes
+      at +5.39 s (`E:48`). The run had no traceback and no `Timeout (` stack
+      dump. Nothing hung, so the dump path itself is still untested live.
+    - `134a723`: the router warm-up starts at +5.39 s (`E:47`), on the
+      background thread, before "server ready". Chroma opens at +22.84 s
+      (`E:75`) and the router is ready at +26.29 s (`E:76`), before the first
+      wake word (`E:77`). `/health` answers 200 throughout. There is no
+      Hugging Face Hub warning and no `Indexed` line, so no rebuild ran
+      during a turn. The embedder takes 17.4 s to load; every turn came
+      after that, so the keyword fallback was not exercised live.
+    - `c9e8b84`: zero restarts, and an authenticated, graceful shutdown
+      (`E:456-472`) with no 0xC0000374. The boot was fast, so the 120 s
+      ceiling was not exercised.
+    - **Step 2 (row 0.5 face re-enrol):** `models/owner_embeddings.npz` was
+      rewritten 2026-12-21 23:59:08, with a backup at
+      `owner_embeddings.backup-20261221.npz`. The enrol script's own quality
+      line was not logged. Live, `✅ MATCH: KAUSTAV` came 0.14 s after the
+      camera opened (`E:82-93`), from one camera open and one release.
+    - Google OAuth: the token refreshed (`E:72`) with zero `invalid_grant`,
+      and Calendar (`E:73`) and Fit (`E:114`) are both clean. 11 models are
+      alive and all 4 Gemini keys accepted (`E:53-54`). The Pink mic is bound
+      (`E:42`).
+    - **WP-4.8 steps:**
+      - Step 1 PASS (`E:49`, `E:66-71`), step 2 PASS (`E:77-98`), step 5 PASS
+        ("jarvis cancel" cut the briefing, `reason=voice spoken_chars=248`,
+        `E:134-136`, not timed).
+      - Step 3 PARTIAL: wake to "Yes, sir?" works (`E:147-150`), but the
+        latency is unmeasured and six "hey jarvis" detections got no
+        response.
+      - Step 6 PARTIAL: an open palm cut speech (`reason=gesture`, `E:380`),
+        but on a short acknowledgement, not a long answer.
+      - Steps 4 and 7-10 were not run.
+  - **NEW LIVE DEFECTS:**
+    1. **The cloud fallback chain is broken.**
+       - Groq answers `json_validate_failed` 400 on every intent
+         classification (`E:178`, `E:229`, `E:269`, `E:313`, `E:344`,
+         `E:368`, `E:401`, `E:422`).
+       - Gemini timed out and its circuit breaker opened twice (`E:209`,
+         `E:383`).
+       - OpenRouter returns an empty 200 response (`E:213`).
+       - The NVIDIA model fails with `HTTPError` (`E:214`).
+       - No reply to Mousumi's bridge messages is visible in the log.
+    2. **A possible cross-user identity race.** `native_app_launcher` was
+       refused for MOUSUMI (`E:290`) while his calculator turn and her bridge
+       turn overlapped.
+    3. **A bridge privacy leak.** The bridge line says `content withheld`
+       (`E:171`), but the next `[BRAIN] Processing:` line prints the full text
+       (`E:172`, also `E:262`, `E:337`).
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
