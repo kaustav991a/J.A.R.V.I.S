@@ -312,8 +312,15 @@ def _router_call(messages: list[dict]) -> str:
     provider chain."""
     from modules.llm_router import universal_llm_call
 
-    return universal_llm_call(messages, temperature=0.0, max_tokens=16,
-                              json_mode=True, timeout=20.0)
+    # 2026-12-22: max_tokens was 16. Every live text model now reasons before it
+    # answers, so 16 was all reasoning and no verdict: Groq 400
+    # json_validate_failed, OpenRouter empty 200, NVIDIA HTTPError, Gemini 504
+    # (desk-20261222-001004.log:178-214). 1024 for the same reason as F-44 in
+    # brain.classify_intent. trip_breaker=False: this runs on every one of her
+    # messages in the background, and its failures must not close a provider
+    # to his own turns.
+    return universal_llm_call(messages, temperature=0.0, max_tokens=1024,
+                              json_mode=True, timeout=20.0, trip_breaker=False)
 
 
 def semantic_urgency(text: str | None, *, call=None, env=None) -> bool | None:

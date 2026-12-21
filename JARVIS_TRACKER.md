@@ -1505,6 +1505,47 @@ the working tree was clean.
       change. It passed 35/35 three times alone and was green on the rerun.
   - **UNPROVED LIVE.** On the next run, her `Payload -> N msgs` count should
     stay independent of his.
+- **The partner urgency check gets a reasoning-safe budget and cannot trip
+  shared breakers** (`modules/partner_contact.py`, `modules/llm_router.py`).
+  This fixes 001004 defect 1.
+  - **Root cause.** The "broken cascade" was one background call. Every one
+    of her messages ran `partner_contact._router_call` with
+    `max_tokens=16, json_mode=True`. All live text models reason first, so
+    16 tokens was all reasoning and no verdict:
+    - Groq 400 `json_validate_failed` with `failed_generation: ''`;
+    - OpenRouter empty 200;
+    - NVIDIA `HTTPError`;
+    - Gemini 504 at the call's 20 s timeout.
+    - On her first turn Gemini is first imported (`E:183`) only after Groq
+      failed (`E:178`), so the Gemini 504 at `E:209` is the same call moving
+      down the chain.
+    - That 504 opened the shared Gemini breaker for 180 s, so his own turns
+      skipped Gemini (`E:248`, `E:255`).
+    - This is the same lesson as F-44.
+  - **Fix.**
+    - `_router_call` now uses `max_tokens=1024` and `trip_breaker=False`.
+    - `universal_llm_call` gains `trip_breaker: bool = True`. With `False`,
+      a failure opens neither the cloud nor the local breaker, but an
+      already-open breaker is still honoured. The default leaves every
+      interactive caller unchanged.
+    - The NVIDIA failure line now names the HTTP status, e.g.
+      `(HTTPError 400)`.
+  - **Tests.** New harness `test_urgency_budget` **12/12**; against HEAD
+    **2/7**. It checks:
+    - the urgency call's budget is at least 512, it still asks for JSON, and
+      it passes `trip_breaker=False`;
+    - an AST scan of the shipped code: every `json_mode=True` call has
+      `max_tokens` of at least 512;
+    - `trip_breaker=False` leaves both breakers closed, while the default
+      still opens them;
+    - an open breaker is still skipped;
+    - the NVIDIA status appears in the log line.
+  - **Affected harnesses green:** `test_llm_failover` 70, `test_cloud_breaker`
+    32/32, `test_nvidia_provider` 51/51, `test_partner_contact` 47/47,
+    `test_boot_preflight` 109, and 23 more.
+  - **UNPROVED LIVE.** On the next run, her turns should show no
+    `json_validate_failed` and no Gemini breaker trip. If NVIDIA still
+    fails, its status code will now say why.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

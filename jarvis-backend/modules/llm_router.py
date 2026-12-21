@@ -457,11 +457,18 @@ def universal_llm_call(
     timeout: float = 45.0,
     complexity: str = "standard",
     model: str | None = None,
+    trip_breaker: bool = True,
 ):
     """
     Route an LLM call through the configured provider chain (local-first by default).
     Falls through to the next provider on any failure; returns a graceful sentinel if
     every provider fails so callers never crash.
+
+    trip_breaker=False is for BACKGROUND callers (2026-12-22): their failures do
+    not open the shared circuit breakers, which the owner's own turns depend on.
+    An already-open breaker is still honoured. On desk-20261222-001004.log one
+    16-token background urgency check timed out on Gemini and opened its breaker
+    for 180 s, taking Gemini away from his turns.
     """
     providers = _route_order(complexity, model, messages, max_tokens)
 
@@ -513,7 +520,9 @@ def universal_llm_call(
                 return out
         except Exception as e:
             last_err = e
-            if name == "ollama":
+            if not trip_breaker:
+                pass                    # a background caller's failure is its own
+            elif name == "ollama":
                 # Open the breaker so the NEXT calls skip the slow/dead local route.
                 _trip_ollama_breaker(e)
             else:
@@ -1110,8 +1119,12 @@ def _call_nvidia(messages, temperature, max_tokens, stream, json_mode, timeout):
                                       stream, json_mode, timeout)
         except Exception as e:  # noqa: BLE001
             last_err = e
+            # The status code says WHICH failure (400 bad request vs 429 vs 5xx);
+            # the bare type name did not (desk-20261222-001004.log:214).
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            what = f"{type(e).__name__} {status}" if status else type(e).__name__
             print(f"[ROUTER] NVIDIA model '{m}' failed "
-                  f"({type(e).__name__}) — trying next.", flush=True)
+                  f"({what}) — trying next.", flush=True)
     raise last_err or RuntimeError("no NVIDIA models configured")
 
 
