@@ -1275,6 +1275,40 @@ the working tree was clean.
     memory, so it needs a restart. The next boot rebuilds the index once,
     embedding about 45 lines locally. Then "close Chrome" should reach
     `close_app` and ask before closing.
+- **Fourth live desk run, 2026-12-21, 22:45:17 to 22:55:10**
+  (`logs/desk-20261221-224514.log`, cited `D:`; `watchdog.log:744-764`;
+  `logs/jarvis-20261221.jsonl`). The server was started four times and shut
+  down cleanly at the end.
+  - **PROVED LIVE:**
+    - **`0c32cd1`.** The index rebuilt with the new wording (`D:415`,
+      "Indexed 43 actions"). "can you you know close the Chrome" (`D:394`)
+      reached `close_app` at CONFIRM and asked "Do you authorise this
+      action?" (`D:418-421`).
+      - A garbled answer got a second prompt (`D:437-439`). "yeah cancel"
+        cancelled it (`D:455-457`).
+      - Zero kills. Zero "Browser widget closed.".
+    - **Health, on every start:**
+      - Google: zero `invalid_grant`.
+      - 11 ids alive and 4 of 4 Gemini keys (`D:39-40`, `:145-146`,
+        `:302-306`).
+      - Pink mic (`D:35`, `:123`, `:284`).
+      - Camera opened once per process (`D:78-79`, `:151-152`,
+        `:325-326`).
+      - Face matched KAUSTAV (`D:162`, `:333`).
+  - **NEW LIVE DEFECTS: three watchdog kills in ten minutes.** Each one cut
+    off whatever JARVIS was saying.
+    - **Start 1:** exit 0xC0000374, heap corruption, after 156 s
+      (`D:92-94`). It died after "Scanning biometrics." and the HUD
+      connecting (`D:77-91`). No face match was logged, and no turn ran.
+    - **Start 2:** exit -1, killed after 195 s (`D:244-246`). It was in
+      the middle of the first "close Chrome" turn (`D:211`), during the
+      embedding-model load for the index rebuild (`D:239-243`). The turn
+      never finished.
+    - **Start 3:** exit 0xC000013A, killed 43 s after launch (`D:252-254`).
+      Its boot got no further than importing pygame (`D:248-251`).
+    - **Barge-in ruled out** as the cause of the cutoffs. Every bare stop
+      word was ignored while JARVIS spoke (`jsonl:14-87`), by design.
+  - Steps 2 and 3 have still not run.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
