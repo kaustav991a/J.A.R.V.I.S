@@ -1385,6 +1385,17 @@ def _security_locked(working_memory) -> bool:
     return False
 
 
+def _security_locked_for(active_user: str) -> bool:
+    """The security lock for a turn by `active_user`.
+
+    Working memory is per user since 2026-12-22, but a lockdown is desk-wide: a
+    lock in the OWNER's buffer still locks every caller, as it did when there was
+    one shared buffer. The caller's own buffer can lock them too."""
+    if _security_locked(memory.get_working_memory(active_user)):
+        return True
+    return _security_locked(memory.get_working_memory(user="KAUSTAV"))  # the owner's buffer
+
+
 # Notice the new 'active_user' parameter here
 def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
     print(f"[BRAIN] Processing: '{user_text}' for user: {active_user}")
@@ -1407,7 +1418,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
     _ltm_block   = memory_manager.format_memory_block(_ltm_records)
     
     # --- SECURITY SCANNER ---
-    is_locked = _security_locked(memory.get_working_memory())
+    is_locked = _security_locked_for(active_user)
 
     # --- THE GUEST ESCAPE HATCH ---
     if is_locked:
@@ -1418,7 +1429,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
         escape_phrases = ["cancel", "nevermind", "forget it", "sleep", "abort", "no", "stop"]
         if any(phrase in user_text.lower() for phrase in escape_phrases):
             cancel_response = "Access Denied. Interaction terminated. Returning to standby mode."
-            memory.add_to_working_memory("assistant", cancel_response)
+            memory.add_to_working_memory("assistant", cancel_response, user=active_user)
             return cancel_response
 
     # --- LOOK: "can you see me" is a camera frame, never a sentence ---
@@ -1429,8 +1440,8 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
         if _fast_path.look_intent(user_text):
             print("[BRAIN] look intent: forcing the `look` action (no model asked).", flush=True)
             _look_reply = json.dumps({"actions": [{"action_type": "look", "target": user_text}]})
-            memory.add_to_working_memory("user", user_text)
-            memory.add_to_working_memory("assistant", "[Executed: look. Done.]")
+            memory.add_to_working_memory("user", user_text, user=active_user)
+            memory.add_to_working_memory("assistant", "[Executed: look. Done.]", user=active_user)
             return _look_reply
 
     # --- LOCKDOWN CONFIGURATION ---
@@ -1541,7 +1552,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
 
     messages = [{"role": "system", "content": dynamic_system_prompt}]
     # Token-trim: ship only the recent context window, not the whole 30-msg buffer.
-    for msg in memory.get_context_window():
+    for msg in memory.get_context_window(user=active_user):
         messages.append(msg)
     # Indic-script input gets the override RIGHT HERE, adjacent to the message
     # it governs — the persona rule alone does not hold. See _ROMANISE_NUDGE.
@@ -1549,7 +1560,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
         messages.append({"role": "system", "content": _ROMANISE_NUDGE})
     messages.append({"role": "user", "content": user_text})
 
-    memory.add_to_working_memory("user", user_text)
+    memory.add_to_working_memory("user", user_text, user=active_user)
 
     try:
         # For commands that MUST produce a JSON action, enable JSON mode so the
@@ -1764,7 +1775,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
         if _action_list:
             _atypes = [a.get("action_type", "action") for a in _action_list]
             _stub = f"[Executed: {', '.join(_atypes)}. Done.]"
-            memory.add_to_working_memory("assistant", _stub)
+            memory.add_to_working_memory("assistant", _stub, user=active_user)
         else:
             # No action detected — a conversational reply. F-16: this turn did
             # nothing at all, so any completed-mutation claim inside it is
@@ -1773,7 +1784,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
             # fabrication left in the buffer becomes established context, and
             # the next turn builds on it as though it were true.
             _title = "Madam" if active_user == "MOUSUMI" else "Sir"
-            _wm = memory.get_working_memory()
+            _wm = memory.get_working_memory(active_user)
             response = _strip_unfounded_conversational_claims(
                 response,
                 actions_ran=_actions_ran_recently(_wm),
@@ -1801,7 +1812,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
                     f"tool for it, so I would only be taking notes towards "
                     f"something that never happens. Is there something I can "
                     f"actually do for you?")
-            memory.add_to_working_memory("assistant", response)
+            memory.add_to_working_memory("assistant", response, user=active_user)
 
         return response
     except Exception as e:
@@ -1825,7 +1836,7 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
     This enables zero-latency TTS playback.
     """
     # --- SECURITY SCANNER --- (one implementation, shared with process_command)
-    is_locked = _security_locked(memory.get_working_memory())
+    is_locked = _security_locked_for(active_user)
 
     # 1. Fetch relevant memories (same as process)
     semantic_context = memory.recall_semantic_context(active_user, user_text, n_results=2)
@@ -1921,7 +1932,7 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
 
     messages = [{"role": "system", "content": dynamic_system_prompt}]
     # Token-trim: ship only the recent context window, not the whole 30-msg buffer.
-    for msg in memory.get_context_window():
+    for msg in memory.get_context_window(user=active_user):
         messages.append(msg)
     # Indic-script input gets the override RIGHT HERE, adjacent to the message
     # it governs — the persona rule alone does not hold. See _ROMANISE_NUDGE.
@@ -1929,7 +1940,7 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
         messages.append({"role": "system", "content": _ROMANISE_NUDGE})
     messages.append({"role": "user", "content": user_text})
 
-    memory.add_to_working_memory("user", user_text)
+    memory.add_to_working_memory("user", user_text, user=active_user)
 
     try:
         # For streaming we cannot use JSON mode — stream=True and json_object are
@@ -1980,7 +1991,7 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
         # and judged whole. The one consumer (streaming_daemon) already joins the
         # entire stream before deciding anything, so nothing real is paid for it.
         _f16_title = "Madam" if active_user == "MOUSUMI" else "Sir"
-        _f16_ran = _actions_ran_recently(memory.get_working_memory())
+        _f16_ran = _actions_ran_recently(memory.get_working_memory(active_user))
         _pending = ""
         _raw = False          # action payload or code fence — never rewrite it
         _emitted = False
@@ -2093,12 +2104,12 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
         if _ps_actions:
             _ps_atypes = [a.get("action_type", "action") for a in _ps_actions]
             memory.add_to_working_memory(
-                "assistant", f"[Executed: {', '.join(_ps_atypes)}. Done.]")
+                "assistant", f"[Executed: {', '.join(_ps_atypes)}. Done.]", user=active_user)
         else:
             # No action was dispatched, so no evidence is written. A reply that
             # did nothing must leave the buffer looking like a reply that did
             # nothing.
-            memory.add_to_working_memory("assistant", full_response)
+            memory.add_to_working_memory("assistant", full_response, user=active_user)
             
     except Exception as e:
         import traceback as _tb
@@ -2221,7 +2232,7 @@ def _stream_turn_messages(user_text: str, active_user: str, is_locked: bool):
         user_text=user_text,
     )
     messages = [{"role": "system", "content": system_prompt}]
-    for msg in memory.get_context_window():
+    for msg in memory.get_context_window(user=active_user):
         messages.append(msg)
     if _has_indic_script(user_text):
         messages.append({"role": "system", "content": _ROMANISE_NUDGE})
@@ -2260,11 +2271,11 @@ def commit_stream_turn(user_text: str, events, active_user: str = "KAUSTAV") -> 
     spoken = (final or " ".join(sentences)).strip()
     if action_raw is None and not spoken:
         return False
-    memory.add_to_working_memory("user", user_text)
+    memory.add_to_working_memory("user", user_text, user=active_user)
     if action_raw is not None:
-        memory.add_to_working_memory("assistant", _executed_stub(action_raw))
+        memory.add_to_working_memory("assistant", _executed_stub(action_raw), user=active_user)
     else:
-        memory.add_to_working_memory("assistant", spoken)
+        memory.add_to_working_memory("assistant", spoken, user=active_user)
     return True
 
 
@@ -2303,7 +2314,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
     def _persist_spoken() -> None:
         text = _done()
         if text and persist:
-            memory.add_to_working_memory("assistant", text)
+            memory.add_to_working_memory("assistant", text, user=active_user)
 
     # ── 1. deterministic lane first ─────────────────────────────────────────
     _fp = fast_path.match(user_text)
@@ -2311,16 +2322,16 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         yield ("final", "")
         return
     if _fp is not None:
-        memory.add_to_working_memory("user", user_text)
+        memory.add_to_working_memory("user", user_text, user=active_user)
         if _fp.get("action"):
             memory.add_to_working_memory(
                 "assistant",
-                f"[Executed: {_fp['action'].get('action_type', 'action')}. Done.]")
+                f"[Executed: {_fp['action'].get('action_type', 'action')}. Done.]", user=active_user)
             yield ("action", json.dumps({"actions": [_fp["action"]]}))
             yield ("final", "")
             return
         say = _fp.get("say") or f"Done, {title}."
-        memory.add_to_working_memory("assistant", say)
+        memory.add_to_working_memory("assistant", say, user=active_user)
         emitted.append(say)
         yield ("sentence", say)
         yield ("final", say)
@@ -2332,8 +2343,8 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
             yield ("final", "")
             return
         print("[BRAIN] look intent: forcing the `look` action (no model asked).", flush=True)
-        memory.add_to_working_memory("user", user_text)
-        memory.add_to_working_memory("assistant", "[Executed: look. Done.]")
+        memory.add_to_working_memory("user", user_text, user=active_user)
+        memory.add_to_working_memory("assistant", "[Executed: look. Done.]", user=active_user)
         yield ("action", json.dumps({"actions": [{"action_type": "look", "target": user_text}]}))
         yield ("final", "")
         return
@@ -2344,7 +2355,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
     def _whole_reply(response: str):
         """The non-streamed tail: process_command's own conversational branch,
         then sentences through the spoken filters. Yields sentences."""
-        _wm = memory.get_working_memory()
+        _wm = memory.get_working_memory(active_user)
         response = _strip_unfounded_conversational_claims(
             response, actions_ran=_actions_ran_recently(_wm), title=title,
             calendar_read=_calendar_read_recently(_wm),
@@ -2384,7 +2395,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
             yield s
 
     # ── 2. delegated turns (guards that live in process_command) ────────────
-    is_locked = _security_locked(memory.get_working_memory())
+    is_locked = _security_locked_for(active_user)
     if is_locked or _should_force_action_json(user_text) or _action_likely(user_text):
         if not persist:
             yield ("final", "")
@@ -2412,8 +2423,8 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         timeout=60.0,
     )
 
-    ran = _actions_ran_recently(memory.get_working_memory())
-    calendar_read = _calendar_read_recently(memory.get_working_memory())
+    ran = _actions_ran_recently(memory.get_working_memory(active_user))
+    calendar_read = _calendar_read_recently(memory.get_working_memory(active_user))
     hold_all = bool(requested_capability_absent(user_text))   # F-60 needs the whole reply
     accum = ""
     consumed = 0
@@ -2435,7 +2446,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
                 # so a stream that fails before any token leaves no trace and
                 # the caller's fallback to process_command is not a duplicate.
                 if persist:
-                    memory.add_to_working_memory("user", user_text)
+                    memory.add_to_working_memory("user", user_text, user=active_user)
                 first = False
             accum += chunk
             if buffering:
@@ -2513,7 +2524,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         parsed = action_parser.parse(accum)
         if parsed.is_action:
             if persist:
-                memory.add_to_working_memory("assistant", _executed_stub(accum))
+                memory.add_to_working_memory("assistant", _executed_stub(accum), user=active_user)
             yield ("action", accum)
             yield ("final", _done())
             return

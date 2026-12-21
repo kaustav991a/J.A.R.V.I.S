@@ -29,7 +29,7 @@ def check(cond, label):
         print(f"  FAIL: {label}")
 
 
-def _stub_compress():
+def _stub_compress(user="KAUSTAV"):  # 2026-12-22: the compressor now takes the user
     # mirrors the real compressor's slice-assign, under the real lock, no network
     with memory._wm_lock:
         memory.working_memory[:15] = [{"role": "system", "content": "[CONTEXT SUMMARY] x"}]

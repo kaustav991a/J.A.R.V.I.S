@@ -1459,6 +1459,52 @@ the working tree was clean.
     3. **A bridge privacy leak.** The bridge line says `content withheld`
        (`E:171`), but the next `[BRAIN] Processing:` line prints the full text
        (`E:172`, also `E:262`, `E:337`).
+- **Working memory is per user** (`memory.py`, `brain.py`). This fixes
+  001004 defect 2, which was not an identity race.
+  - **Root cause.** `process_command` got the right `active_user`
+    (`main.py:2588`). But working memory was one list for the whole process
+    (`memory.py:38`), and `brain.py:1544`/`:1552` read and wrote it for every
+    user. In the log, the payload grew across both users: 3, 5, 6 (his), 7
+    (hers), 11, 13, 14 messages.
+  - **Effects.**
+    - Her model saw his "open the calculator" and emitted
+      `native_app_launcher`. The tier gate refused it, so she got a
+      refusal instead of a chat reply (`E:290`).
+    - His admin prompts carried her text, so a guest-tier user was writing
+      into the admin's context.
+  - **Fix.**
+    - The owner keeps the module-level `working_memory` list, so every
+      existing reader is unchanged. Every other user gets a separate list in
+      `_wm_buffers`, guarded by the same lock.
+    - `add_to_working_memory`, `get_context_window`, `get_working_memory`,
+      the compressor, `consolidate_working_memory` and `seed_from_last_digest`
+      all take `user`, defaulting to KAUSTAV. `clear_working_memory` wipes
+      every buffer.
+    - `brain.py`: all 31 working-memory calls in the per-user turn functions
+      now name `active_user`.
+    - A lockdown stays desk-wide. The new `_security_locked_for(active_user)`
+      treats a lock in the owner's buffer as locking every caller. A guest's
+      own buffer can lock only that guest.
+  - **Tests.** New harness `test_user_memory_isolation` **21/21**; against
+    HEAD **-1/6**. Against HEAD, her prompt read
+    `SYSTEM | tell me about the desk logs | …`.
+    - Alternating KAUSTAV/MOUSUMI turns never reach each other's window.
+      This is checked twice: on the real memory module and through the real
+      `process_command_stream`.
+    - Compression and recap seeding touch only their own user.
+    - The lockdown behaves as described above.
+    - An AST check: every working-memory call in a function that takes
+      `active_user` names the user.
+  - **Fake memories updated.** Three harnesses' fake memories gained a
+    `user=None` parameter (`test_stream_turn`, `test_speculative`,
+    `test_conversational_truthfulness`). The last one also re-binds the real
+    `_security_locked_for` to its stub namespace.
+  - **Full suite:** `158/158 harnesses green | 6425 checks passed, 0 failed |
+    291.6s`.
+    - The first full run had `test_shm_frame` at 29/30, unrelated to this
+      change. It passed 35/35 three times alone and was green on the rerun.
+  - **UNPROVED LIVE.** On the next run, her `Payload -> N msgs` count should
+    stay independent of his.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

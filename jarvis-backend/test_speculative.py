@@ -312,13 +312,13 @@ class FakeMem:
     def __init__(self):
         self.buf = []
 
-    def get_working_memory(self):
+    def get_working_memory(self, user=None):
         return list(self.buf)
 
-    def add_to_working_memory(self, role, content):
+    def add_to_working_memory(self, role, content, user=None):
         self.buf.append({"role": role, "content": content})
 
-    def get_context_window(self, limit=None):
+    def get_context_window(self, limit=None, user=None):
         return list(self.buf)
 
     def recall_semantic_context(self, *a, **k):

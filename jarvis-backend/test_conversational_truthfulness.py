@@ -90,6 +90,7 @@ _WANTED_FUNCS = (
     "_claims_a_completion", "_actions_ran_recently", "_conversational_allowed",
     "_sentence_is_unfounded", "_strip_unfounded_conversational_claims",
     "_security_locked",
+    "_security_locked_for",                     # per-user working memory, 2026-12-22
     "_promises_a_capability_it_lacks",          # F-60
     "_asserts_his_schedule",                    # F-74
     "_trips_the_guard", "_salvage_clean_clauses",   # clause salvage, 2026-09-05
@@ -356,16 +357,18 @@ def test_process_stream_is_wired_to_the_same_policy():
 def _build_stream(chunks, working_memory=None):
     """Exec the REAL process_stream against stubs and return (yields, buffer)."""
     ns = dict(_NS)
+    # The real _security_locked_for, re-bound so it reads THIS stub memory.
+    ns["_security_locked_for"] = types.FunctionType(_NS["_security_locked_for"].__code__, ns)
     buffer = list(working_memory or [])
 
     class _Mem:
-        def get_working_memory(self):
+        def get_working_memory(self, user=None):
             return list(buffer)
 
-        def add_to_working_memory(self, role, content):
+        def add_to_working_memory(self, role, content, user=None):
             buffer.append({"role": role, "content": content})
 
-        def get_context_window(self, limit=None):
+        def get_context_window(self, limit=None, user=None):
             return list(buffer)
 
         def recall_semantic_context(self, *a, **k):

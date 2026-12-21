@@ -43,6 +43,29 @@ working_memory = []
 # The LLM summarize call is made OUTSIDE the lock so it never stalls other threads.
 _wm_lock = threading.RLock()
 
+# One buffer PER USER (2026-12-22). There used to be one process-wide list, so a
+# partner's bridge turns and the owner's desk turns shared a context window: on
+# desk-20261222-001004.log her prompt carried his "open the calculator" (and
+# answered her with an app-launch refusal, :290) while his prompts carried her
+# words - a guest-tier user writing into the admin's context. The owner keeps the
+# module-level `working_memory` list (every existing reader and harness uses it);
+# everyone else gets their own list here, under the same lock.
+OWNER_USER = "KAUSTAV"
+_wm_buffers: dict[str, list] = {}
+
+
+def _user_key(user) -> str:
+    return str(user or OWNER_USER).strip().upper() or OWNER_USER
+
+
+def _buffer(user=OWNER_USER) -> list:
+    """The live buffer for `user`. Call with _wm_lock held."""
+    key = _user_key(user)
+    if key == OWNER_USER:
+        return working_memory
+    return _wm_buffers.setdefault(key, [])
+
+
 def _publish_memory_write(tier, role, content) -> None:
     """WP-2.9: tell the bus a memory write happened. Payload is EXACTLY
     {tier, role, chars} - the text itself is never put on the bus. Writers may be
@@ -63,24 +86,23 @@ def _publish_memory_write(tier, role, content) -> None:
         pass
 
 
-def add_to_working_memory(role, content):
-    """Adds a message to the short-term memory queue (keeps the last 30 messages)."""
+def add_to_working_memory(role, content, user=OWNER_USER):
+    """Adds a message to `user`'s short-term memory queue (keeps the last 30)."""
     with _wm_lock:
-        working_memory.append({"role": role, "content": content})
-        over = len(working_memory) > 30
+        buf = _buffer(user)
+        buf.append({"role": role, "content": content})
+        over = len(buf) > 30
     _publish_memory_write("working", role, content)   # never raises, never leaks content
     if over:
-        _compress_oldest_memories()   # self-locking; the LLM call runs unlocked
+        _compress_oldest_memories(user)   # self-locking; the LLM call runs unlocked
 
-def _compress_oldest_memories():
-    """Summarizes the oldest 15 messages into a single context message using the LLM.
-    Snapshots the head under the lock, summarizes UNLOCKED (network), then applies the
-    replacement under the lock — appends from other threads only touch the tail, so the
-    leading 15 we're replacing stay put."""
-    global working_memory
-
+def _compress_oldest_memories(user=OWNER_USER):
+    """Summarizes `user`'s oldest 15 messages into a single context message using the
+    LLM. Snapshots the head under the lock, summarizes UNLOCKED (network), then applies
+    the replacement under the lock — appends from other threads only touch the tail, so
+    the leading 15 we're replacing stay put."""
     with _wm_lock:
-        old_messages = list(working_memory[:15])
+        old_messages = list(_buffer(user)[:15])
     if not old_messages:
         return
 
@@ -113,7 +135,7 @@ def _compress_oldest_memories():
 
         # Replace the oldest 15 messages with a single summary
         with _wm_lock:
-            working_memory[:15] = [{
+            _buffer(user)[:15] = [{
                 "role": "system",
                 "content": f"[CONTEXT SUMMARY] {summary}"
             }]
@@ -122,12 +144,12 @@ def _compress_oldest_memories():
         # Fallback: just trim if LLM fails
         print(f"[MEMORY] Compression failed ({e}), falling back to simple trim")
         with _wm_lock:
-            working_memory[:15] = []
+            _buffer(user)[:15] = []
 
-def get_working_memory():
-    """Returns a COPY of the FULL short-term buffer (snapshot, safe to iterate)."""
+def get_working_memory(user=OWNER_USER):
+    """Returns a COPY of `user`'s FULL short-term buffer (snapshot, safe to iterate)."""
     with _wm_lock:
-        return list(working_memory)
+        return list(_buffer(user))
 
 
 # Token-trim: how many recent messages the LLM actually sees per turn. The full
@@ -140,17 +162,18 @@ import os as _os
 _HISTORY_TURNS = int(_os.getenv("JARVIS_HISTORY_TURNS", "12"))
 
 
-def get_context_window(limit: int | None = None):
-    """Return the last `limit` messages for the LLM call, ALWAYS keeping a
-    leading [CONTEXT SUMMARY] system message if the buffer has one (so the
+def get_context_window(limit: int | None = None, user=OWNER_USER):
+    """Return the last `limit` messages of `user`'s buffer for the LLM call, ALWAYS
+    keeping a leading [CONTEXT SUMMARY] system message if the buffer has one (so the
     compressed older history isn't dropped). Falls back to the full buffer when
     limit is None or the buffer is already small."""
     n = _HISTORY_TURNS if limit is None else limit
     with _wm_lock:
-        if n <= 0 or len(working_memory) <= n:
-            return list(working_memory)
-        tail = working_memory[-n:]
-        head = working_memory[0]
+        buf = _buffer(user)
+        if n <= 0 or len(buf) <= n:
+            return list(buf)
+        tail = buf[-n:]
+        head = buf[0]
         if (head not in tail
                 and head.get("role") == "system"
                 and str(head.get("content", "")).startswith("[CONTEXT SUMMARY]")):
@@ -158,10 +181,11 @@ def get_context_window(limit: int | None = None):
         return list(tail)
 
 def clear_working_memory():
-    """Wipes the short-term memory (useful for a reset command)."""
+    """Wipes every user's short-term memory (reset command, sleep/standby)."""
     global working_memory
     with _wm_lock:
         working_memory = []
+        _wm_buffers.clear()
 
 # ==========================================
 # TIER 1.5: SESSION DIGEST (Sleep/Wake Continuity)
@@ -283,7 +307,7 @@ def consolidate_working_memory(user: str = "KAUSTAV") -> str | None:
     """
     # Only consolidate genuine conversation turns; ignore system recaps/stubs.
     with _wm_lock:
-        snapshot = list(working_memory)
+        snapshot = list(_buffer(user))
     real_turns = [
         m for m in snapshot
         if m.get("role") in ("user", "assistant")
@@ -361,7 +385,7 @@ def seed_from_last_digest(user: str = "KAUSTAV") -> str | None:
         return None
     # Guard against double-seeding the same recap.
     with _wm_lock:
-        snapshot = list(working_memory)
+        snapshot = list(_buffer(user))
     for m in snapshot:
         if str(m.get("content", "")).startswith(SESSION_RECAP_PREFIX):
             return digest
@@ -369,6 +393,7 @@ def seed_from_last_digest(user: str = "KAUSTAV") -> str | None:
         "system",
         f"{SESSION_RECAP_PREFIX} Earlier, before standby: {digest} "
         f"If the user picks up where they left off, use this context naturally — do not announce it.",
+        user=user,
     )
     print(f"[MEMORY] Working memory seeded with prior session recap for {user}.", flush=True)
     return digest
