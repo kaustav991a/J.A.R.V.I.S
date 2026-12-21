@@ -228,12 +228,16 @@ def _ensure():
     global _collection
     if _collection is not None:
         return _collection
+    from modules import stall_monitor
+    stall_monitor.mark("action_router: embedder load")
     import chromadb
     from chromadb.utils import embedding_functions
 
     embed_fn = embedding_functions.SentenceTransformerEmbeddingFunction(model_name=_EMBED_MODEL)
+    stall_monitor.mark("action_router: Chroma open")
     client = chromadb.PersistentClient(path=_PERSIST_DIR)
     _collection = client.get_or_create_collection(name=_COLLECTION_NAME, embedding_function=embed_fn)
+    stall_monitor.mark("action_router: ready")
     return _collection
 
 
@@ -255,6 +259,8 @@ def _index(col) -> None:
             _index_ready = True
             return
         # First run, or ACTIONS edited (count OR wording) → rebuild from scratch.
+        from modules import stall_monitor
+        stall_monitor.mark(f"action_router: index rebuild ({len(ACTIONS)} actions)")
         existing = stored.get("ids") or []
         if existing:
             col.delete(ids=existing)

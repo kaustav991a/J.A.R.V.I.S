@@ -270,6 +270,8 @@ def scan_for_faces(timeout=10, on_phase=None):
     threshold = _accept_threshold(gate)
 
     print("[VISION] Connecting to Camera...")
+    from modules import stall_monitor
+    stall_monitor.mark("face scan: camera open")
 
     # Camera source resolves EXACTLY like the gesture stack (JARVIS_CAM_SOURCES
     # priority list, legacy JARVIS_CAM fallback). This was a hardcoded
@@ -403,8 +405,10 @@ def scan_for_faces(timeout=10, on_phase=None):
                 print(f"[VISION] ✅ MATCH: {detected_name}")
                 break
     finally:
+        stall_monitor.mark("face scan: releasing the camera")
         provider.release()
     cv2.destroyAllWindows()
+    stall_monitor.mark(f"face scan: verdict ({'match' if detected_name else 'no match'})")
 
     if detected_name:
         return detected_name

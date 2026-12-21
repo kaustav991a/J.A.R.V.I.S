@@ -1309,6 +1309,46 @@ the working tree was clean.
     - **Barge-in ruled out** as the cause of the cutoffs. Every bare stop
       word was ignored while JARVIS spoke (`jsonl:14-87`), by design.
   - Steps 2 and 3 have still not run.
+- **Stall monitor and boot-phase timestamps** (`modules/stall_monitor.py`,
+  `main.py`, `modules/action_router.py`, `vision.py`). Diagnostics only: no
+  behaviour changes.
+  - **Why.** All three 224514 kills were hard `/health` failures
+    (`watchdog.py:351-353`), not lag strikes, and the log could not say
+    which call each process was stuck in.
+  - **`StallMonitor`.** An event-loop heartbeat that re-arms
+    `faulthandler.dump_traceback_later` every 2 s.
+    - faulthandler's timer runs on its own C thread and dumps every Python
+      thread's stack without the GIL. So a loop that stops beating for 8 s,
+      even with native code holding the interpreter, writes the stacks to
+      stderr, which is the desk log.
+    - It starts just before "server ready" in `lifespan`.
+    - It is stopped and the timer cancelled at the very end of shutdown, so
+      a wedged shutdown is still dumped and nothing fires after exit.
+  - **Boot guard.** A one-shot 25 s dump timer armed at the top of `main.py`,
+    before `import speaker`, where Start 3 hung. The heartbeat replaces it.
+    - Armed only when uvicorn is serving (`is_server_process`). The three
+      harnesses that import `main` never get a timer that fires later; all
+      46 affected harnesses showed zero stray dumps.
+  - **Phase lines,** e.g. `[PHASE +   4.21s 22:51:14] memory / Chroma open`,
+    each printed as a step STARTS, so the last one printed names the hung
+    step:
+    - Boot: imports, speaker / pygame mixer, memory / Chroma open, brain,
+      action engine, recorder / wakeword, vision / camera stack, lifespan
+      startup, server ready.
+    - The router: embedder load, Chroma open, index rebuild, ready.
+    - The face scan: camera open, release, verdict.
+  - **Tests.** New harness `test_stall_monitor` **20/20**. It covers the
+    line format; a broken stream never raising; a stream with no file
+    descriptor being refused; and, in child processes:
+    - a wedged loop dumps a stack that names the wedged function;
+    - a healthy loop, and the time after `stop()`, write nothing;
+    - a hung import trips the boot guard, and a boot that reaches the loop
+      in time does not;
+    - plus the wiring order in `main.py`, the router and the face scan.
+    - Against HEAD: every check fails (the module does not exist).
+  - **UNPROVED LIVE.** The next desk boot should print the phase lines. Any
+    future wedge should leave a "Timeout (0:00:08)!" block of thread stacks
+    in the desk log before the watchdog kill.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -11,6 +11,15 @@ for _stream in (_sys.stdout, _sys.stderr):
     except Exception:
         pass
 
+# Diagnostics (2026-12-21, three watchdog kills with no stack to show for it):
+# phase lines pin a hung boot to its step, and the boot guard dumps every
+# thread's stack if the event loop is never reached. Serving only - a harness
+# importing main for its helpers must not get a timer that fires later.
+from modules import stall_monitor
+if stall_monitor.is_server_process():
+    stall_monitor.arm_boot_guard()
+stall_monitor.mark("boot: imports starting")
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -30,8 +39,11 @@ from dotenv import load_dotenv
 # override=True ensures we use the key in .env instead of any stale system-level env vars
 load_dotenv(override=True)
 
-import speaker 
-import memory 
+stall_monitor.mark("speaker / pygame mixer")
+import speaker
+stall_monitor.mark("memory / Chroma open")
+import memory
+stall_monitor.mark("brain")
 import threading
 import time as _time_mod   # PIN D: monotonic endpoint stamps for VOICE_LATENCY
 from modules.answer_provenance import answer_or_admission, refusal_sentence
@@ -51,9 +63,12 @@ from brain import (
     get_last_sass_index,
     client as groq_client,
 )
+stall_monitor.mark("action engine")
 from action_engine import ActionEngine, tier_allows, ADMIN_TIER, TIER_BLOCKED_PREFIX
+stall_monitor.mark("recorder / wakeword")
 from recorder import listen_to_mic
 from wakeword import wait_for_wake_word, wait_for_jarvis, is_shutting_down, pop_pending_utterance
+stall_monitor.mark("vision / camera stack")
 import vision # --- Optical Biometrics ---
 from ambient_vision import ambient_vision_daemon # --- Phase 5: Ambient Perception ---
 from background_monitor import ProactiveAgent
@@ -1184,6 +1199,7 @@ engine = ActionEngine()
 
 _BUS = None            # WP-1.3 EventBus, created in lifespan
 _GOVERNOR = None       # WP-1.6 Governor, created in lifespan
+_STALL_MONITOR = None  # event-loop heartbeat for faulthandler, started in lifespan
 _DAEMON_SUPERVISOR = None
 _ORCHESTRATOR = None  # WP-1.9 Orchestrator, created in lifespan
 _LIFESPAN_TASKS: set = set()   # strong refs to every task lifespan creates
@@ -1199,8 +1215,9 @@ def _spawn_lifespan_task(coro, name=None):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global proactive_agent, overnight_worker, _BUS, _GOVERNOR, _DAEMON_SUPERVISOR, _ORCHESTRATOR
-    global _VOICE_SESSION
+    global _VOICE_SESSION, _STALL_MONITOR
 
+    stall_monitor.mark("lifespan: startup")
     set_app_loop(asyncio.get_running_loop())
 
     # G5.7: report missing keys/models up front so a misconfig shows as a clear
@@ -1546,6 +1563,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[FD-PIPELINE] startup skipped: {e}", flush=True)
 
+    # The heartbeat takes over from the boot guard: from here on, an event loop
+    # that stops beating for 8 s dumps every thread's stack to the desk log.
+    if stall_monitor.is_server_process():
+        _STALL_MONITOR = stall_monitor.StallMonitor()
+        _STALL_MONITOR.start()
+    stall_monitor.mark("server ready")
+
     yield
     print("\n[SYSTEM] Gracefully shutting down...")
 
@@ -1614,6 +1638,12 @@ async def lifespan(app: FastAPI):
     _GOVERNOR = None
     _ORCHESTRATOR = None
     _BUS = None
+    # Last, so a shutdown that wedges is still dumped; cancelled, so nothing
+    # fires after the process has said goodbye.
+    if _STALL_MONITOR is not None:
+        await _STALL_MONITOR.stop()
+        _STALL_MONITOR = None
+    stall_monitor.cancel()
 
 app = FastAPI(lifespan=lifespan)
 
