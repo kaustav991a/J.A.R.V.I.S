@@ -1759,6 +1759,49 @@ the working tree was clean.
       was reworded.
   - **UNPROVED LIVE.** Step 9's next failure, if any, names its cause. "TV
     off" and "stale config" now read differently.
+- **WP-4.8 step 7 live FAIL (2026-12-22, Kaustav's report).** Four symptoms:
+  - the pointer moved horizontally inverted;
+  - it was jittery;
+  - a hand in front of his face dropped out;
+  - pinch and hand signs felt unreliable.
+
+  Read-only audit, then four fixes:
+- **fix(gesture): one mirror setting, per camera.** This is the inversion.
+  - **The cause.** `models/gesture_calibration.json` holds one global
+    `"mirror": false`. That was most likely saved for an IP-Webcam phone
+    stream, which can arrive pre-mirrored. The session ran on local webcam 0
+    (`F:189`).
+  - **Why the env var couldn't fix it.** `gesture_daemon.py` (and
+    `gesture_spike.py`) read the file before `JARVIS_CAM_MIRROR`. That is the
+    reverse of the order `gesture_calibration` documents.
+  - **The fix.** New `gesture_calibration.resolve_mirror(source)`, the one
+    resolver. Precedence:
+    1. `JARVIS_CAM_MIRROR`
+    2. this camera's entry in `mirror_by_source`
+    3. on, by default
+  - **Camera keys.** `source_key()` gives `local:0` for a webcam, or
+    `net:host:port` for a stream, with no credentials, path or query.
+  - **The legacy global flag** now applies to network streams only.
+  - **Logging and saving.**
+    - The daemon logs `[GESTURE] mirror=on for camera local:0 (from default
+      (local webcam))`.
+    - The spike's `w` key saves the flag for the current camera and keeps the
+      other cameras' entries.
+  - **His file is not edited.** With today's file, webcam 0 now resolves to
+    on.
+  - **Proof.** New `test_gesture_mirror.py`, 22/22.
+    - Against HEAD it scores 2/13. Those 2 are the palm-facing invariance
+      pins: mirroring flips both the cross product and MediaPipe's left/right
+      label, so `palm_sign -1` needs no change.
+    - The end-to-end check, a hand moving to his left giving a falling
+      pointer x, raises on HEAD.
+  - **Affected harnesses, all green:**
+    - `test_gesture_engine` 91/91, `test_gesture_calibration` 48,
+      `test_calibrate_gesture` 14/14
+    - `test_gesture_camera` 61, `test_gesture_roi` 29,
+      `test_perception_proc` 91/91
+    - `test_live_gate_session4` 100, `test_review_batch5` 72
+  - **UNPROVED LIVE.**
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

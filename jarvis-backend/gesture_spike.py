@@ -96,9 +96,11 @@ def main() -> int:
     fps = 0.0
     t_last = time.perf_counter()
     last_event = "-"
-    # mirror: persisted calibration wins over the env default (press w to save).
-    mirror = gesture_calibration.load().get(
-        "mirror", os.getenv("JARVIS_CAM_MIRROR", "1") == "1")
+    # mirror: the daemon's resolver, per camera (env > this camera's saved
+    # value > ON). Press m to flip, w to save it for THIS camera.
+    mirror, mirror_from = gesture_calibration.resolve_mirror(fs.source)
+    print(f"mirror={'on' if mirror else 'off'} for camera "
+          f"{gesture_calibration.source_key(fs.source)} (from {mirror_from})")
 
     try:
         while True:
@@ -173,7 +175,7 @@ def main() -> int:
             elif key in (ord("m"), ord("M")):
                 mirror = not mirror
                 print(f"mirror -> {'ON' if mirror else 'OFF'} "
-                      f"(persist with JARVIS_CAM_MIRROR={'1' if mirror else '0'})")
+                      f"(press w to save it for this camera)")
             elif key in (ord("+"), ord("=")):
                 engine.cfg.sensitivity = min(engine.cfg.sensitivity + 0.1, 4.0)
                 print(f"sensitivity -> {engine.cfg.sensitivity:.1f} "
@@ -199,7 +201,8 @@ def main() -> int:
                       f"(persist JARVIS_GESTURE_GAIN={engine.cfg.base_gain:.2f})")
             elif key in (ord("w"), ord("W")):
                 if gesture_calibration.save(
-                        gesture_calibration.from_config(engine.cfg, mirror=mirror)):
+                        gesture_calibration.from_config(engine.cfg, mirror=mirror,
+                                                        source=fs.source)):
                     print(f"calibration saved -> {gesture_calibration.path()} "
                           f"(sens={engine.cfg.sensitivity:.1f}, "
                           f"mirror={'on' if mirror else 'off'}, "

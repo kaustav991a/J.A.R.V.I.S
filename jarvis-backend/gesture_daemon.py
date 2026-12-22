@@ -857,8 +857,13 @@ class GestureDaemon:
             stranger = StrangerConfirmer(
                 needed=_envf("JARVIS_STRANGER_CONFIRM", 3.0),
                 window_s=_envf("JARVIS_STRANGER_WINDOW_S", 3.0))
-            mirror = gesture_calibration.load().get(
-                "mirror", os.getenv("JARVIS_CAM_MIRROR", "1") == "1")
+            # ONE resolver, per camera: env > this camera's calibration > ON.
+            # (The old read put the file's global flag before the env var and
+            # let a phone-era "mirror": false un-flip webcam 0, WP-4.8 step 7.)
+            mirror, mirror_from = gesture_calibration.resolve_mirror(fs.source)
+            print(f"[GESTURE] mirror={'on' if mirror else 'off'} for camera "
+                  f"{gesture_calibration.source_key(fs.source)} (from {mirror_from})",
+                  flush=True)
             roi_enabled = os.getenv("JARVIS_GESTURE_ROI", "1") == "1"  # G5.4 distance ROI
             roi = gesture_roi.RoiTracker.from_env()
         except BaseException:
