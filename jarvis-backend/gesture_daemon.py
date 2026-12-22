@@ -312,7 +312,6 @@ class GestureDaemon:
     # much stronger evidence than one failed resolve now". So control stays twitchy
     # and the accusation gets patient.
     ALERT_OWNER_GRACE_S = float(os.getenv("JARVIS_ALERT_OWNER_GRACE_S", "90"))
-    CURSOR_EMA_ALPHA = 0.35  # reticle position smoothing (lower = steadier, laggier)
     CURSOR_GRACE_S = 0.30    # hold the last reticle through a detector dropout
     PINCH_FRAMES = 2         # frames a pinch change must persist before it shows
     DENY_TOAST_S = 8.0       # min gap between UNAUTHORIZED HUD toasts
@@ -400,7 +399,6 @@ class GestureDaemon:
         self.speaking_probe: Callable[[], bool] | None = None
         self._manual_on = False
         # reticle smoothing state (see _publish_cursor)
-        self._cur_ema: tuple[float, float] | None = None
         self._cur_seen_t = -1e9
         self._cur_last_p: dict | None = None
         self._pinch_on = False
@@ -435,7 +433,6 @@ class GestureDaemon:
             return True
 
     def _cursor_reset(self) -> None:
-        self._cur_ema = None
         self._cur_last_p = None
         self._cur_seen_t = -1e9
         self._pinch_on = False
@@ -498,14 +495,10 @@ class GestureDaemon:
                 self._last_cursor_t = now
                 self.emit({"ev": EV_GESTURE_CURSOR, "p": dict(last)})
             return
-        # EMA on position. A gap longer than the grace restarts it (no glide-in).
+        # The engine's hand_xy is already One-Euro filtered, deadzoned and frozen
+        # through a pinch (WP-4.8 step 7, 2026-12-22). The moving average that
+        # used to sit here filtered it a second time: more lag, no less jitter.
         x, y = float(xy[0]), float(xy[1])
-        if self._cur_ema is None or now - self._cur_seen_t > self.CURSOR_GRACE_S:
-            self._cur_ema = (x, y)
-        else:
-            a = self.CURSOR_EMA_ALPHA
-            self._cur_ema = (self._cur_ema[0] + a * (x - self._cur_ema[0]),
-                             self._cur_ema[1] + a * (y - self._cur_ema[1]))
         self._cur_seen_t = now
         # pinch hysteresis: the state flips only after PINCH_FRAMES agreeing frames
         raw_pinch = getattr(engine, "_left", None) is not None and bool(engine._left.down)
@@ -520,8 +513,8 @@ class GestureDaemon:
         self._last_cursor_t = now
         pose = "pinch" if self._pinch_on else _CURSOR_POSE.get(engine.pose, "none")
         payload = {
-            "x": min(max(self._cur_ema[0], 0.0), 1.0),
-            "y": min(max(self._cur_ema[1], 0.0), 1.0),
+            "x": min(max(x, 0.0), 1.0),
+            "y": min(max(y, 0.0), 1.0),
             "pose": pose,
             "pinch": min(max(float(getattr(engine, "pinch_amount", 0.0)), 0.0), 1.0),
             "engaged": bool(engine.engaged),

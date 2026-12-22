@@ -88,6 +88,14 @@ MIDDLE_MCP, MIDDLE_PIP, MIDDLE_TIP = 9, 10, 12
 RING_MCP, RING_PIP, RING_TIP = 13, 14, 16
 PINKY_MCP, PINKY_PIP, PINKY_TIP = 17, 18, 20
 
+# WP-4.8 step 7 (2026-12-22): the cursor box may not shrink below 35% of the
+# frame (sensitivity 3.0 left 23% = 4.3x landmark noise), and the HUD reticle
+# freezes once a pinch is half closed. RETICLE_RESET_S: a gap longer than this
+# restarts the reticle filter, so a returning hand appears where it is.
+MAX_SENSITIVITY = 2.0
+RETICLE_FREEZE_PINCH = 0.5
+RETICLE_RESET_S = 0.5
+
 
 def _dist(a, b) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
@@ -412,7 +420,11 @@ class GestureEngine:
         self._scroll_acc = 0.0
         self._last_seen_t: float | None = None
         # WP-3.3 command-gesture state
-        self.hand_xy: tuple[float, float] | None = None   # band-mapped palm centroid (HUD reticle)
+        self.hand_xy: tuple[float, float] | None = None   # filtered palm centroid (HUD reticle)
+        self._hx = OneEuroFilter(self.cfg.min_cutoff, self.cfg.beta, self.cfg.d_cutoff)
+        self._hy = OneEuroFilter(self.cfg.min_cutoff, self.cfg.beta, self.cfg.d_cutoff)
+        self._ret_last: tuple[float, float] | None = None
+        self._ret_t: float | None = None
         self.pinch_amount = 0.0                            # 0..1, 1 = thumb+index touching
         self._cmd_hist: deque = deque()                    # (t, wrist x, wrist y) while palm
         self._palm_run_start: float | None = None
@@ -450,8 +462,8 @@ class GestureEngine:
         centroid = self._palm_centroid(lm)
 
         intents: list[tuple] = []
-        self.hand_xy = self._band_map(centroid)
         self.pinch_amount = self._pinch_amount(d_left)
+        self.hand_xy = self._reticle(centroid, pose, raw, t)
         self._update_commands(pose, lm, d_left, hand_size, t, intents)
         if not self.engaged:
             self.clutch = False
@@ -564,8 +576,40 @@ class GestureEngine:
 
     # ---- WP-3.3 command gestures --------------------------------------- #
 
+    def _band_half(self) -> float:
+        """Half-width of the active box that maps to the full screen.
+
+        Sensitivity is capped at MAX_SENSITIVITY (box >= 35% of the frame): the
+        live file's 3.0 left only the middle 23%, a 4.3x gain on landmark noise
+        -- the WP-4.8 step 7 jitter (2026-12-22)."""
+        sens = min(max(self.cfg.sensitivity, 0.1), MAX_SENSITIVITY)
+        return max(0.35 / sens, 0.05)
+
+    def _reticle(self, centroid, pose: str, raw: str, t: float):
+        """The HUD pointer: the SAME One-Euro + deadzone the OS cursor gets, and
+        frozen while a pinch closes (pinch_amount > RETICLE_FREEZE_PINCH) or the
+        open palm is not showing -- so a click lands where the hand pointed.
+        A held grab still follows (that is the drag). Before 2026-12-22 the HUD
+        got the raw band-mapped centroid with only a moving average on it."""
+        if self._ret_t is not None and t - self._ret_t > RETICLE_RESET_S:
+            self._hx.reset()
+            self._hy.reset()
+            self._ret_last = None
+        self._ret_t = t
+        bx, by = self._band_map(centroid)
+        fx, fy = self._hx(bx, t), self._hy(by, t)
+        prev = self._ret_last
+        if prev is not None and not self._dragging and (
+                self.pinch_amount > RETICLE_FREEZE_PINCH
+                or not (pose == "palm" and raw == "palm")):
+            return prev
+        if prev is not None and _dist((fx, fy), prev) < self.cfg.deadzone:
+            return prev
+        self._ret_last = (fx, fy)
+        return self._ret_last
+
     def _band_map(self, driver) -> tuple[float, float]:
-        half = max(0.35 / max(self.cfg.sensitivity, 0.1), 0.05)
+        half = self._band_half()
         lo, span = 0.5 - half, 2.0 * half
         return (min(max((driver[0] - lo) / span, 0.0), 1.0),
                 min(max((driver[1] - lo) / span, 0.0), 1.0))
@@ -869,8 +913,9 @@ class GestureEngine:
     def _update_move(self, driver, t, intents) -> None:
         # sensitivity-scaled active region centred on the frame: only a band of
         # half-width `half` maps to the full screen, so higher sensitivity =
-        # a narrower band = less hand travel. Clamped so it can't collapse.
-        half = max(0.35 / max(self.cfg.sensitivity, 0.1), 0.05)
+        # a narrower band = less hand travel. Clamped so it can't collapse, and
+        # capped (MAX_SENSITIVITY) so it can't amplify landmark noise either.
+        half = self._band_half()
         lo = 0.5 - half
         span = 2.0 * half
         nx = min(max((driver[0] - lo) / span, 0.0), 1.0)

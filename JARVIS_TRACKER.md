@@ -1802,6 +1802,48 @@ the working tree was clean.
       `test_perception_proc` 91/91
     - `test_live_gate_session4` 100, `test_review_batch5` 72
   - **UNPROVED LIVE.**
+- **fix(gesture): the HUD pointer uses the engine's filtered point.** This is
+  the jitter.
+  - **What was wrong.**
+    - `GestureEngine.hand_xy` (the HUD reticle) was the raw knuckle centroid,
+      band-mapped. Only the Windows cursor got the One-Euro filter and the
+      deadzone.
+    - The daemon added a moving average (alpha 0.35), so there was a second
+      layer of lag and no less jitter.
+    - The live file's sensitivity of 3.0 mapped only the middle 23% of the
+      frame to the screen. That multiplied landmark noise by 4.3.
+    - Nothing froze the reticle during a pinch.
+  - **The fix.**
+    - New `GestureEngine._reticle()` gives the reticle its own One-Euro filter
+      and the deadzone, with the same parameters as the cursor.
+    - It freezes while `pinch_amount > 0.5` or while the open palm isn't
+      showing. A held grab still follows.
+    - The filter restarts after a gap of more than 0.5 s.
+    - `MAX_SENSITIVITY = 2.0` caps both the reticle and the cursor
+      (`_band_half()`), so the active box covers at least 35% of the frame.
+      The live file's 3.0 now acts as 2.0. It was live-gated at 3.0 on the
+      phone camera in July; this cap needs more hand travel.
+    - The daemon's moving average is removed. `_publish_cursor` passes the
+      point through.
+  - **Proof.** New `test_gesture_reticle.py`, 10/10. Against HEAD it scores
+    3/10.
+
+    | Measure | Fixed | HEAD |
+    |---|---|---|
+    | Engine spread, ±0.003 tremor (x / y) | 0.0030 / 0.0045 | 0.0252 / 0.0252 |
+    | HUD payload spread, ±0.003 tremor | — | 0.0165 |
+    | Drift while a pinch closes | 0.0000 | 0.1929 |
+    | Cursor at sensitivity 3.0 | settles at 0.92 | pinned at 0.996 |
+
+    The tremor limit is 0.008. The 3 checks that pass on HEAD are
+    sanity checks, including that a drag still follows.
+  - **One harness test updated.** `test_gesture_engine`'s cursor test pinned
+    the old moving average (`0.5 + 0.35*0.5`). It now asserts the
+    pass-through and is renamed `test_cursor_passes_engine_point_and_holds_through_dropout`.
+  - **Affected harnesses: 19, all green.** They include `test_gesture_engine`
+    91/91, `test_cursor_overlay` 61, `test_perception_proc` 91/91,
+    `test_camera_owner` 68/68 and `test_shm_frame` 35/35.
+  - **UNPROVED LIVE.**
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

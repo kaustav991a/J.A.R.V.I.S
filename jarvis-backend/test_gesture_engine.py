@@ -1237,14 +1237,17 @@ def _cursors(events, gd):
     return [e["p"] for e in events if e["ev"] == gd.EV_GESTURE_CURSOR]
 
 
-def test_cursor_is_smoothed_and_holds_through_dropout():
+def test_cursor_passes_engine_point_and_holds_through_dropout():
+    # 2026-12-22 (WP-4.8 step 7): the engine's hand_xy is One-Euro filtered and
+    # deadzoned now, so the daemon passes it through. Its own EMA (alpha 0.35)
+    # used to filter the reticle a second time -- lag without less jitter.
     d, events, _c, gd = _daemon()
     eng = _CursorEngine()
     d._publish_cursor(eng, "Right", 0.00)
     eng.hand_xy = (1.0, 0.5)
     d._publish_cursor(eng, "Right", 0.05)
     xs = [c["x"] for c in _cursors(events, gd)]
-    assert xs[0] == 0.5 and abs(xs[1] - (0.5 + 0.35 * 0.5)) < 1e-9, xs   # EMA alpha 0.35
+    assert xs[0] == 0.5 and xs[1] == 1.0, xs     # no second filter in the daemon
     eng.hand_xy = None                          # detector drops the hand
     d._publish_cursor(eng, "Right", 0.15)       # 100 ms: inside the grace -> held
     d._publish_cursor(eng, "Right", 0.25)       # 200 ms: still held
