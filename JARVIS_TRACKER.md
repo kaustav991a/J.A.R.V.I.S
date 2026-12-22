@@ -1885,6 +1885,47 @@ the working tree was clean.
       face heights, and its env-key list gained the 2 new knobs.
   - **Affected harnesses: 14, all green.**
   - **UNPROVED LIVE.**
+- **fix(gesture): one pinch decision and finger-extension margin.** This is
+  the rest of "unreliable".
+  - **What was wrong: three pinch decisions on one hand.**
+    1. The engine's `_PinchTracker` decided Windows clicks.
+    2. The daemon waited its own 2 frames (`PINCH_FRAMES`) before showing
+       "pinch".
+    3. `GestureCursor.jsx` decided HUD clicks with its own threshold
+       (`pinch >= 0.9` for 2 frames) as the pinch closed. So a pinch the
+       engine rejected (d about 0.32) still clicked the HUD, and a held
+       pinch (the dwell right-click) left-clicked the HUD on the way in.
+  - **Also wrong:** finger extension was a bare "tip farther from the wrist
+    than the PIP" test, so a finger on that boundary flipped the pose
+    between palm and other.
+  - **The fix.**
+    - The daemon adds `click_seq` to the cursor payload and bumps it once per
+      engine `click` while the HUD is the target. On the OS target the
+      pointer executes the click instead, so it is never both.
+    - The JSX clicks when `click_seq` goes up. The first payload only sets
+      the baseline. Its own threshold is removed; the ring still shows the
+      pinch amount.
+    - The daemon's 2-frame wait is removed. The payload's "pinch" pose is
+      the engine's `_left.down`.
+    - New `GestureEngine._extension()`: a curled finger counts as extended
+      only once its tip clears the PIP by 0.1 × hand_size
+      (`EXT_MARGIN`). It stays extended until the tip falls back inside the
+      PIP. The state clears on a real loss.
+  - **Proof.** New `test_gesture_click.py`, 12/12. It drives the real engine
+    and the real `_handle_intents`. Against HEAD it scores 6/12.
+    - HUD target: 0 HUD clicks for one tap, with no `click_seq` in the
+      payload.
+    - "pinch" showed one frame after the engine.
+    - 3 JSX source pins failed.
+    - Boundary hover: 19 pose changes in 60 frames; fixed, at most 1.
+  - **One harness test updated.** `test_gesture_engine`'s
+    `test_cursor_pinch_needs_two_frames` pinned the removed wait. It is now
+    `test_cursor_pinch_is_the_engines`.
+  - **Full suite:** `168/168 harnesses green | 6652 checks passed, 0 failed
+    | 324.7s`. `npm run build` passes, and eslint on `GestureCursor.jsx` is
+    clean.
+  - **UNPROVED LIVE.** Step 7 is owed a re-run on webcam 0, and the HUD's
+    click path is owed a run in Electron.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -8,7 +8,12 @@ import "./GestureCursor.scss";
  * Subscribes to the bus `gesture.cursor` stream and draws a reticle at the
  * normalised (x, y) with a pinch fill ring. It hit-tests `[data-gesture-target]`
  * elements under the reticle (document.elementFromPoint + closest), highlights
- * the hovered one and clicks it when the pinch completes. `gesture.intent`
+ * the hovered one and clicks it when the payload's `click_seq` goes up -- the
+ * backend bumps it once per click the gesture ENGINE commits, so the HUD and
+ * the Windows cursor share one pinch decision. (Until 2026-12-22 the HUD ran
+ * its own pinch >= 0.9 threshold: a pinch the engine rejected could still click
+ * here, and a pinch-and-hold clicked on the way in.) The ring still shows the
+ * live pinch amount. `gesture.intent`
  * swipes are re-dispatched as DOM CustomEvents `jarvis:gesture-swipe`
  * ({detail:{direction}}); `dismiss` closes the top widget (the last
  * `[data-gesture-close]` / `.activity-stage__close` button in the DOM, else a
@@ -18,9 +23,6 @@ import "./GestureCursor.scss";
  */
 
 const HIDE_AFTER_MS = 1000;
-const PINCH_ON = 0.9;   // pinch-complete threshold
-const PINCH_OFF = 0.5;  // must fall below this before the next click can arm
-const PINCH_FRAMES = 2; // consecutive over-threshold frames before a click arms
 const SMOOTH = 0.35;    // per-display-frame lerp toward the latest sample
 const RING_R = 15;
 const RING_C = 2 * Math.PI * RING_R;
@@ -39,11 +41,12 @@ export default function GestureCursor() {
   useEffect(() => {
     let hideTimer = null;
     let hovered = null;
-    let armed = true;
+    let lastSeq = null;     // click_seq last seen; null until the first payload
     let shown = false;
-    // Render-side smoothing: the backend already EMA-smooths and holds through
-    // dropouts; this lerp only interpolates its ~30 Hz samples to display rate.
-    let tx = 0, ty = 0, cx = 0, cy = 0, raf = 0, pinchRun = 0;
+    // Render-side smoothing: the backend already filters (One-Euro + deadzone)
+    // and holds through dropouts; this lerp only interpolates its ~30 Hz
+    // samples to display rate.
+    let tx = 0, ty = 0, cx = 0, cy = 0, raf = 0;
 
     const tick = () => {
       raf = 0;
@@ -64,7 +67,6 @@ export default function GestureCursor() {
       shown = false;
       setVisible(false);
       setHover(null);
-      armed = true;
     };
 
     const onCursor = (frame) => {
@@ -90,14 +92,12 @@ export default function GestureCursor() {
       const under = document.elementFromPoint(cx, cy);
       const target = under && under.closest ? under.closest("[data-gesture-target]") : null;
       setHover(target);
-      // Pinch hysteresis: a click needs PINCH_FRAMES consecutive frames over the
-      // threshold, so one noisy frame can't fire it.
-      if (pinch >= PINCH_ON) pinchRun += 1; else pinchRun = 0;
-      if (pinchRun >= PINCH_FRAMES && armed) {
-        armed = false;
-        if (target) target.click();
-      } else if (pinch < PINCH_OFF) {
-        armed = true;
+      // One click per engine click: the first payload only sets the baseline,
+      // so a reconnect or a re-shown reticle can never replay an old click.
+      const seq = typeof p.click_seq === "number" ? p.click_seq : null;
+      if (seq !== null) {
+        if (lastSeq !== null && seq > lastSeq && target) target.click();
+        lastSeq = seq;
       }
     };
 

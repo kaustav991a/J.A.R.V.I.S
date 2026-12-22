@@ -1262,22 +1262,19 @@ def test_cursor_passes_engine_point_and_holds_through_dropout():
     assert _cursors(events, gd)[-1]["x"] == 0.1
 
 
-def test_cursor_pinch_needs_two_frames():
+def test_cursor_pinch_is_the_engines():
+    # 2026-12-22 (WP-4.8 step 7): one pinch decision. The engine's _left tracker
+    # already has hysteresis + a 2-frame debounce; the daemon's own 2-frame wait
+    # on top of it only delayed the ring, so the payload now mirrors _left.down.
     d, events, _c, gd = _daemon()
     eng = _CursorEngine()
     t = 0.0
     d._publish_cursor(eng, "Right", t)
     eng._left = type("L", (), {"down": True})()
     t += 0.04
-    d._publish_cursor(eng, "Right", t)          # one noisy pinch frame
-    assert _cursors(events, gd)[-1]["pose"] != "pinch"
-    t += 0.04
-    d._publish_cursor(eng, "Right", t)          # second agreeing frame
+    d._publish_cursor(eng, "Right", t)
     assert _cursors(events, gd)[-1]["pose"] == "pinch"
     eng._left = type("L", (), {"down": False})()
-    t += 0.04
-    d._publish_cursor(eng, "Right", t)          # one release frame is not enough
-    assert _cursors(events, gd)[-1]["pose"] == "pinch"
     t += 0.04
     d._publish_cursor(eng, "Right", t)
     assert _cursors(events, gd)[-1]["pose"] != "pinch"

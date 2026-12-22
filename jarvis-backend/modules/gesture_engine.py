@@ -95,6 +95,11 @@ PINKY_MCP, PINKY_PIP, PINKY_TIP = 17, 18, 20
 MAX_SENSITIVITY = 2.0
 RETICLE_FREEZE_PINCH = 0.5
 RETICLE_RESET_S = 0.5
+# A curled finger must clear its PIP by this x hand_size to count as extended
+# (see GestureEngine._extension).
+EXT_MARGIN = 0.1
+_FINGERS = (("index", INDEX_PIP, INDEX_TIP), ("middle", MIDDLE_PIP, MIDDLE_TIP),
+            ("ring", RING_PIP, RING_TIP), ("pinky", PINKY_PIP, PINKY_TIP))
 
 
 def _dist(a, b) -> float:
@@ -429,6 +434,7 @@ class GestureEngine:
         self._hy = OneEuroFilter(self.cfg.min_cutoff, self.cfg.beta, self.cfg.d_cutoff)
         self._ret_last: tuple[float, float] | None = None
         self._ret_t: float | None = None
+        self._ext_state: dict[str, bool] = {}              # finger -> extended (hysteresis)
         self.pinch_amount = 0.0                            # 0..1, 1 = thumb+index touching
         self._cmd_hist: deque = deque()                    # (t, wrist x, wrist y) while palm
         self._palm_run_start: float | None = None
@@ -451,13 +457,7 @@ class GestureEngine:
         if hand_size < 1e-4:
             return self._on_lost(t)
 
-        wrist = lm[WRIST]
-        ext = {
-            "index": _dist(lm[INDEX_TIP], wrist) > _dist(lm[INDEX_PIP], wrist),
-            "middle": _dist(lm[MIDDLE_TIP], wrist) > _dist(lm[MIDDLE_PIP], wrist),
-            "ring": _dist(lm[RING_TIP], wrist) > _dist(lm[RING_PIP], wrist),
-            "pinky": _dist(lm[PINKY_TIP], wrist) > _dist(lm[PINKY_PIP], wrist),
-        }
+        ext = self._extension(lm, hand_size)
         d_left = _dist(lm[THUMB_TIP], lm[INDEX_TIP]) / hand_size
 
         raw = self._classify(ext, lm, handedness, d_left)
@@ -522,6 +522,30 @@ class GestureEngine:
 
     # ------------------------------------------------------------------ #
 
+    def _extension(self, lm, hand_size: float) -> dict:
+        """Which fingers are extended: tip farther from the wrist than the PIP.
+
+        With hysteresis (WP-4.8 step 7, 2026-12-22): a curled finger counts as
+        extended only once its tip clears the PIP by EXT_MARGIN x hand_size,
+        and stays extended until the tip falls back inside the PIP. A finger
+        hovering on the boundary used to flip palm <-> other every few frames,
+        which the 2-frame pose debounce cannot hide."""
+        wrist = lm[WRIST]
+        m = EXT_MARGIN * hand_size
+        out = {}
+        for name, pip, tip in _FINGERS:
+            diff = _dist(lm[tip], wrist) - _dist(lm[pip], wrist)
+            prev = self._ext_state.get(name)
+            if prev is None:
+                now = diff > 0.0
+            elif prev:
+                now = diff >= 0.0
+            else:
+                now = diff > m
+            self._ext_state[name] = now
+            out[name] = now
+        return out
+
     @staticmethod
     def _palm_centroid(lm) -> tuple[float, float]:
         """Mean of the four finger knuckles — stable through pinch AND fist."""
@@ -565,6 +589,7 @@ class GestureEngine:
                 intents.append(("drag_end",))
             return intents
         self._reset_commands()
+        self._ext_state.clear()
         self._start_t = None
         self._stop_t = None
         self.start_progress = 0.0

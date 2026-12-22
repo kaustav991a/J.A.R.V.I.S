@@ -313,7 +313,6 @@ class GestureDaemon:
     # and the accusation gets patient.
     ALERT_OWNER_GRACE_S = float(os.getenv("JARVIS_ALERT_OWNER_GRACE_S", "90"))
     CURSOR_GRACE_S = 0.30    # hold the last reticle through a detector dropout
-    PINCH_FRAMES = 2         # frames a pinch change must persist before it shows
     DENY_TOAST_S = 8.0       # min gap between UNAUTHORIZED HUD toasts
     HUD_HEARTBEAT_S = 2.0    # re-send gesture_state even if unchanged, so the HUD can
                              # tell "state is stable" apart from "daemon is dead" (silence)
@@ -401,8 +400,10 @@ class GestureDaemon:
         # reticle smoothing state (see _publish_cursor)
         self._cur_seen_t = -1e9
         self._cur_last_p: dict | None = None
-        self._pinch_on = False
-        self._pinch_run = 0
+        # HUD clicks: +1 per engine click while the target is the HUD. Never
+        # reset -- the HUD clicks when it sees the number go UP, so a reset
+        # could only ever lose or replay a click.
+        self._click_seq = 0
 
     def _default_emit(self, evt: dict) -> None:
         dispatch_perception_event(evt, self.loop)
@@ -435,8 +436,6 @@ class GestureDaemon:
     def _cursor_reset(self) -> None:
         self._cur_last_p = None
         self._cur_seen_t = -1e9
-        self._pinch_on = False
-        self._pinch_run = 0
 
     # ---- WP-3.3: HUD target, intents and cursor (publish only) ------------ #
 
@@ -493,30 +492,29 @@ class GestureDaemon:
                 return
             if now - self._last_cursor_t >= 1.0 / CURSOR_MAX_HZ:
                 self._last_cursor_t = now
-                self.emit({"ev": EV_GESTURE_CURSOR, "p": dict(last)})
+                self.emit({"ev": EV_GESTURE_CURSOR,
+                           "p": dict(last, click_seq=self._click_seq)})
             return
         # The engine's hand_xy is already One-Euro filtered, deadzoned and frozen
         # through a pinch (WP-4.8 step 7, 2026-12-22). The moving average that
         # used to sit here filtered it a second time: more lag, no less jitter.
         x, y = float(xy[0]), float(xy[1])
         self._cur_seen_t = now
-        # pinch hysteresis: the state flips only after PINCH_FRAMES agreeing frames
-        raw_pinch = getattr(engine, "_left", None) is not None and bool(engine._left.down)
-        if raw_pinch == self._pinch_on:
-            self._pinch_run = 0
-        else:
-            self._pinch_run += 1
-            if self._pinch_run >= self.PINCH_FRAMES:
-                self._pinch_on, self._pinch_run = raw_pinch, 0
         if now - self._last_cursor_t < 1.0 / CURSOR_MAX_HZ:
             return
         self._last_cursor_t = now
-        pose = "pinch" if self._pinch_on else _CURSOR_POSE.get(engine.pose, "none")
+        # ONE pinch decision: the engine's (_left is already hysteresis +
+        # debounce). The daemon's own 2-frame wait on top of it is gone, and the
+        # HUD clicks on click_seq -- the engine's committed clicks -- not on its
+        # own pinch_amount threshold (WP-4.8 step 7, 2026-12-22).
+        pinched = getattr(engine, "_left", None) is not None and bool(engine._left.down)
+        pose = "pinch" if pinched else _CURSOR_POSE.get(engine.pose, "none")
         payload = {
             "x": min(max(x, 0.0), 1.0),
             "y": min(max(y, 0.0), 1.0),
             "pose": pose,
             "pinch": min(max(float(getattr(engine, "pinch_amount", 0.0)), 0.0), 1.0),
+            "click_seq": self._click_seq,
             "engaged": bool(engine.engaged),
             "hand": "Left" if handedness == "Left" else "Right"}
         self._cur_last_p = payload
@@ -544,6 +542,10 @@ class GestureDaemon:
                     "state": "denied", "denied": True})
         target = self._target()
         if owner_ok:
+            if target == "hud":
+                # the HUD clicks once per engine click (see _publish_cursor); on
+                # the OS target the pointer below does, so it is never both
+                self._click_seq += sum(1 for it in intents if it[0] == "click")
             self._publish_intents(intents, target)
             self._publish_cursor(engine, handedness, now)
         if target != "hud":
