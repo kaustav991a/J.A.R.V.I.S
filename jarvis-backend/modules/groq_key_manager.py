@@ -191,11 +191,43 @@ def _sync_brain_module_client(key_client: Groq) -> None:
         setattr(m, "client", key_client)
 
 
+# The SDK must never retry on its own. On a 429 groq 1.2.0 retries twice,
+# sleeping the server's retry-after (honoured up to 60 s each time), and logs
+# that only at INFO on a logger nobody shows -- so the rotation below never saw
+# the error and never moved to the next key. Desk run 2026-12-22 (221437):
+# voice turns took 17-40 s to their first sentence with no rate-limit line in
+# the log. With 0 the 429 surfaces at once, is logged, and the next key or the
+# router's next provider takes the call. (5xx / connection errors are no longer
+# retried by the SDK either; the router's cloud chain is the retry.)
+GROQ_SDK_MAX_RETRIES = 0
+
+
+def _client(api_key: str) -> Groq:
+    return Groq(api_key=api_key, max_retries=GROQ_SDK_MAX_RETRIES)
+
+
+def _retry_after(exc: BaseException) -> str | None:
+    """The server's retry-after on a 429, as '12s' or '350ms'; None when absent."""
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if not headers:
+        return None
+    try:
+        secs = headers.get("retry-after")
+        if secs:
+            return f"{secs.strip()}s"
+        ms = headers.get("retry-after-ms")
+        if ms:
+            return f"{ms.strip()}ms"
+    except Exception:  # noqa: BLE001 - telemetry only
+        return None
+    return None
+
+
 def get_initial_client() -> Groq:
     """First Groq client for module-level export (brain.client)."""
     if not _KEYS:
-        return Groq(api_key=os.getenv("GROQ_API_KEY") or "")
-    return Groq(api_key=_KEYS[0])
+        return _client(os.getenv("GROQ_API_KEY") or "")
+    return _client(_KEYS[0])
 
 
 def run_with_key_rotation(call_fn: Callable[[Groq], Any]) -> Any:
@@ -209,7 +241,7 @@ def run_with_key_rotation(call_fn: Callable[[Groq], Any]) -> Any:
     global _active_idx
 
     if not _KEYS:
-        c = Groq(api_key=os.getenv("GROQ_API_KEY") or "")
+        c = _client(os.getenv("GROQ_API_KEY") or "")
         _sync_brain_module_client(c)
         return call_fn(c)
 
@@ -220,7 +252,7 @@ def run_with_key_rotation(call_fn: Callable[[Groq], Any]) -> Any:
 
     for attempt in range(n):
         idx = (start_idx + attempt) % n
-        key_client = Groq(api_key=_KEYS[idx])
+        key_client = _client(_KEYS[idx])
         _sync_brain_module_client(key_client)
         try:
             out = call_fn(key_client)
@@ -230,8 +262,11 @@ def run_with_key_rotation(call_fn: Callable[[Groq], Any]) -> Any:
         except BaseException as e:
             if _is_rate_limit(e):
                 last_exc = e
+                wait = _retry_after(e) or "n/a"
+                nxt = (("Rotating to Key %d now." % ((start_idx + attempt + 1) % n))
+                       if attempt + 1 < n else "no key left to rotate to.")
                 print(
-                    f"[BRAIN] Rate limit hit on Key {idx}. Rotating to next key...",
+                    f"[GROQ] Rate limit hit (429) on Key {idx}, retry-after {wait}. {nxt}",
                     flush=True,
                 )
                 continue

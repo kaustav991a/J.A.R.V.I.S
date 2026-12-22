@@ -1621,6 +1621,36 @@ the working tree was clean.
       prove them.
     - **`3f20099`, `5d3ce35` and `76cd2de` are still UNPROVED LIVE.** No
       bridge message from Mousumi came in during the run.
+- **fix(groq): surface 429s instead of sleeping in the SDK.** This is the
+  likeliest cause of 221437's 17 to 40 s turns. Every call went to Groq, and
+  the log held no rate-limit line.
+  - **The cause.** `groq` 1.2.0 retries a 429 twice on its own. Each time it
+    sleeps the server's `retry-after`, honoured up to 60 s
+    (`groq/_base_client.py:761`). It logs that only at INFO, on a logger nobody
+    shows. So `run_with_key_rotation` never saw the error and never rotated.
+  - **The fix.** `modules/groq_key_manager.py` builds every client through
+    `_client()` with `max_retries=0`. That covers the rotation clients, the
+    no-pool fallback and `get_initial_client` (`brain.client`).
+    - Each 429 logs one line, `[GROQ] Rate limit hit (429) on Key i,
+      retry-after Ns. Rotating to Key j now.` The last key says
+      `no key left to rotate to.`
+    - The SDK no longer retries 5xx or connection errors either. The router's
+      cloud chain does that retrying now.
+    - Not changed: `cloud_gateway.py:645` (deployed separately) and
+      `boot_preflight.py:261` (a model list).
+  - **Proof.** New `test_groq_no_sdk_sleep.py`, 27/27. It runs the real SDK
+    over an `httpx.MockTransport`, so there is no network.
+    - Against HEAD it scores 6/23: key 0 was asked 3 times and the SDK slept
+      `[7.0, 7.0]`.
+  - **Affected harnesses, all green:**
+    - `test_agent_core` 47/47, `test_boot_preflight` 109, `test_llm_failover` 70
+    - `test_cloud_breaker` 32/32, `test_nvidia_provider` 51/51,
+      `test_tool_call` 52/52
+    - `test_model_ids` 8/8, `test_review_batch2` 60, `test_single_source` 27
+    - `test_memory_extraction_guard` 12/12, `test_user_memory_isolation`
+      21/21, `test_urgency_budget` 12/12
+  - **UNPROVED LIVE.** The next run should show a `[GROQ] Rate limit hit`
+    line wherever a turn stalls.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
