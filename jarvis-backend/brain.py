@@ -6,6 +6,7 @@
 import modules.utf8_stdout  # noqa: F401
 
 from modules.groq_key_manager import run_with_key_rotation  # noqa: E402
+from modules import turn_timing as _turn_timing  # noqa: E402  WP-4.8 first_token_ms
 import os
 import re
 import html
@@ -2449,6 +2450,9 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
             if not chunk:
                 continue
             if first:
+                # WP-4.8: first_token_ms. A no-op unless main's voice producer
+                # registered a hook for this thread.
+                _turn_timing.mark_first_token()
                 # The user turn enters the buffer once the model has answered,
                 # so a stream that fails before any token leaves no trace and
                 # the caller's fallback to process_command is not a duplicate.

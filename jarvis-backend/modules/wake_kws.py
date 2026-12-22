@@ -285,6 +285,12 @@ class KeywordSpotter:
     def _fire(self, phrase: str, mode: str, ms: float) -> None:
         self.hits += 1
         _log.info(f'wake phrase="{phrase}" ms={ms:.0f}', mode=mode)
+        if mode == "wake":                 # WP-4.8: the next turn's wake_ms
+            try:
+                from modules import turn_timing
+                turn_timing.note_wake(ms)
+            except Exception:  # noqa: BLE001 - telemetry never blocks a wake
+                pass
         with self._lock:
             listeners = list(self._listeners)
         for fn in listeners:

@@ -46,6 +46,7 @@ import memory
 stall_monitor.mark("brain")
 import threading
 import time as _time_mod   # PIN D: monotonic endpoint stamps for VOICE_LATENCY
+from modules import turn_timing as _tt   # WP-4.8: wake / stt / first-token stamps
 from modules.answer_provenance import answer_or_admission, refusal_sentence
 from brain import (
     process_command,
@@ -832,7 +833,9 @@ _STREAM_TURN_TASKS: set = set()
 
 
 async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
-                             speculation=None, endpoint_t: float | None = None) -> dict:
+                             speculation=None, endpoint_t: float | None = None,
+                             wake_ms: float | None = None,
+                             stt_ms: float | None = None) -> dict:
     """Run one streamed turn and speak it as it arrives.
 
     `speculation` (WP-2.8) is a confirmed modules.speculative.Speculation: its buffered
@@ -852,16 +855,28 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
     t0 = _time.monotonic()
     if endpoint_t is None:
         endpoint_t = t0   # no capture endpoint known: measure from the top of the turn
+    # WP-4.8: every stage is ms from the endpoint decision (contracts.LatencyPayload);
+    # wake_ms / stt_ms were measured before this turn began and arrive stamped.
     stamps: dict = {}
+    if wake_ms is not None:
+        stamps["wake_ms"] = wake_ms
+    if stt_ms is not None:
+        stamps["stt_ms"] = stt_ms
     seen: list = []          # every event consumed (the memory commit of a replay)
 
+    def _first_token() -> None:   # producer thread: brain's first non-empty chunk
+        stamps.setdefault("first_token_ms", round((_time.monotonic() - endpoint_t) * 1000, 1))
+
     def _producer():
+        from modules import turn_timing as _tt_hook
+        _tt_hook.set_first_token_hook(_first_token)
         try:
             for ev in process_command_stream(command_text, active_user_, cancel=cancel):
                 loop.call_soon_threadsafe(queue.put_nowait, ev)
         except BaseException as exc:  # noqa: BLE001 - reported to the consumer
             loop.call_soon_threadsafe(queue.put_nowait, ("error", repr(exc)))
         finally:
+            _tt_hook.set_first_token_hook(None)   # a pool thread must not keep it
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
     producer = None
@@ -884,6 +899,9 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
             from modules.contracts import Ev, JarvisEvent, LatencyPayload, Source
             from modules.event_bus import get_bus
             payload = LatencyPayload(
+                wake_ms=stamps.get("wake_ms"),
+                stt_ms=stamps.get("stt_ms"),
+                first_token_ms=stamps.get("first_token_ms"),
                 first_sentence_ms=stamps.get("first_sentence_ms"),
                 first_audio_ms=stamps.get("first_audio_ms"),
                 speculative_hit=speculation is not None,
@@ -919,7 +937,8 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
         # The speculation turned out to be a turn the stream does not speculate
         # (delegated / fast_path): it wrote and spoke nothing -- run it normally.
         await _drain_producer()
-        return await _stream_voice_turn(command_text, active_user_, send_fn, endpoint_t=endpoint_t)
+        return await _stream_voice_turn(command_text, active_user_, send_fn, endpoint_t=endpoint_t,
+                                        wake_ms=wake_ms, stt_ms=stt_ms)
 
     if first_ev is None or first_ev[0] == "error":
         print(f"[VOICE] stream failed before the first sentence "
@@ -945,8 +964,8 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
             kind, text = ev
             seen.append(ev)
             if kind == "sentence":
-                if "first_sentence_ms" not in stamps:
-                    stamps["first_sentence_ms"] = round((_time.monotonic() - t0) * 1000, 1)
+                if "first_sentence_ms" not in stamps:   # from the endpoint, like the rest
+                    stamps["first_sentence_ms"] = round((_time.monotonic() - endpoint_t) * 1000, 1)
                 shown.append(text)
                 await send_fn({"status": "speaking", "message": " ".join(shown)})
                 yield text
@@ -4181,7 +4200,8 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                     if _fd_pending:
                         command_text = _fd_pending
                         _fd_pending = None
-                        _endpoint_t = _time_mod.monotonic()
+                        _endpoint_t, _stt_ms = _time_mod.monotonic(), None   # no capture stamps here
+                        _wake_ms = _tt.take_wake_ms()
                         print(f"[FULL-DUPLEX] Using captured over-talk as command: '{command_text}'", flush=True)
                     else:
                         await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
@@ -4190,7 +4210,11 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                         if before_listen is not None:
                             await before_listen()
                         command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
-                        _endpoint_t = _time_mod.monotonic()   # PIN D: end of his utterance
+                        # PIN D / WP-4.8: the endpoint DECISION, stamped by the recorder
+                        # before transcription (so stt time is inside every stage), and
+                        # the stt_ms it took. Falls back to "now" when nothing was stamped.
+                        _endpoint_t, _stt_ms = _tt.take_capture(_time_mod.monotonic())
+                        _wake_ms = _tt.take_wake_ms()   # only the first turn after a wake
                     
                     # --- SEAMLESS CONVERSATION LOGIC ---
                     if command_text in ["UNKNOWN", "ERROR"]:
@@ -4525,11 +4549,12 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             if get_settings().jarvis_stream_turn:
                                 if _hit is None:
                                     _turn = await _stream_voice_turn(
-                                        command_text, active_user, safe_send, endpoint_t=_endpoint_t)
+                                        command_text, active_user, safe_send, endpoint_t=_endpoint_t,
+                                        wake_ms=_wake_ms, stt_ms=_stt_ms)
                                 else:
                                     _turn = await _stream_voice_turn(
                                         command_text, active_user, safe_send, speculation=_hit,
-                                        endpoint_t=_endpoint_t)
+                                        endpoint_t=_endpoint_t, wake_ms=_wake_ms, stt_ms=_stt_ms)
                             else:
                                 _turn = {"mode": "fallback"}  # JARVIS_STREAM_TURN=0: one-shot process_command
                             if _turn["mode"] == "action":

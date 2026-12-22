@@ -439,7 +439,7 @@ def t_first_audio():
 
 def t_source_pins():
     main_src = (HERE / "main.py").read_text(encoding="utf-8", errors="replace")
-    check("voice loop consumes the stream", "await _stream_voice_turn(" in main_src and "command_text, active_user, safe_send, endpoint_t=_endpoint_t)" in main_src)
+    check("voice loop consumes the stream", "await _stream_voice_turn(" in main_src and "command_text, active_user, safe_send, endpoint_t=_endpoint_t," in main_src)
     check("remote channel keeps process_command", "asyncio.to_thread(process_command, command_text, user)" in main_src)
     check("stage stamps published as VOICE_LATENCY", "Ev.VOICE_LATENCY" in main_src)
     brain_src = (HERE / "brain.py").read_text(encoding="utf-8", errors="replace")

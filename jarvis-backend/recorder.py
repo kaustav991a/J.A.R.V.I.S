@@ -6,6 +6,7 @@ import os
 import speech_recognition as sr
 import speaker
 import time # --- NEW: Required for the holding pattern ---
+from modules import turn_timing as _tt  # WP-4.8: endpoint + transcript stamps
 
 # ==========================================
 # CAPTURE TIMING — ACCESSIBILITY DEFAULTS. DO NOT TUNE DOWN FOR LATENCY.
@@ -289,6 +290,7 @@ def _publish_partial(text: str, provisional: bool) -> None:
 def _listen_hub(hub, status_callback=None):
     from modules.config import get_settings
     st = get_settings()
+    _tt.begin_capture()
     stt = None
     try:
         from modules.streaming_stt import get_streaming_stt
@@ -321,6 +323,7 @@ def _listen_hub(hub, status_callback=None):
             time.sleep(2)
         return "TIMEOUT"
 
+    _tt.note_endpoint()     # WP-4.8: the endpoint decision; stt_ms starts here
     if status_callback: status_callback("processing_llm", "Processing speech...")
     print("[EARS] Processing speech...")
     try:
@@ -331,6 +334,7 @@ def _listen_hub(hub, status_callback=None):
     from modules.stt_route import transcribe as _route
     text, _engine = _route(sr.Recognizer(), audio, cloud_timeout=7,
                            prefer_local=USE_LOCAL_STT, tag="EARS")
+    _tt.note_transcript()
     if not text or len(text.strip()) < 2:
         print("[EARS] Speech not understood — no transcript.")
         return "UNKNOWN"
@@ -365,6 +369,7 @@ def _listen_legacy(status_callback=None):
     if speaker.is_system_speaking:
         while speaker.is_system_speaking:
             time.sleep(0.1)
+    _tt.begin_capture()
 
     # Initialize the recognizer
     recognizer = sr.Recognizer()
@@ -406,7 +411,8 @@ def _listen_legacy(status_callback=None):
                 # Listen for audio
                 audio = recognizer.listen(source, timeout=START_TIMEOUT_S,
                                           phrase_time_limit=PHRASE_LIMIT_S)
-                
+                _tt.note_endpoint()     # WP-4.8: the endpoint decision
+
                 # 3. Tell React we are processing
                 if status_callback: status_callback("processing_llm", "Processing speech...")
                 print("[EARS] Processing speech...")
@@ -425,6 +431,7 @@ def _listen_legacy(status_callback=None):
                 from modules.stt_route import transcribe as _route
                 text, _engine = _route(recognizer, audio, cloud_timeout=7,
                                        prefer_local=USE_LOCAL_STT, tag="EARS")
+                _tt.note_transcript()
                 if not text or len(text.strip()) < 2:
                     # F-35: this must never be silent. It is the branch that
                     # ate a spoken "yes" to a live authorisation prompt.
@@ -457,6 +464,7 @@ def _listen_legacy(status_callback=None):
                         stt = _get_local_stt()
                         raw_data = audio.get_raw_data()
                         text = stt.transcribe_audio_data(raw_data, sample_rate=audio.sample_rate)
+                        _tt.note_transcript()
                         if text and len(text.strip()) >= 2:
                             print(f"\n🗣️ You said: '{text}' [LOCAL STT FALLBACK]")
                             return text

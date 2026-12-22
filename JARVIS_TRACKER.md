@@ -1651,6 +1651,44 @@ the working tree was clean.
       21/21, `test_urgency_budget` 12/12
   - **UNPROVED LIVE.** The next run should show a `[GROQ] Rate limit hit`
     line wherever a turn stalls.
+- **feat(latency): stamp wake, stt and first_token.** In 221437,
+  `measure_latency` had data for 2 of 5 stages, because nothing stamped
+  `wake_ms`, `stt_ms` or `first_token_ms`. The tool already parsed all five.
+  - **New `modules/turn_timing.py`** (stdlib only). It hands each stamp over
+    once, so `listen_to_mic` still returns a string and
+    `process_command_stream` keeps its signature.
+    - `recorder` stamps the endpoint decision on both doors, hub and legacy.
+      It does so right after capture and before STT, then stamps the
+      transcript.
+    - `wake_kws._fire` stamps each `wake` hit's ms. Stop hits are not
+      stamped.
+    - `brain`'s stream loop fires a first-token hook at the first non-empty
+      chunk. The hook is thread-local, so the speculative stream cannot stamp
+      a voice turn.
+  - **`main._stream_voice_turn`** takes `wake_ms` and `stt_ms`, registers the
+    hook in its producer, and publishes all five stages.
+    - `endpoint_t` now comes from `_tt.take_capture()`. It used to be "now"
+      after `listen_to_mic` returned, so STT time was outside every number.
+    - **`first_sentence_ms` is now measured from the endpoint**, as
+      `LatencyPayload` documents, not from the top of the turn. It will read
+      higher than 221437's figures by the STT time.
+    - Only the first turn after a wake carries `wake_ms`. A stage that was
+      never stamped stays absent, never 0.
+  - **Proof.** New `test_turn_latency_stages.py`, 45/45.
+    - Before the wiring it scored 26/38, and the stream case raised
+      `TypeError: _stream_voice_turn() got an unexpected keyword argument 'wake_ms'`.
+    - The `measure_latency` checks passed before the wiring: it reads all five
+      stages from both log formats.
+  - **`test_stream_turn` source pin.** It is updated to the new call shape,
+    `endpoint_t=_endpoint_t,` instead of `endpoint_t=_endpoint_t)`.
+  - **Affected harnesses: 53, all green.** They include:
+    - `test_stream_turn` 52/52, `test_speculative` 63/63,
+      `test_voice_session` 69/69
+    - `test_latency_soak` 45/45, `test_capture` 48/48, `test_barge_in` 93/93
+    - `test_wake_kws` 42/42, `test_conversational_truthfulness` 151,
+      `test_live_gate_session2` 168
+  - **UNPROVED LIVE.** The next run's `measure_latency` table should have a
+    row of data for every stage.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
