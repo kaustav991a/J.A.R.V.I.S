@@ -1567,6 +1567,60 @@ the working tree was clean.
     `process_command`, including `test_desk_fixes` 93/93,
     `test_live_gate_session2` 168 and `test_user_memory_isolation` 21/21.
   - **UNPROVED LIVE.** Her bridge turns should log only a length.
+- **Desk run 2026-12-22 22:14:37 to 22:55:54, 41 min** (`logs/desk-20261222-221437.log`,
+  cited below as `F:`). One watchdog start (`watchdog.log:786-794`).
+  Line numbers are as an editor shows them. Past `F:178` (a progress bar with
+  a bare carriage return), some tools count 1 to 2 higher.
+  - **PROVED LIVE:**
+    - **41 minutes stable:** zero watchdog restarts, zero tracebacks, and an
+      authenticated graceful shutdown (`F:1056-1072`). The Google token
+      refreshed (`F:105`), and Calendar and Fit are clean.
+    - **`c9e8b84` (boot grace).** This boot took 52.7 s to "server ready"
+      (`F:111`), with the first `/health` 200 at `F:117`. The old rule would
+      have killed it at about 40 s; it survived.
+    - **`7091210` (stall dump).** The 25 s boot guard fired and dumped a
+      stack (`F:23-78`). It pins the slow import to `action_engine.py:48`
+      importing `zeroconf` (`zeroconf/_engine.py:40`). That is a slow boot,
+      not a hang. The whole boot was about 10 times slower than the 001004
+      run (5.4 s then); the cause is unknown.
+    - **`134a723` (background router warm-up).** The embedder's cold load
+      took 184 s (`F:110` to `F:179`). It ran in the background, `/health`
+      kept answering 200, and no turn waited on it.
+    - **WP-4.8 steps:**
+      - Step 1 PASS (`F:111-112`, `F:157-162`).
+      - Step 2 PASS: "wake up", face match, greeting (`F:181-209`).
+      - Step 5 PASS: "jarvis silence" or "jarvis quiet" cut speech
+        (`F:267-272`, `F:494-498`, `F:1003-1005`). Not timed.
+      - Step 6 PASS on the log side: `reason=gesture` during a long answer
+        (`F:330-333`). The HUD's `INTERRUPTED` display is not in the log.
+  - **MEASURED FAILURES AND GAPS** (per `JARVIS_BLUEPRINT.md:1319`):
+    - **Latency, step 10's table.** Command:
+      `tools/measure_latency.py --since 2026-12-22T22:25:00`, over `logs/`.
+      **Exit code 1.**
+
+      | Stage | p50 | p95 | Target | Verdict |
+      |---|---|---|---|---|
+      | `first_sentence_ms` | 20253 ms | 24051 ms | 900 ms | **MISS** |
+      | `first_audio_ms` | 22007 ms | 25578 ms | 1250 ms | **MISS** |
+
+      - `speculative_hits=0`.
+      - `wake_ms`, `stt_ms` and `first_token_ms` have no data.
+      - `interrupted=4` (voice 3, gesture 1).
+      - The audit first reported `interrupted=0`, from pointing the tool at
+        the `.log` file. Interruptions are read from the JSONL by design, so
+        that was not a tool bug.
+    - **Step 8 PARTIAL.** Turn 1 "fix this error" never read the screen
+      (`F:534-544`). Turn 2 read it and quoted
+      `ZeroDivisionError … PowerShell window` (`F:559-588`).
+    - **Step 9 PARTIAL/FAIL.** It answered "I couldn't reach the TV"
+      (`F:700-724`), from one attempt.
+    - **Step 10 FAIL.** About 20 minutes idle, then a wake word with no
+      "Welcome back". Presence detection was off: `JARVIS_AMBIENT_VISION=0`
+      (`F:89`) and the `PRESENCE` probe was disabled (`F:92`).
+    - **Steps 3, 4 and 7** await his visual confirmation; the log cannot
+      prove them.
+    - **`3f20099`, `5d3ce35` and `76cd2de` are still UNPROVED LIVE.** No
+      bridge message from Mousumi came in during the run.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
