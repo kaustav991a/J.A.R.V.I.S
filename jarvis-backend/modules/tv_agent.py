@@ -310,6 +310,8 @@ class TVAgent:
         self._device: Optional[AdbDeviceTcp] = None
         self._cached_host: Optional[str] = None
         self._cached_port: Optional[int] = None
+        # Where the endpoint of the current / last attempt came from, for the reply.
+        self._endpoint_source: str = ""
 
     # ── Discovery / connection ────────────────────────────────────────────────
 
@@ -342,22 +344,31 @@ class TVAgent:
                 self._device = None
 
         if self._cached_host is not None and self._cached_port is not None:
+            host, port = self._cached_host, self._cached_port
             try:
-                self._device = self._connect_to(self._cached_host, self._cached_port)
+                self._device = self._connect_to(host, port)
                 return True, ""
-            except Exception:
+            except Exception as exc:
+                print(f"[TVAgent] reconnect to cached {host}:{port} failed: {exc!r}", flush=True)
                 self._invalidate_cache_locked()
 
+        # Desk run 2026-12-22 (221437, desk:700-724): "mute the TV" failed with an
+        # EMPTY "Detail:" -- the connect error was dropped here and the reply could
+        # not say whether the endpoint came from mDNS or from jarvis_tv_ip, i.e.
+        # "TV off" and "stale configured port" read the same.
         if allow_discovery:
             cands = _discover_tv_candidates(timeout_s=5.0)
             endpoint = _pick_endpoint(cands)
+            source = ("mDNS discovery" if cands
+                      else "the configured jarvis_tv_ip (nothing answered mDNS)")
         else:
             endpoint = _configured_tv_addr()
+            source = "the configured jarvis_tv_ip"
+        self._endpoint_source = source
         if endpoint is None:
             return False, "No TV is configured or discovered on the network, Sir."
         host, port = endpoint
-        if allow_discovery:
-            print(f"[TVAgent] Resolved TV endpoint {host}:{port}", flush=True)
+        print(f"[TVAgent] Resolved TV endpoint {host}:{port} from {source}", flush=True)
 
         try:
             self._device = self._connect_to(host, port)
@@ -366,7 +377,9 @@ class TVAgent:
             return True, ""
         except Exception as exc:
             self._invalidate_cache_locked()
-            return False, f"Could not connect to the TV, Sir: {exc!s}"
+            print(f"[TVAgent] connect to {host}:{port} ({source}) failed: {exc!r}", flush=True)
+            detail = str(exc).strip() or type(exc).__name__
+            return False, f"could not connect to {host}:{port} from {source}: {detail}"
 
     def _ensure_session(self, *, allow_discovery: bool) -> tuple[bool, str]:
         with self._lock:
@@ -388,7 +401,10 @@ class TVAgent:
             nonlocal last_err
             ok_sess, err_sess = self._ensure_session(allow_discovery=allow_discovery)
             if not ok_sess:
-                return False, err_sess or "TV session unavailable, Sir."
+                # The connect error IS the detail (221437: it was dropped, and the
+                # spoken "Detail:" was empty).
+                last_err = err_sess or "TV session unavailable"
+                return False, last_err
             try:
                 assert self._device is not None
                 out = self._device.shell(cmd)
@@ -405,12 +421,12 @@ class TVAgent:
             return True, msg
 
         if not retry_on_failure:
-            return False, f"TV command failed, Sir: {last_err[:120]}"
+            return False, f"TV command failed, Sir: {last_err[:240]}"
 
         ok2, msg2 = attempt(allow_discovery=True)
         if ok2:
             return True, msg2
-        return False, f"TV command failed after reconnect, Sir: {last_err[:120]}"
+        return False, f"TV command failed after reconnect, Sir: {last_err[:240]}"
 
     def _keyevent(self, code: int) -> tuple[bool, str]:
         return self._shell(f"input keyevent {code}")
@@ -429,7 +445,7 @@ class TVAgent:
         if not ok:
             return (
                 "I couldn't reach the TV, Sir. It may be off, on a new wireless-debug "
-                f"port, or pairing was rejected. Detail: {_out[:100]}"
+                f"port, or pairing was rejected. Detail: {_out[:300]}"
             )
         return self._ACTION_MSG[key]
 

@@ -1726,6 +1726,39 @@ the working tree was clean.
     `test_screen_context` 59/59.
   - **UNPROVED LIVE.** On the next run, step 8's first "fix this error"
     should log `[BRAIN] screen intent: forcing read_screen`.
+- **fix(tv): preserve the ADB connect error and the endpoint source.** WP-4.8
+  step 9 (`F:700-724`): the reply ended
+  `Detail: TV command failed after reconnect, Sir: ` with nothing after it.
+  - **Why it was empty.** `_shell` built the detail from `last_err`, and only
+    a failed shell command ever set it. The connect error from
+    `_establish_session_locked` was dropped.
+  - **Why it couldn't be diagnosed.** Nothing said whether
+    `192.168.0.108:35923` came from mDNS or from `jarvis_tv_ip`. So "the TV
+    is off" and "a stale port in the config" read the same.
+  - **The fix.**
+    - A failed session now sets `last_err`.
+    - A failed connect returns and logs
+      `could not connect to H:P from <source>: <error>`. If the error has no
+      text, its type is named instead.
+    - The source is `mDNS discovery`,
+      `the configured jarvis_tv_ip (nothing answered mDNS)` or
+      `the configured jarvis_tv_ip`.
+    - The resolve line now names its source too.
+    - A cached endpoint that stops answering is logged instead of swallowed.
+    - The detail caps are raised: 120 to 240 characters for the
+      command-failed text, and 100 to 300 for the spoken detail.
+  - **Proof.** New `test_tv_connect_error.py`, 14/14, with no socket opened
+    and no key file touched.
+    - Against HEAD it scores 3/14, and reproduces the live empty `Detail:`
+      string exactly.
+  - **Affected harnesses, all green:** `test_controllers` 50/50,
+    `test_shell_safety` 90, `test_android_tv_agent` 6/6 and `test_dry_engine`
+    50/50.
+    - The first run of `test_controllers` caught my comment quoting the live
+      IP. Its "no hard-coded TV IP literal" guard flagged it, and the comment
+      was reworded.
+  - **UNPROVED LIVE.** Step 9's next failure, if any, names its cause. "TV
+    off" and "stale config" now read differently.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
