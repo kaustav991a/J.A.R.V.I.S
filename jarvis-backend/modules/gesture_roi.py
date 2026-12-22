@@ -81,14 +81,20 @@ def remap_landmarks(raw, crop_px, frame_w: int, frame_h: int):
     return out
 
 
-def face_anchored_box(face_box_norm, down: float = 0.35,
-                      scale: float = 3.0) -> tuple[float, float, float, float]:
+def face_anchored_box(face_box_norm, down: float = 1.0,
+                      scale: float = 3.5) -> tuple[float, float, float, float]:
     """A search box around and below the face — where a gesturing hand most
     likely is when no hand is being tracked yet. `face_box_norm` is the face's
-    (x, y, w, h) in normalized full-frame coords."""
+    (x, y, w, h) in normalized full-frame coords.
+
+    `down` is in FACE HEIGHTS (it was a fixed 0.35 of the frame until
+    2026-12-22): the box top now sits a quarter face above the forehead at any
+    distance, so a hand raised beside or in front of the face is inside it.
+    The old box began at the face centre near the camera and at the owner's
+    waist across the room (WP-4.8 step 7: "hand over the face drops signs")."""
     fx, fy, fw, fh = face_box_norm
     cx = fx + fw / 2.0
-    cy = fy + fh / 2.0 + down
+    cy = fy + fh / 2.0 + down * fh
     w = min(fw * scale, 1.0)
     h = min(fh * scale, 1.0)
     x = min(max(cx - w / 2.0, 0.0), 1.0 - w)
@@ -103,17 +109,32 @@ class RoiTracker:
     next_crop() for the pixel rect to feed MediaPipe next frame (None = use the
     full frame). Grows the crop after `widen_after` misses (hand moved out of
     the box) and drops back to a full-frame rescan after `reset_after`.
+
+    2026-12-22 (WP-4.8 step 7), two more rules:
+      * `full_scan_every`: while searching with a face in view, every K-th
+        search frame is the FULL frame -- a hand outside the face box (raised
+        high, off to the side) was otherwise never looked for.
+      * `deadband`: while tracking, the box holds still unless the hand moved
+        more than `deadband` x its own size or changed size by more than
+        `size_band`. The crop used to move every frame, so MediaPipe's VIDEO
+        tracker saw the hand jump inside its input on every frame.
     """
 
     def __init__(self, expand: float = 1.9, min_frac: float = 0.30,
-                 follow: float = 0.6, widen_after: int = 3, reset_after: int = 8):
+                 follow: float = 0.6, widen_after: int = 3, reset_after: int = 8,
+                 full_scan_every: int = 4, deadband: float = 0.25,
+                 size_band: float = 0.20):
         self.expand = expand
         self.min_frac = min_frac
         self.follow = follow          # 0..1, higher = snappier box tracking
         self.widen_after = widen_after
         self.reset_after = reset_after
+        self.full_scan_every = max(int(full_scan_every), 0)   # 0 = never
+        self.deadband = deadband
+        self.size_band = size_band
         self.box: tuple[float, float, float, float] | None = None
         self.misses = 0
+        self._search_n = 0
 
     @classmethod
     def from_env(cls) -> "RoiTracker":
@@ -135,16 +156,29 @@ class RoiTracker:
             follow=f("JARVIS_ROI_FOLLOW", 0.6),
             widen_after=i("JARVIS_ROI_WIDEN_AFTER", 3),
             reset_after=i("JARVIS_ROI_RESET_AFTER", 8),
+            full_scan_every=i("JARVIS_ROI_FULL_SCAN_EVERY", 4),
+            deadband=f("JARVIS_ROI_DEADBAND", 0.25),
         )
+
+    def _inside_deadband(self, new) -> bool:
+        ox, oy, ow, oh = self.box
+        nx, ny, nw, nh = new
+        size = max(ow, oh, 1e-6)
+        shift = max(abs((nx + nw / 2.0) - (ox + ow / 2.0)),
+                    abs((ny + nh / 2.0) - (oy + oh / 2.0)))
+        grew = max(abs(nw - ow) / max(ow, 1e-6), abs(nh - oh) / max(oh, 1e-6))
+        return shift < self.deadband * size and grew < self.size_band
 
     def update(self, hand_box_norm) -> None:
         """A hand was detected (box in full-frame-normalized coords)."""
+        new = tuple(hand_box_norm)
         if self.box is None:
-            self.box = tuple(hand_box_norm)
-        else:
+            self.box = new
+        elif not self._inside_deadband(new):
             a = self.follow
-            self.box = tuple(o + a * (n - o) for o, n in zip(self.box, hand_box_norm))
+            self.box = tuple(o + a * (n - o) for o, n in zip(self.box, new))
         self.misses = 0
+        self._search_n = 0
 
     def miss(self) -> None:
         """No hand this frame; drop the anchor after enough consecutive misses."""
@@ -162,5 +196,9 @@ class RoiTracker:
             b = expand_box(self.box, self.expand * grow, self.min_frac)
             return to_px(b, frame_w, frame_h)
         if face_box_norm is not None:
+            self._search_n += 1
+            k = self.full_scan_every
+            if k and self._search_n % k == 0:
+                return None                  # periodic full-frame look
             return to_px(face_anchored_box(face_box_norm), frame_w, frame_h)
         return None

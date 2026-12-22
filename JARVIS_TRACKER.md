@@ -1844,6 +1844,47 @@ the working tree was clean.
     91/91, `test_cursor_overlay` 61, `test_perception_proc` 91/91,
     `test_camera_owner` 68/68 and `test_shm_frame` 35/35.
   - **UNPROVED LIVE.**
+- **fix(gesture): survive short dropouts and stabilize ROI crop.** This
+  covers "a hand over the face drops signs" and "gestures unreliable".
+  - **What was wrong.**
+    - `_on_lost` reset the committed pose, the 1 s start/stop hold timers
+      and the command history on a single missed frame.
+    - `face_anchored_box` measured `down` as 0.35 of the frame. Near the
+      camera the box top sat at the face centre. Across the room it sat at
+      the waist and left out the face.
+    - With a face in view and no hand tracked, the tracker never scanned
+      the full frame.
+    - The crop moved on every frame (EMA follow), so MediaPipe's VIDEO
+      tracker saw the hand jump around inside its input image.
+  - **The fix.**
+    - New `cfg.lost_grace_s = 0.25`. A shorter gap keeps the pose, the
+      timers and the command history. `hand_xy` still goes to None, the
+      relative-mode anchor still resets, and a drag still releases after
+      its own 0.2 s grace.
+    - `face_anchored_box` is now measured in face heights (`down=1.0`,
+      `scale=3.5`). The box top sits a quarter face above the forehead and
+      the box still reaches the chest.
+    - `RoiTracker.full_scan_every = 4` (env `JARVIS_ROI_FULL_SCAN_EVERY`):
+      every 4th search frame is the full frame.
+    - New deadband: the box holds unless the hand moves more than 0.25 of
+      its own size, or its size changes by more than 20% (env
+      `JARVIS_ROI_DEADBAND`).
+  - **Proof.** New `test_gesture_dropout.py`, 23/23. Against HEAD it scores
+    11/23.
+    - The index hold through a 2-frame blink was still not engaged at
+      1.23 s.
+    - The pose went to `none`.
+    - The mid and far search boxes left out the face (box top 0.500
+      against a point at 0.330).
+    - There were no full-frame looks in 16 frames.
+    - 4 small shifts each moved the crop.
+  - **Two existing harness tests updated.**
+    - `test_gesture_engine`: the pose test now expects the pose to survive
+      2 dropped frames and to clear after 10.
+    - `test_gesture_roi`: the geometry test uses the default `down`, now in
+      face heights, and its env-key list gained the 2 new knobs.
+  - **Affected harnesses: 14, all green.**
+  - **UNPROVED LIVE.**
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

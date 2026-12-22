@@ -593,7 +593,9 @@ def test_pose_attribute_tracks_committed_pose():
     assert sim.e.pose == "fist"
     sim.feed(PALM_BACK, 5)
     assert sim.e.pose == "back_palm"
-    sim.feed(None, 2)
+    sim.feed(None, 2)          # 2 dropped frames: inside lost_grace_s (2026-12-22)
+    assert sim.e.pose == "back_palm"
+    sim.feed(None, 10)         # a real loss (> 0.25 s) clears it
     assert sim.e.pose == "none"
 
 

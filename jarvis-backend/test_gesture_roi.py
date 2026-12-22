@@ -146,7 +146,7 @@ def test_remap_no_jump_across_crop_change():
 
 def test_face_anchored_below_and_inside():
     face = (0.4, 0.1, 0.2, 0.2)  # near top of frame
-    box = gr.face_anchored_box(face, down=0.35, scale=3.0)
+    box = gr.face_anchored_box(face)   # `down` is in face heights since 2026-12-22
     check(inside01(box), "face-anchored box stays inside the frame")
     face_cy = face[1] + face[3] / 2
     box_cy = box[1] + box[3] / 2
@@ -226,7 +226,8 @@ def test_from_env_defaults(monkeypatch_env):
 import os
 
 _ENV_KEYS = ("JARVIS_ROI_EXPAND", "JARVIS_ROI_MIN_FRAC", "JARVIS_ROI_FOLLOW",
-             "JARVIS_ROI_WIDEN_AFTER", "JARVIS_ROI_RESET_AFTER")
+             "JARVIS_ROI_WIDEN_AFTER", "JARVIS_ROI_RESET_AFTER",
+             "JARVIS_ROI_FULL_SCAN_EVERY", "JARVIS_ROI_DEADBAND")
 
 
 def _env_setter(mapping):

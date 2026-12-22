@@ -201,6 +201,10 @@ class GestureConfig:
     # mouse button stuck down), disengage after a longer gap.
     lost_drag_grace_s: float = 0.2
     lost_disengage_s: float = 2.0
+    # a dropout shorter than this keeps the committed pose, the start/stop hold
+    # timers and the command history (WP-4.8 step 7, 2026-12-22: one missed
+    # frame -- a hand crossing his face -- restarted the 1 s index hold).
+    lost_grace_s: float = 0.25
     # ---- G5.1 relative-trackpad mapping + acceleration + dwell -------------- #
     # "absolute" = G3 position->screen band (default until the live gate);
     # "relative" = trackpad: palm DELTA drives the cursor with an accel curve.
@@ -546,9 +550,21 @@ class GestureEngine:
 
     def _on_lost(self, t: float) -> list[tuple]:
         intents: list[tuple] = []
-        self._reset_commands()
-        self.hand_xy = None
+        self.hand_xy = None           # the daemon holds the reticle through a gap
         self.pinch_amount = 0.0
+        gap = None if self._last_seen_t is None else t - self._last_seen_t
+        if gap is not None and gap <= self.cfg.lost_grace_s:
+            # Brief dropout (detector miss, a hand crossing the face): keep the
+            # committed pose, the hold timers and the command history, so the
+            # hand comes back to the gesture it was making. Only the relative
+            # anchor goes (a hand that moved meanwhile must not jump the cursor),
+            # and a drag still releases on its own, shorter, safety grace.
+            self._reset_rel()
+            if self.engaged and self._dragging and gap > self.cfg.lost_drag_grace_s:
+                self._dragging = False
+                intents.append(("drag_end",))
+            return intents
+        self._reset_commands()
         self._start_t = None
         self._stop_t = None
         self.start_progress = 0.0
