@@ -1451,6 +1451,14 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
             memory.add_to_working_memory("user", user_text, user=active_user)
             memory.add_to_working_memory("assistant", "[Executed: look. Done.]", user=active_user)
             return _look_reply
+        # --- SCREEN: "fix this error" reads the screen, never asks him to paste it ---
+        # (see fast_path.screen_error_intent: desk run 2026-12-22, desk:536-544.)
+        if _fast_path.screen_error_intent(user_text):
+            print("[BRAIN] screen intent: forcing `read_screen` (no model asked).", flush=True)
+            memory.add_to_working_memory("user", user_text, user=active_user)
+            memory.add_to_working_memory("assistant", "[Executed: read_screen. Done.]",
+                                         user=active_user)
+            return json.dumps({"actions": [{"action_type": "read_screen", "target": "screen"}]})
 
     # --- LOCKDOWN CONFIGURATION ---
     security_state = "LOCKED. CHALLENGE MODE. REJECT ALL CONVERSATION." if is_locked else "CLEARED. Normal operations."
@@ -2354,6 +2362,22 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         memory.add_to_working_memory("user", user_text, user=active_user)
         memory.add_to_working_memory("assistant", "[Executed: look. Done.]", user=active_user)
         yield ("action", json.dumps({"actions": [{"action_type": "look", "target": user_text}]}))
+        yield ("final", "")
+        return
+
+    # ── 1c. so is "fix this error": the screen is read, the model is not asked ──
+    # (fast_path.screen_error_intent; desk run 2026-12-22, desk:536-544.) Not on a
+    # locked desk: that turn is process_command's lockdown to answer.
+    if fast_path.screen_error_intent(user_text) and not _security_locked_for(active_user):
+        if not persist:
+            yield ("final", "")
+            return
+        print("[BRAIN] screen intent: forcing `read_screen` (no model asked).", flush=True)
+        memory.add_to_working_memory("user", user_text, user=active_user)
+        memory.add_to_working_memory("assistant", "[Executed: read_screen. Done.]",
+                                     user=active_user)
+        yield ("action", json.dumps({"actions": [{"action_type": "read_screen",
+                                                  "target": "screen"}]}))
         yield ("final", "")
         return
 

@@ -198,6 +198,42 @@ def look_intent(user_text: str) -> bool:
     return bool(_LOOK_RE.search(text)) and not _LOOK_NEGATE_RE.search(text)
 
 
+# "fix this error" must READ THE SCREEN, never ask him to paste it. Desk run
+# 2026-12-22 (221437, desk:536-544): he said "yeah fix fix this error see on the
+# screen", the classifier picked CODER and the model asked him to share the error
+# text. Only his second, more insistent turn got a read_screen. The prompt carries
+# the active window's title, never its contents, so the model cannot know there
+# is an error to read. Like a look, this is decided here and no model is asked; like
+# a look it is not a `match()` rule, because the OCR text must reach synthesis.
+# Only DEICTIC wording counts ("this error", "on my screen"): "how do I fix a
+# KeyError in Python" is a coding question and stays with the model.
+_SCREEN_ERR_NOUN = (r"(?:errors?|exceptions?|tracebacks?|stack ?traces?|warnings?|"
+                    r"crash(?:es)?|bugs?|error messages?)")
+_SCREEN_ERR_RE = re.compile(
+    # "fix this error", "what is this exception", "check this traceback",
+    # "this python error", "these warnings"
+    r"\b(?:this|that|these|those) (?:\w+ )?" + _SCREEN_ERR_NOUN + r"\b|"
+    # "the error on my screen", "error in the terminal"
+    r"\b" + _SCREEN_ERR_NOUN + r" (?:on|in) (?:my|the|this) "
+    r"(?:screen|monitor|display|terminal|console|window)\b|"
+    # "check it on the screen", "see on the screen", "read what's on my screen"
+    r"\b(?:read|check|see|scan|look)\b(?: \w+){0,4} (?:on|at) (?:my|the) screen\b|"
+    r"\b(?:read|check|scan) (?:my|the) screen\b|"
+    r"\bwhat(?:'?s| is) on (?:my|the) screen\b")
+_SCREEN_ERR_NEGATE_RE = re.compile(
+    r"\b(?:don'?t|do not|never|ignore|stop|without|forget)\b")
+_SCREEN_ERR_MAX_CHARS = 100
+
+
+def screen_error_intent(user_text: str) -> bool:
+    """True when the utterance points at an error (or text) on his screen right now."""
+    text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or len(text) > _SCREEN_ERR_MAX_CHARS:
+        return False
+    return bool(_SCREEN_ERR_RE.search(text)) and not _SCREEN_ERR_NEGATE_RE.search(text)
+
+
 def match(user_text: str):
     """Return a fast-path directive dict, or None to defer to the brain."""
     if not user_text:

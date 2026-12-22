@@ -1689,6 +1689,43 @@ the working tree was clean.
       `test_live_gate_session2` 168
   - **UNPROVED LIVE.** The next run's `measure_latency` table should have a
     row of data for every stage.
+- **fix(screen): route deictic error queries straight to `read_screen`.**
+  WP-4.8 step 8, turn 1 (`F:536-544`): he said "yeah fix fix this error see
+  on the screen". The classifier picked CODER, and the model asked him to
+  share the error.
+  - **Why the model couldn't know.** The prompt carries only the active
+    window's title (`screen_context.prompt_line`), never its contents. The
+    "screen" pattern in `brain_mode` only picks a provider route; it never
+    reads anything.
+  - **The fix.** New `fast_path.screen_error_intent()`. Like `look_intent`,
+    it is decided with no model asked. It fires on:
+    - "this, that, these or those" before an error, exception, traceback,
+      stack trace, warning, crash or bug;
+    - an error noun followed by "on or in my screen, terminal or console";
+    - "read, check or see … on the screen";
+    - "what's on my screen".
+
+    A negation (don't, never, ignore, stop, forget) or a request longer than
+    100 characters does not count.
+  - **Where it runs.** Both `process_command` (right after the look block)
+    and `process_command_stream` (step 1c) emit
+    `{"action_type":"read_screen","target":"screen"}`. The existing dispatch
+    sends the OCR text through synthesis.
+    - A speculative pre-think ends as not speculable.
+    - A locked desk is left to the lockdown.
+  - **Guardrail.** "how do I fix a KeyError in Python", "what is a
+    traceback" and "put the weather on the screen" do not fire, along with
+    13 other negatives.
+  - **Proof.** New `test_screen_error_intent.py`, 59/59.
+    - Against HEAD it scores 34/59. Turn 1 was answered by the model, with 1
+      LLM call and 1 classifier call.
+    - Fixed, it takes 0 model calls.
+  - **Affected harnesses: 30, all green.** They include
+    `test_conversational_truthfulness` 151, `test_desk_fixes` 93/93,
+    `test_stream_turn` 52/52, `test_speculative` 63/63 and
+    `test_screen_context` 59/59.
+  - **UNPROVED LIVE.** On the next run, step 8's first "fix this error"
+    should log `[BRAIN] screen intent: forcing read_screen`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
