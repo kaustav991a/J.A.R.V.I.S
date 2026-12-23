@@ -35,6 +35,12 @@ from datetime import datetime  # noqa: E402
 from modules.config import BACKEND_DIR  # noqa: E402
 
 STAGES = ("wake_ms", "stt_ms", "first_token_ms", "first_sentence_ms", "first_audio_ms")
+# Reported with no target: they say where a stage's time went, they are not
+# judged. action_ms is endpoint -> an action decision; the rest are per-step
+# DURATIONS inside the turn (modules.turn_timing.STEPS). Records from before
+# 2026-12-23 carry no `path` ("untagged"); they were all streamed turns.
+STEPS = ("action_ms", "classify_intent_ms", "ollama_probe_ms", "main_llm_ttft_ms",
+         "process_command_ms", "tts_synth_ms")
 TARGETS_MS = {"wake_ms": 300.0, "stt_ms": 400.0, "first_token_ms": 900.0,
               "first_sentence_ms": 900.0, "first_audio_ms": 1250.0}
 _LAT_RE = re.compile(r"\[VOICE_LATENCY\]\s*(\{.*\})")
@@ -150,21 +156,35 @@ def collect(files, since=None):
     return out
 
 
+def _numbers(payloads, key):
+    return [float(p[key]) for p in payloads
+            if isinstance(p.get(key), (int, float)) and not isinstance(p.get(key), bool)]
+
+
 def aggregate(latency_payloads, interrupted_payloads=()):
     interrupted_payloads = list(interrupted_payloads)
     rows = []
     for st in STAGES:
-        vals = [float(p[st]) for p in latency_payloads
-                if isinstance(p.get(st), (int, float)) and not isinstance(p.get(st), bool)]
+        vals = _numbers(latency_payloads, st)
         rows.append({"stage": st, "count": len(vals), "p50": percentile(vals, 50),
                      "p95": percentile(vals, 95), "target": TARGETS_MS[st]})
+    steps = []
+    for st in STEPS:
+        vals = _numbers(latency_payloads, st)
+        steps.append({"step": st, "count": len(vals), "p50": percentile(vals, 50),
+                      "p95": percentile(vals, 95)})
+    paths: dict = {}
+    for p in latency_payloads:
+        k = str(p.get("path") or "untagged")
+        paths[k] = paths.get(k, 0) + 1
     reasons: dict = {}
     for p in interrupted_payloads:
         r = str(p.get("reason") or "unknown")
         reasons[r] = reasons.get(r, 0) + 1
     hits = sum(1 for p in latency_payloads if p.get("speculative_hit") is True)
     return {"stages": rows, "turns": len(latency_payloads), "speculative_hits": hits,
-            "interrupted": len(interrupted_payloads), "interrupt_reasons": reasons}
+            "interrupted": len(interrupted_payloads), "interrupt_reasons": reasons,
+            "steps": steps, "paths": paths}
 
 
 def verdict(agg) -> int:
@@ -191,6 +211,13 @@ def render(agg, malformed=0) -> str:
     lines.append(f"turns={agg['turns']} speculative_hits={agg['speculative_hits']} "
                  f"interrupted={agg['interrupted']} reasons={agg['interrupt_reasons']} "
                  f"malformed_skipped={malformed}")
+    timed = [r for r in agg.get("steps", ()) if r["count"]]
+    if timed:
+        lines.append(f"{'untargeted':<20}{'count':>6}{'p50 ms':>10}{'p95 ms':>10}")
+        for r in timed:
+            lines.append(f"{r['step']:<20}{r['count']:>6}{r['p50']:>10.0f}{r['p95']:>10.0f}")
+    if agg.get("paths"):
+        lines.append("paths=" + " ".join(f"{k}:{v}" for k, v in sorted(agg["paths"].items())))
     return "\n".join(lines)
 
 

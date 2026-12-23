@@ -1496,7 +1496,8 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
         else:
             visual_ctx = "Camera active. No objects or people currently detected."
     
-    classification = classify_intent(user_text)
+    with _turn_timing.step("classify_intent_ms"):
+        classification = classify_intent(user_text)
 
     # Brevity-mode safety net: the 8B classifier sometimes flags content-generation
     # or file-creation tasks as brevity_mode=True because they are phrased as commands.
@@ -2222,7 +2223,8 @@ def _stream_turn_messages(user_text: str, active_user: str, is_locked: bool):
     security_state = ("SYSTEM LOCKED. ONLY 'MOUSUMI' FACIAL OVERRIDE ACCEPTED."
                       if is_locked else "System normal. Full access.")
     persona_instructions = get_persona_instructions(active_user)
-    classification = classify_intent(user_text)
+    with _turn_timing.step("classify_intent_ms"):
+        classification = classify_intent(user_text)
     if classification.get("brevity_mode"):
         if any(kw in user_text.lower() for kw in _BREVITY_VETO_KEYWORDS) \
                 or _should_force_action_json(user_text):
@@ -2338,6 +2340,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         yield ("final", "")
         return
     if _fp is not None:
+        _turn_timing.note_path("fast_path")
         memory.add_to_working_memory("user", user_text, user=active_user)
         if _fp.get("action"):
             memory.add_to_working_memory(
@@ -2358,6 +2361,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         if not persist:
             yield ("final", "")
             return
+        _turn_timing.note_path("fast_path")
         print("[BRAIN] look intent: forcing the `look` action (no model asked).", flush=True)
         memory.add_to_working_memory("user", user_text, user=active_user)
         memory.add_to_working_memory("assistant", "[Executed: look. Done.]", user=active_user)
@@ -2372,6 +2376,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         if not persist:
             yield ("final", "")
             return
+        _turn_timing.note_path("fast_path")
         print("[BRAIN] screen intent: forcing `read_screen` (no model asked).", flush=True)
         memory.add_to_working_memory("user", user_text, user=active_user)
         memory.add_to_working_memory("assistant", "[Executed: read_screen. Done.]",
@@ -2432,7 +2437,9 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         if not persist:
             yield ("final", "")
             return
-        response = process_command(user_text, active_user)
+        _turn_timing.note_path("delegated")
+        with _turn_timing.step("process_command_ms"):
+            response = process_command(user_text, active_user)
         parsed = action_parser.parse(response)
         if parsed.is_action:
             yield ("action", response)
@@ -2446,6 +2453,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
 
     # ── 3. the streamed turn ────────────────────────────────────────────────
     messages, temperature, _det = _stream_turn_messages(user_text, active_user, is_locked)
+    _llm_ms = _turn_timing.stopwatch()   # main_llm_ttft_ms: this call -> first chunk
     completion = universal_llm_call(
         messages=messages,
         temperature=temperature,
@@ -2477,6 +2485,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
                 # WP-4.8: first_token_ms. A no-op unless main's voice producer
                 # registered a hook for this thread.
                 _turn_timing.mark_first_token()
+                _turn_timing.note_step("main_llm_ttft_ms", _llm_ms(), first_only=True)
                 # The user turn enters the buffer once the model has answered,
                 # so a stream that fails before any token leaves no trace and
                 # the caller's fallback to process_command is not a duplicate.

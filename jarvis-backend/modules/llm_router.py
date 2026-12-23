@@ -29,6 +29,7 @@ import time
 import threading
 import requests
 from modules import brain_mode as _brain_mode
+from modules import turn_timing as _turn_timing
 from modules.groq_key_manager import groq_model, run_with_key_rotation
 
 # --- Configuration (all env-overridable) ------------------------------------
@@ -354,6 +355,7 @@ def _local_state(model: str | None = None) -> str:
     now = time.monotonic()
     if _local_probe["model"] == target and now - _local_probe["at"] < LOCAL_PROBE_TTL:
         return _local_probe["state"]
+    _probe_ms = _turn_timing.stopwatch()   # a voice turn's ollama_probe_ms (cache hits cost 0)
     try:
         r = requests.get(OLLAMA_URL.replace("/api/chat", "/api/ps"), timeout=LOCAL_PROBE_TIMEOUT)
         r.raise_for_status()
@@ -362,6 +364,7 @@ def _local_state(model: str | None = None) -> str:
     except Exception as e:  # noqa: BLE001
         refused = any(s in type(e).__name__ for s in ("Connect", "Timeout"))
         state = "down" if refused else "unknown"
+    _turn_timing.note_step("ollama_probe_ms", _probe_ms())
     _local_probe.update(at=now, state=state, model=target)
     return state
 

@@ -849,10 +849,16 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
       "fallback" - the stream failed before the first sentence; use process_command
     """
     import time as _time
+    from modules import turn_timing as _tt_turn
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     cancel = speculation.cancel if speculation is not None else threading.Event()
     t0 = _time.monotonic()
+    # Per-step timings + the brain's lane for THIS turn. Opened before the
+    # producer starts, so asyncio.to_thread carries it into the brain thread
+    # and the speaker's synth tasks inherit it; the speculative stream (its own
+    # thread, started earlier) does not.
+    _turn_rec = _tt_turn.begin_turn()
     if endpoint_t is None:
         endpoint_t = t0   # no capture endpoint known: measure from the top of the turn
     # WP-4.8: every stage is ms from the endpoint decision (contracts.LatencyPayload);
@@ -894,10 +900,15 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
         _STREAM_TURN_TASKS.add(producer)
         producer.add_done_callback(_STREAM_TURN_TASKS.discard)
 
-    async def _publish_latency() -> None:
+    async def _publish_latency(path: str) -> None:
+        """One record per turn, on EVERY exit that ends it (spoken, action,
+        fallback). The brain's own lane (delegated / fast_path) wins over the
+        exit's name. Closes the turn's step record."""
+        _tt_turn.end_turn()
         try:
             from modules.contracts import Ev, JarvisEvent, LatencyPayload, Source
             from modules.event_bus import get_bus
+            steps = dict(_turn_rec.get("steps") or {})
             payload = LatencyPayload(
                 wake_ms=stamps.get("wake_ms"),
                 stt_ms=stamps.get("stt_ms"),
@@ -905,6 +916,9 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
                 first_sentence_ms=stamps.get("first_sentence_ms"),
                 first_audio_ms=stamps.get("first_audio_ms"),
                 speculative_hit=speculation is not None,
+                path=_turn_rec.get("path") or path,
+                action_ms=stamps.get("action_ms"),
+                **{k: steps.get(k) for k in _tt_turn.STEPS},
             ).model_dump(mode="json", exclude_none=True)
             print(f"[VOICE_LATENCY] {payload}", flush=True)
             get_bus().publish_threadsafe(JarvisEvent(
@@ -944,12 +958,15 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
         print(f"[VOICE] stream failed before the first sentence "
               f"({first_ev[1] if first_ev else 'no events'}) — falling back.", flush=True)
         await _drain_producer()
+        await _publish_latency("fallback")   # the one-shot reply that follows is not timed here
         return {"mode": "fallback"}
     if first_ev[0] == "action":
+        stamps.setdefault("action_ms", round((_time.monotonic() - endpoint_t) * 1000, 1))
         await _drain_producer()
         if speculation is not None:
             await asyncio.to_thread(commit_stream_turn, command_text,
                                     [first_ev], active_user_)
+        await _publish_latency("action")     # its reply is spoken by the dispatch, later
         return {"mode": "action", "raw": first_ev[1]}
 
     final_text: dict = {"text": None}
@@ -986,7 +1003,7 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
         await _drain_producer()
     if speculation is not None:
         await asyncio.to_thread(commit_stream_turn, command_text, seen, active_user_)
-    await _publish_latency()   # first_audio_ms stays None when nothing reached the speakers
+    await _publish_latency("stream")   # first_audio_ms stays None when nothing reached the speakers
     return {"mode": "spoken", "text": spoken or final_text["text"] or " ".join(shown)}
 
 

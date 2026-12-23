@@ -24,10 +24,29 @@ pinned by many callers. So they hand their stamps over here instead:
     stream loop fires it at the first non-empty chunk. A thread-local keeps the
     speculative stream (its own thread, no hook) from stamping a voice turn.
 
+Per-step timings and the turn's path (WP-4.8 run 214046). first_token p50 was
+4.05 s and nothing said where it went. A voice turn opens a record with
+`begin_turn()`, a ContextVar so it reaches both the brain stream thread
+(`asyncio.to_thread` copies the context) and the speaker's synth tasks, but
+not the speculative stream, which runs in its own thread, or anything spoken
+before the turn began. Inside the turn:
+
+  classify_intent_ms   time in brain.classify_intent (summed if it runs twice)
+  ollama_probe_ms      time in the router's GET /api/ps probe (summed)
+  main_llm_ttft_ms     main streamed model call -> its first non-empty chunk
+                       (includes any probe that call made)
+  process_command_ms   a delegated turn: process_command run whole
+  tts_synth_ms         the first clip's synthesis
+  path                 "fast_path" / "delegated" when the brain took that lane
+
+`end_turn()` closes it. A write with no open turn is dropped.
+
 Stdlib only; never raises into a caller.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import threading
 import time
 from typing import Callable, Optional
@@ -36,6 +55,11 @@ _lock = threading.Lock()
 _capture: dict = {}            # {"endpoint_t": float, "transcript_t": float}
 _wake: dict = {}               # {"ms": float, "t": float}
 _hook = threading.local()
+_turn: contextvars.ContextVar = contextvars.ContextVar("jarvis_voice_turn", default=None)
+
+#: The per-step durations a voice turn's latency record carries.
+STEPS = ("classify_intent_ms", "ollama_probe_ms", "main_llm_ttft_ms",
+         "process_command_ms", "tts_synth_ms")
 
 
 # ── capture (recorder -> main) ──────────────────────────────────────────────
@@ -107,3 +131,65 @@ def mark_first_token() -> None:
         fn()
     except Exception:  # noqa: BLE001 - telemetry never breaks a turn
         pass
+
+
+# ── per-step timings + path (one voice turn, every thread/task it reaches) ──
+def begin_turn() -> dict:
+    """Open this turn's record in the current context and return it."""
+    rec: dict = {"steps": {}, "path": None}
+    _turn.set(rec)
+    return rec
+
+
+def end_turn() -> None:
+    """Close the record: later writes in this context are dropped."""
+    _turn.set(None)
+
+
+def note_step(name: str, ms: float, *, first_only: bool = False) -> None:
+    rec = _turn.get()
+    if rec is None:
+        return
+    try:
+        steps = rec["steps"]
+        ms = round(float(ms), 1)
+        if name in steps:
+            if not first_only:
+                steps[name] = round(steps[name] + ms, 1)
+        else:
+            steps[name] = ms
+    except Exception:  # noqa: BLE001 - telemetry never breaks a turn
+        pass
+
+
+@contextlib.contextmanager
+def step(name: str, *, first_only: bool = False):
+    """Time the block into this turn's `name` step (only when it completes)."""
+    t0 = time.perf_counter()
+    yield
+    note_step(name, (time.perf_counter() - t0) * 1000.0, first_only=first_only)
+
+
+async def timed(aw, name: str, *, first_only: bool = True):
+    """Await `aw` and record how long it took (only when it succeeds)."""
+    t0 = time.perf_counter()
+    out = await aw
+    note_step(name, (time.perf_counter() - t0) * 1000.0, first_only=first_only)
+    return out
+
+
+def stopwatch() -> Callable[[], float]:
+    """Start a clock; the returned callable gives the ms since."""
+    t0 = time.perf_counter()
+    return lambda: (time.perf_counter() - t0) * 1000.0
+
+
+def note_path(path: str) -> None:
+    """The lane the brain took; the first note wins."""
+    rec = _turn.get()
+    if rec is not None and rec.get("path") is None:
+        rec["path"] = str(path)
+
+
+def turn_open() -> bool:
+    return _turn.get() is not None

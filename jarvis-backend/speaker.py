@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator, Optional
 
 from modules import reasoning_guard, speech_sanitizer
+from modules import turn_timing as _turn_timing
 from modules.contracts import Ev, JarvisEvent, Priority, Source, SpeechPayload, LevelPayload
 
 # ==========================================
@@ -807,9 +808,16 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
     slots = asyncio.Semaphore(2)          # the one playing + one prefetched
     q: asyncio.Queue = asyncio.Queue()
     synth_tasks: list = []
+    first_synth = [True]
 
     def spawn(item: _Item):
-        t = asyncio.ensure_future(_synth_clip(item.text, item.pitch, item.rate))
+        aw = _synth_clip(item.text, item.pitch, item.rate)
+        if first_synth[0]:
+            # A voice turn's tts_synth_ms: the first clip's synthesis. A no-op
+            # outside a turn (turn_timing drops it).
+            first_synth[0] = False
+            aw = _turn_timing.timed(aw, "tts_synth_ms")
+        t = asyncio.ensure_future(aw)
         synth_tasks.append(t)
         return t
 

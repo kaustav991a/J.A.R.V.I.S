@@ -155,13 +155,26 @@ class SpeechPayload(BaseModel):
 
 
 class LatencyPayload(BaseModel):
-    """All values in ms from the endpoint decision; None = stage not reached."""
+    """The stages are ms from the endpoint decision; None = stage not reached.
+
+    WP-4.8 run 214046: action and delegated turns published nothing, and nothing
+    said where first_token's 4.05 s went. `path` names the lane (stream / action
+    / delegated / fast_path / fallback); `action_ms` is endpoint -> the action
+    decision; the *_ms steps below are DURATIONS inside the turn (see
+    modules.turn_timing), not stamps from the endpoint."""
     wake_ms: Optional[float] = None
     stt_ms: Optional[float] = None
     first_token_ms: Optional[float] = None
     first_sentence_ms: Optional[float] = None
     first_audio_ms: Optional[float] = None
     speculative_hit: bool = False
+    path: Optional[str] = None
+    action_ms: Optional[float] = None
+    classify_intent_ms: Optional[float] = None
+    ollama_probe_ms: Optional[float] = None
+    main_llm_ttft_ms: Optional[float] = None
+    process_command_ms: Optional[float] = None
+    tts_synth_ms: Optional[float] = None
 
 
 class GesturePose(str, Enum):

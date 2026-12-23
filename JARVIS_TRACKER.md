@@ -2346,6 +2346,75 @@ the working tree was clean.
     - The startup `pointer mapping=` line appears.
     - A resting hand on the desktop holds the cursor as still as the HUD.
     - Every drop or denial leaves a line.
+- **feat(latency): latency records for action and delegated turns, with a
+  per-step breakdown.** Run 214046 measured `first_token_ms` p50 4.05 s and
+  1.81 s from first sentence to audio. The log said nothing about where
+  either went.
+  - **What was wrong.**
+    - `_stream_voice_turn` published `[VOICE_LATENCY]` only at the end of a
+      spoken turn.
+    - Its two early returns published nothing: an action reply, and a stream
+      that failed before its first sentence. So every action turn, and every
+      turn delegated to `process_command` that came back as an action, was
+      missing from `measure_latency`.
+    - Nothing timed the steps between endpoint and first token, or the first
+      clip's synthesis.
+  - **The fix.**
+    - Every exit publishes exactly one record with a `path`: `stream`,
+      `action`, `fallback`, or the brain's own lane, `delegated` /
+      `fast_path`, which wins.
+    - Action records carry `action_ms` (endpoint to the action decision) and
+      no `first_audio_ms`, because the dispatch speaks later and is not
+      timed here.
+    - `modules/turn_timing` opens a per-turn record (`begin_turn` /
+      `end_turn`, a ContextVar). It reaches the brain thread through
+      `asyncio.to_thread` and the speaker's synth tasks. It does not reach
+      the speculative stream's thread or speech outside the turn.
+    - The steps are DURATIONS, not stamps:
+      - `classify_intent_ms`: summed over the two voice-path call sites
+        (`process_command`, `_stream_turn_messages`). `process_stream`
+        serves only `streaming_daemon` and is left alone, because
+        `test_conversational_truthfulness` lifts it into a bare namespace.
+      - `ollama_probe_ms`: the router's real `/api/ps` probe only, never a
+        TTL cache hit.
+      - `main_llm_ttft_ms`: model call to first chunk, including any probe
+        that call made.
+      - `process_command_ms`: a delegated turn run whole.
+      - `tts_synth_ms`: the first clip.
+    - `LatencyPayload` gains `path`, `action_ms` and those five fields.
+    - `measure_latency` reports turns by path ("untagged" = records written
+      before this) and an untargeted steps table. The five judged stages and
+      their verdict are unchanged.
+    - **Not covered.** A speculative hit's steps (that brain ran in its own
+      thread) and the speech of an action's results.
+  - **Proof.** New `test_latency_paths.py`, 60/60.
+    - The turn record: sum / first-only / first lane wins. It reaches
+      to_thread and tasks but not a plain thread, and nothing is written
+      after `end_turn`.
+    - The lifted `_stream_voice_turn`: action / delegated (action and
+      spoken) / stream / fallback each publish one tagged record with their
+      steps, and turns don't share steps.
+    - The real producers: the brain notes classify/ttft/lane, the router
+      probe is timed once with `requests.get` stubbed, and the real
+      `speaker.speak_stream` times the first clip only.
+    - `measure_latency` parses old and new records from both log formats
+      with 0 malformed. Steps never change the verdict.
+    - Against HEAD it scores 16/51.
+  - **Affected harnesses, all green before the full run:**
+    `test_turn_latency_stages` 45/45, `test_stream_turn` 52/52,
+    `test_speculative` 63/63, `test_latency_soak` 45/45,
+    `test_voice_session` 69/69, `test_speech_engine` 124/124,
+    `test_capture_threshold` 27/27.
+  - **Full suite after B1-B3:** `175/175 harnesses green | 6877 checks
+    passed, 0 failed | 360.1s`.
+    - The first full run was 174/175. `test_conversational_truthfulness`
+      lifts `process_stream` into a bare namespace, and timing that site
+      raised `NameError: _turn_timing`.
+    - That site is not on the voice path, so it was reverted rather than
+      widening the harness. The harness is back to 151/0.
+  - **UNPROVED LIVE.** On the next run, `measure_latency` should show
+    `paths=` with action turns in it, and the steps table should split the
+    4.05 s.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
