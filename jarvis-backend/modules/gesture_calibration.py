@@ -161,14 +161,27 @@ def from_config(cfg, mirror: bool | None = None, source=None,
     out = {k: getattr(cfg, k) for k in SCHEMA
            if k not in _MIRROR_KEYS and hasattr(cfg, k)}
     if mirror is not None and source is not None:
-        prior_cal = existing if existing is not None else load()
-        per = dict(prior_cal.get("mirror_by_source") or {})
-        per[source_key(source)] = bool(mirror)
-        out["mirror_by_source"] = per
-        if "mirror" in prior_cal:            # keep the network streams' legacy flag
-            out["mirror"] = bool(prior_cal["mirror"])
-    elif mirror is not None:
+        return with_mirror(out, mirror, source, existing)
+    if mirror is not None:
         out["mirror"] = bool(mirror)
+    return out
+
+
+def with_mirror(fields: dict, mirror: bool, source,
+                existing: dict | None = None) -> dict:
+    """`fields` plus `mirror` stored for THIS camera in mirror_by_source,
+    merged into the entries already saved (`existing`, default: the file).
+
+    `save()` rewrites the whole file, so a writer that only knows its own
+    camera must carry the others over, and the network streams' legacy global
+    flag with them. Never writes the global flag itself."""
+    out = {k: v for k, v in fields.items() if k not in _MIRROR_KEYS}
+    prior_cal = existing if existing is not None else load()
+    per = dict(prior_cal.get("mirror_by_source") or {})
+    per[source_key(source)] = bool(mirror)
+    out["mirror_by_source"] = per
+    if "mirror" in prior_cal:            # keep the network streams' legacy flag
+        out["mirror"] = bool(prior_cal["mirror"])
     return out
 
 

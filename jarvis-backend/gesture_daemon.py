@@ -79,6 +79,21 @@ def _envf(name: str, default: float) -> float:
     except (TypeError, ValueError):
         return default
 
+
+def roi_face_box(face_box, frame_w: float, mirror: bool):
+    """The face gate's box, in the pixels of the frame the hand ROI crops.
+
+    The gate reads the UNMIRRORED frame, as the login scan, ambient vision and
+    enrol_face do: SFace is not mirror-invariant, so all four must see one
+    orientation (WP-4.8 run 214046). The hands read the mirrored frame, so with
+    the mirror on the box's x is reflected: x' = W - x - w. None stays None."""
+    if face_box is None:
+        return None
+    x, y, w, h = (float(v) for v in face_box)
+    if mirror:
+        x = float(frame_w) - x - w
+    return (x, y, w, h)
+
 # Live state mirror for GET /api/gesture/state (single-writer: daemon thread).
 gesture_state: dict = {
     "enabled": True,        # gesture control switch (voice-toggleable)
@@ -893,11 +908,14 @@ class GestureDaemon:
                 # Webcam MJPEG endpoint won't serve three readers). Published
                 # PRE-mirror: that is the orientation those two consumers saw
                 # from their own captures, so sharing changes contention only,
-                # never what they recognise. face_gate below keeps using the
-                # mirrored frame, as enroll_face does.
+                # never what they recognise. face_gate below reads that same
+                # unmirrored frame (WP-4.8 run 214046): SFace is not mirror-
+                # invariant, and a flipped probe against the unflipped enrolment
+                # dropped the owner while he sat there.
                 frame_bus.publish(frame, source=str(fs.source))
                 if self.frame_sink is not None:
                     self.frame_sink(frame)
+                unmirrored = frame
                 if mirror:
                     frame = cv2.flip(frame, 1)
                 now = time.perf_counter()
@@ -907,7 +925,7 @@ class GestureDaemon:
                 face_every = 0.5 if self._locked else (1.5 if engine.engaged else 1.0)
                 if now - self._last_face_t >= face_every and gate._ensure():
                     self._last_face_t = now
-                    res = gate.check(frame)
+                    res = gate.check(unmirrored)
                     # F-25: `check()` hands back the PREVIOUS verdict on a fault,
                     # so the only way to know this one is about now is that the
                     # gate's completed-pass counter moved.
@@ -1016,8 +1034,9 @@ class GestureDaemon:
                 crop = None
                 if roi_enabled:
                     face_box_norm = None
-                    if res.face_box is not None:
-                        bx, by, bw, bh = res.face_box
+                    roi_box = roi_face_box(res.face_box, fw_px, mirror)
+                    if roi_box is not None:
+                        bx, by, bw, bh = roi_box
                         face_box_norm = (bx / fw_px, by / fh_px, bw / fw_px, bh / fh_px)
                     crop = roi.next_crop(fw_px, fh_px, face_box_norm)
 

@@ -178,8 +178,13 @@ def main() -> int:  # pragma: no cover  (camera loop — live-gated, not harness
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     src = (args[0] if args else os.getenv("JARVIS_CAM", "0")).strip()
     cam = int(src) if src.isdigit() else src
-    mirror = gesture_calibration.load().get(
-        "mirror", os.getenv("JARVIS_CAM_MIRROR", "1") == "1")
+    # ONE resolver with the daemon (env > this camera's entry > default ON).
+    # The old read took the file's stale global flag before the env var, so the
+    # wizard could calibrate in the opposite orientation to the one the daemon
+    # runs in (WP-4.8 run 214046).
+    mirror, mirror_from = gesture_calibration.resolve_mirror(cam)
+    print(f"mirror={'on' if mirror else 'off'} for camera "
+          f"{gesture_calibration.source_key(cam)} (from {mirror_from})")
 
     try:
         fs = FrameSource(cam, 640, 480,
@@ -236,9 +241,12 @@ def main() -> int:  # pragma: no cover  (camera loop — live-gated, not harness
                 elif name == "reach":
                     reach_samples.append(palm_centroid(lm))
                     if len(reach_samples) >= REACH_FRAMES_NEEDED:
-                        result = derive_calibration(
-                            palm_samples, pinch_samples, reach_samples,
-                            relative=relative, mirror=mirror)
+                        # the flag is stored for THIS camera, never as the
+                        # global one a different camera would then inherit
+                        result = gesture_calibration.with_mirror(
+                            derive_calibration(palm_samples, pinch_samples,
+                                               reach_samples, relative=relative),
+                            mirror, cam)
                         stage += 1
 
             done = stages[stage] == "done"

@@ -237,13 +237,17 @@ def main() -> int:
         return 1
     print(f"camera: {fs.source}")
 
-    # Mirror MUST resolve exactly like gesture_daemon (calibration JSON first,
-    # env as the default) — SFace is not mirror-invariant, so enrolling from
-    # flipped frames while the gate reads unflipped ones weakens every match.
+    # SFace is not mirror-invariant, so every reader of a face must see ONE
+    # orientation: the UNMIRRORED camera frame. The login scan, ambient vision
+    # and the gesture daemon's gate all read it unflipped, so the embeddings are
+    # taken from the unflipped frame whatever the mirror setting says. The mirror
+    # only flips the preview a person watches (WP-4.8 run 214046: enrolment
+    # followed a stale global "mirror": false while the gate read flipped frames,
+    # and the owner stopped matching).
     from modules import gesture_calibration
-    mirror = gesture_calibration.load().get(
-        "mirror", os.getenv("JARVIS_CAM_MIRROR", "1") == "1")
-    print(f"mirror={mirror} (matches gesture_daemon's resolution)")
+    mirror, mirror_from = gesture_calibration.resolve_mirror(fs.source)
+    print(f"preview mirror={'on' if mirror else 'off'} (from {mirror_from}); "
+          f"embeddings always come from the unmirrored frame")
     feats, seq, last_t = [], 0, 0.0
     print(f"enrolling {owner}: follow the on-screen prompt; move your head between "
           f"samples. ESC aborts, S saves early (>= 3).")
@@ -252,8 +256,6 @@ def main() -> int:
             seq, frame = fs.read_new(seq, timeout=2.0)
             if frame is None:
                 continue
-            if mirror:
-                frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
             face = largest_face(det, frame)
             now = time.monotonic()
@@ -279,17 +281,24 @@ def main() -> int:
                         print(f"  sample {len(feats)}/{SAMPLES}  ({prompt})")
                 else:
                     hint = "good — hold"
-                x, y, bw, bh = (int(v) for v in face[:4])
-                box_color = (0, 255, 204) if hint in ("CAPTURED", "good — hold") else (0, 165, 255)
-                cv2.rectangle(frame, (x, y), (x + bw, y + bh), box_color, 2)
 
-            cv2.putText(frame, f"ENROLL {owner}   {len(feats)}/{SAMPLES}", (10, 26),
+            # Everything above read `frame`, unmirrored. The overlay goes on a
+            # separate preview, so nothing drawn can reach an embedding either.
+            preview = cv2.flip(frame, 1) if mirror else frame.copy()
+            if face is not None:
+                x, y, bw, bh = (int(v) for v in face[:4])
+                if mirror:
+                    x = w - x - bw
+                box_color = (0, 255, 204) if hint in ("CAPTURED", "good — hold") else (0, 165, 255)
+                cv2.rectangle(preview, (x, y), (x + bw, y + bh), box_color, 2)
+
+            cv2.putText(preview, f"ENROLL {owner}   {len(feats)}/{SAMPLES}", (10, 26),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 204), 2)
-            cv2.putText(frame, f"POSE: {prompt}", (10, 54),
+            cv2.putText(preview, f"POSE: {prompt}", (10, 54),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-            cv2.putText(frame, hint, (10, h - 18),
+            cv2.putText(preview, hint, (10, h - 18),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, box_color, 2)
-            cv2.imshow("JARVIS enroll", frame)
+            cv2.imshow("JARVIS enroll", preview)
             k = cv2.waitKey(1) & 0xFF
             if k == 27:                       # ESC
                 print("aborted")

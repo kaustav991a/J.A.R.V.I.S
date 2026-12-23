@@ -2023,6 +2023,56 @@ the working tree was clean.
   - **Also seen:** the mic input was lost and restored twice (`D:136-139`,
     `D:169-171`).
   - **WP-4.8 stays open.** Steps 4, 6, 7 (OS target), 8, 9 and 10 are owed.
+- **fix(gesture): face gate reads the unmirrored frame.** This fixes the
+  denials at 214046 `D:293-302`, and `cacbf3a` caused them.
+  - **What was wrong.**
+    - SFace is not mirror-invariant.
+    - `cacbf3a` turned the mirror on for webcam 0 (`D:162`), and the gesture
+      daemon ran `gate.check` on the mirrored frame.
+    - But the 2026-12-21 enrolment is unflipped. `enroll_face.py` read the
+      stale global `"mirror": false` from `models/gesture_calibration.json`.
+    - So the probe and the gallery disagreed. His face missed, the 3.5 s
+      owner grace (`OWNER_GRACE_S`) ran out, and the daemon dropped his hand.
+    - The login scan and ambient vision read unflipped frames, so they never
+      saw it.
+  - **The fix: one orientation for every face reader.**
+    - `gesture_daemon` keeps `unmirrored = frame` before the flip and calls
+      `gate.check(unmirrored)`. The new `roi_face_box()` reflects the box
+      it returns (x' = W - x - w) for the mirrored hand ROI.
+    - `enroll_face` detects and embeds on the unmirrored frame whatever the
+      mirror says. The mirror flips only the preview, and the box overlay
+      is reflected onto it. It also resolves the mirror with
+      `resolve_mirror()`.
+    - `calibrate_gesture` resolves the mirror with `resolve_mirror(cam)`. It
+      stores the flag for its own camera through the new
+      `gesture_calibration.with_mirror()`. That carries over the other
+      cameras' entries and the legacy global flag, because `save()` rewrites
+      the whole file. `from_config` now uses the same helper.
+    - No re-enrolment is needed. The 2026-12-21 gallery is unflipped, which
+      is what every reader now sees.
+  - **Proof.** New `test_face_unmirrored.py`, 28/28.
+    - It checks the `_session` AST: `unmirrored` is bound before the flip
+      and is what `gate.check` receives.
+    - A pixel-exact check shows the reflected box crops the mirror image of
+      the raw face.
+    - It drives the real `enroll_face.main()` with a fake camera and fake
+      models, with no `.env` load and no disk write.
+    - It checks `calibrate_gesture`'s source and `with_mirror`'s merge.
+    - Against HEAD it scores 6/22: "every SFace crop came from the
+      UNMIRRORED frame (0/24)".
+  - **Affected harnesses, all green:**
+    - `test_gesture_mirror` 22/22, `test_gesture_calibration` 48,
+      `test_calibrate_gesture` 14/14, `test_enroll_face` 40,
+      `test_gesture_camera` 61, `test_gesture_roi` 29.
+    - `test_gesture_engine` 91/91, `test_gesture_click` 12/12,
+      `test_gesture_reticle` 10/10, `test_gesture_dropout` 23/23,
+      `test_perception_proc` 91/91, `test_live_gate_session4` 100.
+    - `test_lockdown_exits` 84/84, `test_camera_owner` 68/68,
+      `test_review_batch5` 72, `test_cursor_overlay` 61,
+      `test_ambient_camera` 15, `test_single_source` 27,
+      `test_shm_frame` 35/35.
+  - **UNPROVED LIVE.** The next run should show no "stranger alert
+    SUPPRESSED" lines while he gestures.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
