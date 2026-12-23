@@ -2073,6 +2073,51 @@ the working tree was clean.
       `test_shm_frame` 35/35.
   - **UNPROVED LIVE.** The next run should show no "stranger alert
     SUPPRESSED" lines while he gestures.
+- **fix(ambient): faceless person is not a stranger; unify presence grace.**
+  This fixes the false intruder raise at 214046 `D:209`, the phone alert at
+  `D:348`, and the "stepped away" line at `D:527`.
+  - **What was wrong.**
+    - `ambient_vision` labelled every YOLO person box with no matched face
+      "Unknown Person". A head turned to the monitor counted as a stranger,
+      and two such reads raised `intruder_detected`.
+    - `background_monitor`'s 180 s F-19 grace was stamped by the ambient
+      camera alone. At `D:348` the alert reached his phone while he was saying
+      wake words (`D:337`, `D:367`) and the gesture camera was watching him.
+    - Its absence path acted on ambient's "no person for 30 s" alone, so
+      "stepped away" played a second before "jarvis stop" (`D:527-534`).
+  - **The fix.**
+    - Ambient: only a face that was found and scored below the SFace
+      threshold is "Unknown Person". A body with no detectable face is
+      labelled `FACE_NOT_VISIBLE`. It restarts the 30 s absence clock but
+      neither raises nor clears the intruder flag, so a real stranger who
+      turns away stays flagged. The HUD still gets `identity: None` for it.
+    - Monitor: each cycle reads the gesture daemon's owner verdict
+      (`presence_probe.at_desk()`, fresh within 10 s, pushed every face
+      check). A sighting refreshes the 180 s grace.
+    - Monitor: a `THINKING` voice state in the owner's session (an utterance
+      was captured) also refreshes it. `LISTENING`/`THINKING` count as voice
+      activity.
+    - Monitor: an absence locks only after no person, no owner sighting and
+      no voice activity for 30 s (`JARVIS_ABSENCE_QUIET_S`).
+  - **Proof.** New `test_presence_grace.py`, 18/18.
+    - Ambient is driven through `_tick()` with fake detector and identifier.
+      36 s of a faceless body never sets the flag. A below-threshold face
+      still sets it on the second read. A flagged stranger who turns away
+      stays flagged.
+    - The monitor is driven through `_check_cycle()`. A gesture sighting or
+      an owner voice turn holds the intruder alarm. Another user's turn does
+      not. With nothing vouching, the alarm and the phone alert still fire.
+    - No "stepped away" while he talks or the gesture camera sees him. It
+      still locks after 30 quiet seconds.
+    - Against HEAD it scores 8/16: "no intruder flag from a faceless body
+      ([False, True, True, True, True, True])".
+  - **Affected harnesses, all green:** `test_ambient_presence` 62/62,
+    `test_proactive_rules` 134/134, `test_lockdown_exits` 84/84,
+    `test_camera_owner` 68/68, `test_review_batch5` 72,
+    `test_live_gate_session4` 100, `test_ambient_camera` 15,
+    `test_conversational_truthfulness` 151, `test_partner_messaging` 36/36.
+  - **UNPROVED LIVE.** The next run should show no intruder raise or phone
+    alert while he sits at the desk looking at the screen.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

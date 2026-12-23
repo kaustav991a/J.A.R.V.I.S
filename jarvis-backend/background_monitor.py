@@ -47,6 +47,19 @@ def _default_top_process(kind: str):
         return None
 
 
+def _default_owner_at_desk() -> bool:
+    """The gesture daemon's fresh owner verdict. False when it is not running."""
+    try:
+        from modules import presence_probe
+        return bool(presence_probe.at_desk())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: Voice states that mean he is talking to it right now.
+_VOICE_ACTIVE = frozenset({VoiceState.LISTENING, VoiceState.THINKING})
+
+
 def _default_queue_results(owner=OWNER_NAME):
     """Finished, not-yet-reported worker tasks. Blocking sqlite."""
     from modules import task_queue
@@ -66,7 +79,8 @@ class ProactiveAgent:
     """
     def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None,
                  *, owner=OWNER_NAME, clock=time.monotonic, settings_fn=None,
-                 queue_results_fn=None, top_process_fn=None, rng=None):
+                 queue_results_fn=None, top_process_fn=None, rng=None,
+                 owner_at_desk_fn=None):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
         self.is_system_online_callback = is_system_online_callback
@@ -135,6 +149,23 @@ class ProactiveAgent:
         self.known_person_grace_s = float(
             os.getenv("JARVIS_KNOWN_PERSON_GRACE_S", "180"))
 
+        # ── One presence grace, fed by every sensor that can see him ──────────
+        #
+        # WP-4.8 run 214046: the ambient camera alone stamped the grace above,
+        # so 180 s without IT recognising him raised a lockdown and a phone
+        # alert (D:348) while he was saying wake words (D:337, D:367) and the
+        # gesture camera was looking at him. Ambient's 30 s "no person" also
+        # announced "stepped away" (D:527) a second before he said "jarvis stop".
+        #
+        # Now the gesture daemon's owner verdict (presence_probe.at_desk) and a
+        # voice turn (THINKING: an utterance was captured) refresh that grace,
+        # and an absence is only acted on once there has been no person, no
+        # owner sighting AND no voice activity for `absence_quiet_s`.
+        self._owner_at_desk_fn = owner_at_desk_fn or _default_owner_at_desk
+        self._last_owner_sighting_t = 0.0
+        self._last_voice_t = 0.0
+        self.absence_quiet_s = float(os.getenv("JARVIS_ABSENCE_QUIET_S", "30"))
+
     _KNOWN_PEOPLE = ("KAUSTAV", "MOUSUMI", "KINSHUK")
 
     def _identity_is_trustworthy_as_unknown(self, now: float) -> bool:
@@ -199,7 +230,34 @@ class ProactiveAgent:
         try:
             self._tracked_state = VoiceState(evt.payload.get("state"))
         except ValueError:
-            pass
+            return
+        self._note_voice(self._tracked_state, evt.payload.get("user"), time.time())
+
+    def _note_voice(self, state, user, now: float) -> None:
+        """Voice activity holds off an absence; a captured utterance from the
+        owner's session (THINKING) also refreshes the F-19 grace."""
+        if state not in _VOICE_ACTIVE:
+            return
+        self._last_voice_t = now
+        if state == VoiceState.THINKING and (not user or str(user).upper() == self.owner):
+            self._last_known_person_t = now
+            self._unknown_streak = 0
+
+    def _note_owner_signals(self, now: float) -> None:
+        """Poll the gesture camera's owner verdict once per cycle."""
+        try:
+            seen = bool(self._owner_at_desk_fn())
+        except Exception:  # noqa: BLE001
+            seen = False
+        if seen:
+            self._last_owner_sighting_t = now
+            self._last_known_person_t = now
+            self._unknown_streak = 0
+
+    def _owner_quiet_for(self, now: float, secs: float) -> bool:
+        """No owner sighting and no voice activity for `secs`."""
+        return (now - self._last_owner_sighting_t) > secs and \
+            (now - self._last_voice_t) > secs
 
     def _publish(self, evt) -> bool:
         if self._bus is None:
@@ -375,6 +433,7 @@ class ProactiveAgent:
 
         now = time.time()
         hour = datetime.datetime.now().hour
+        self._note_owner_signals(now)
 
         # ==========================================
         # 1. INTRUDER DETECTION (Phase 8) — SECURITY FIRST
@@ -515,7 +574,10 @@ class ProactiveAgent:
         # 5. USER ABSENCE DETECTION (Phase 8)
         # ==========================================
         if shared_optical_cache.get("camera_active"):
-            user_absent = shared_optical_cache.get("user_absent", False)
+            # Ambient's "no person for 30 s" is one sensor. He is not absent
+            # while the gesture camera still sees him or he is still talking.
+            user_absent = (shared_optical_cache.get("user_absent", False)
+                           and self._owner_quiet_for(now, self.absence_quiet_s))
             last_known = shared_optical_cache.get("last_known_user")
             
             if not hasattr(self, "absence_notified"):

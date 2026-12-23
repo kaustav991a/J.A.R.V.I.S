@@ -90,6 +90,10 @@ MAX_CACHE_AGE_S = 20.0
 #: Consecutive failed ticks before the daemon declares itself dead.
 MAX_PASS_FAILURES = 5
 
+#: A person box with no detectable face. Present, but no evidence of who: it
+#: never counts toward the intruder flag (WP-4.8 run 214046).
+FACE_NOT_VISIBLE = "Face Not Visible"
+
 
 def vision_is_fresh(max_age: float = MAX_CACHE_AGE_S) -> bool:
     """Is the optical cache CURRENT, rather than merely populated?
@@ -367,6 +371,7 @@ class AmbientVisionDaemon(SensorDaemon):
                 person_dets.append(det)
 
         detected_people = set()
+        faceless_people = 0
         best_score = 0.0
         if self._identities_exist():
             faces = self._identify(frame) or []
@@ -389,12 +394,25 @@ class AmbientVisionDaemon(SensorDaemon):
                 if prev is None or (name is not None and (prev[0] is None or score > prev[1])):
                     assigned[id(host)] = (name, score)
             for det in person_dets:
-                name, score = assigned.get(id(det), (None, 0.0))
+                got = assigned.get(id(det))
+                if got is None:
+                    # A body with no detectable face: head turned to the
+                    # monitor, looking down at the keyboard, a face YuNet missed.
+                    # That is no evidence about WHO it is, so it is neither a
+                    # stranger nor a known person, only someone present. It used
+                    # to be "Unknown Person", and two such reads raised the
+                    # intruder flag on the owner at his own desk (WP-4.8 run
+                    # 214046, D:209 and D:348).
+                    det["identity"] = FACE_NOT_VISIBLE
+                    faceless_people += 1
+                    continue
+                name, score = got
                 if name:
                     det["identity"] = name
                     detected_people.add(name)
                     best_score = max(best_score, float(score))
                 else:
+                    # a face was found and scored below the SFace threshold
                     det["identity"] = "Unknown Person"
                     detected_people.add("Unknown Person")
 
@@ -405,11 +423,15 @@ class AmbientVisionDaemon(SensorDaemon):
         was_intruder = bool(cur.get("intruder_detected"))
         wall = self._wall()
 
-        if detected_people:
+        if detected_people or faceless_people:
+            # Someone is here, recognised or not, so the 30 s absence clock
+            # below restarts. (Only a KNOWN face clears an absence already
+            # declared; that is unchanged.)
             cur["last_person_seen_time"] = wall
             self.no_person_streak = 0
             self.interval = self.base_interval
 
+        if detected_people:
             known_people = [p for p in detected_people if p != "Unknown Person"]
             unknown_people = [p for p in detected_people if p == "Unknown Person"]
 
@@ -426,6 +448,12 @@ class AmbientVisionDaemon(SensorDaemon):
             else:
                 self.intruder_streak = 0
                 cur["intruder_detected"] = False
+        elif faceless_people:
+            # Only faces that could not be seen: no evidence either way, so the
+            # intruder streak and flag are left exactly as they were. A real
+            # stranger who turns away stays flagged; the owner looking at his
+            # screen is never counted.
+            pass
         else:
             self.no_person_streak += 1
 
@@ -482,7 +510,8 @@ class AmbientVisionDaemon(SensorDaemon):
             out.append(Detection(
                 label=d["label"], box=(round(x, 4), round(y, 4), round(w, 4), round(h, 4)),
                 conf=max(0.0, min(1.0, d["conf"])),
-                identity=None if ident in (None, "Unknown Person") else ident))
+                identity=None if ident in (None, "Unknown Person", FACE_NOT_VISIBLE)
+                else ident))
         self._emit(Ev.VISION_DETECTIONS, VisionDetectionsPayload(
             detections=out, frame_w=int(fw), frame_h=int(fh), camera=self.camera_url))
 
