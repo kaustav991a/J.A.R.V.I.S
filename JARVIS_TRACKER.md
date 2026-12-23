@@ -2217,6 +2217,66 @@ the working tree was clean.
     35/35, `test_gesture_calibration` 48.
   - **UNPROVED LIVE.** A long two-finger scroll while he looks at his hand
     should run to the end, with `owner check HELD` in the log.
+- **fix(voice): capture threshold, TIMEOUT diagnostics, and a cached "Yes,
+  sir?".** This is WP-4.8 run 214046 item 4.
+  - **What was wrong.**
+    - `recorder.py` returned "TIMEOUT" with no line, on both the hub path and
+      the legacy path, so a missed command left no trace.
+    - The onset threshold was computed once per capture from
+      `hub.noise_floor()`. `AudioHub` tracked that floor on every frame up to
+      3x itself, so his own "Yes, sir?" ramping up through the speaker
+      dragged it up. The harness measures 0.0020 -> 0.0185, which puts the
+      next onset threshold at 0.052, above his normal voice.
+    - Once speech began, a frame counted as silence unless it beat that same
+      onset threshold. Soft trailing words, and the quiet restart after a 2 s
+      mid-sentence pause, ran the 2.5 s pause clock and cut him off.
+    - "Yes, sir?" was synthesised by the cloud voice on every wake, and
+      capture only opens after it plays.
+  - **The fix.**
+    - Every TIMEOUT prints `[EARS] TIMEOUT (hub|legacy): ... onset_thr=
+      floor= floor_at_open= peak= peak/thr=`. `capture_utterance(diag=)`
+      fills the values.
+    - `AudioHub(is_speaking=...)` freezes the floor while JARVIS speaks and
+      for 0.5 s after. `main.py` passes `speaker.is_system_speaking`.
+    - Before speech, the onset threshold follows the live floor frame by
+      frame.
+    - From onset, silence means under `end_threshold`: 6 dB below onset
+      (`END_HYST_DB`), but never within 3 dB of the floor (`END_MIN_DB`). A
+      hum just above the floor still ends the capture. The F-33 pause and
+      limit values are unchanged.
+    - `speaker.CACHED_PHRASES` ("Yes, sir?", "Yes, Madam?") are synthesised
+      once at boot (`prewarm_phrases`, a lifespan task) and replayed from
+      memory. The cache is keyed on the text. An offline-voice stand-in is
+      never cached.
+    - **Residual.** Capture still opens after the ack has played (about
+      0.6 s from memory). Speech over the ack itself is not kept, because
+      that audio carries the ack's echo.
+  - **Proof.** New `test_capture_threshold.py`, 27/27.
+    - The TIMEOUT diag and line, plus pins on both branches.
+    - A real `AudioHub` fed the floor, then an echo ramp, then the tail.
+    - The onset threshold tracks a settling floor.
+    - Speech, a 2 s pause and a soft restart make one capture. 3 s of soft
+      trailing words are kept. A hum still ends the capture.
+    - The real `speaker.speak_text` with a 1 s fake cloud synth: the second
+      ack makes no synthesis call and is ready in 0.35 s.
+    - Against HEAD it scores 2/19: "'Yes, sir?' through the speaker leaves
+      the floor alone (0.0020 -> 0.0185)" and "one capture ... (ok,
+      3.80 s)".
+  - **Affected harnesses, all green:** `test_capture` 48/48,
+    `test_audio_hub` 45/45, `test_speech_engine` 124/124,
+    `test_speaker_errors` 5, `test_turn_latency_stages` 45/45,
+    `test_speculative` 63/63, `test_stall_monitor` 20/20, `test_barge_in`
+    93/93, `test_voice_session` 69/69, `test_wake_kws` 42/42,
+    `test_proactive_return` 29/29, `test_proactive_rules` 134/134,
+    `test_answer_provenance` 50/50, `test_live_gate_session4` 100,
+    `test_single_source` 27, `test_log_encoding` 11,
+    `test_live_gate_session2` 168, `test_voice_loop_owner` 66/66,
+    `test_loop_hygiene` 28/28, `test_desk_fixes` 93/93.
+  - **UNPROVED LIVE.** Things to check on the next run:
+    - "Yes, sir?" followed at once by a command lands in one capture.
+    - `wake acknowledgements cached: 2/2` appears at boot.
+    - Every miss has an `[EARS] TIMEOUT` line.
+    - A Step-4 sentence with a 2 s pause arrives whole.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

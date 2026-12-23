@@ -1471,7 +1471,9 @@ async def lifespan(app: FastAPI):
 
             def _hub_factory():
                 from modules.audio_hub import AudioHub
-                return AudioHub()
+                # WP-4.8 run 214046: his own voice must not raise the floor
+                # the next capture's onset threshold is computed from.
+                return AudioHub(is_speaking=lambda: speaker.is_system_speaking)
 
             _audio_stack = await _vs.start_audio_stack(
                 hub_factory=_hub_factory, kws=_wake_kws, recorder=_recorder,
@@ -1493,6 +1495,10 @@ async def lifespan(app: FastAPI):
         except Exception as e:  # noqa: BLE001
             _VOICE_SESSION = None
             print(f"[VOICE] voice session failed to start, socket-owned loop stays: {e}", flush=True)
+        # WP-4.8 run 214046: "Yes, sir?" plays from memory, so capture opens
+        # without waiting on a cloud synthesis after every wake.
+        if not speaker.USE_LOCAL_TTS and not speaker.USE_LEGACY_PIPELINE:
+            _spawn_lifespan_task(speaker.prewarm_phrases(), "tts_prewarm")
 
     # --- WP-3.5: active screen context. Knows which window is in focus; keeps one
     #     in-memory JPEG only while he is talking. Off with JARVIS_SCREEN_CONTEXT=0.

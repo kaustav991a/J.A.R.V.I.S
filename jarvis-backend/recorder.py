@@ -107,6 +107,14 @@ HUB_FRAME_S = 0.02
 PREROLL_S = 0.3
 ONSET_FRAMES = 3
 ONSET_DB = 9.0
+# Hysteresis, WP-4.8 run 214046: speech STARTS above the onset threshold, but
+# once he is talking a frame only counts as silence below a lower one. Soft
+# trailing words and the quiet restart after a 2 s mid-sentence pause sat
+# between the two and were counted as silence, so the 2.5 s pause clock ran
+# through them and cut him off. "Still speaking" = END_HYST_DB under the onset
+# threshold, but never closer than END_MIN_DB to the noise floor.
+END_HYST_DB = 6.0
+END_MIN_DB = 3.0
 _hub_override = None
 
 
@@ -169,21 +177,43 @@ def _frame_rms(frame) -> float:
     return float(np.sqrt(np.mean(x * x))) / 32768.0
 
 
+def onset_threshold(floor: float, energy_floor: float) -> float:
+    """RMS a frame must exceed for speech to START."""
+    return max(float(floor) * (10.0 ** (ONSET_DB / 20.0)), energy_floor)
+
+
+def end_threshold(onset_thr: float, floor: float) -> float:
+    """RMS under which a frame counts as silence once speech has started."""
+    return max(onset_thr * (10.0 ** (-END_HYST_DB / 20.0)),
+               float(floor) * (10.0 ** (END_MIN_DB / 20.0)))
+
+
 def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeout_s: float,
                       provisional_s: float, energy_floor: float = 0.0, stt=None,
                       on_partial=None, on_provisional=None, tap_name: str = "capture",
-                      idle_timeout_s: float = 3.0):
+                      idle_timeout_s: float = 3.0, diag: dict | None = None):
     """Read hub frames until the utterance ends. Returns `(AudioData|None, reason)`.
 
     reason: "ok" (ended on pause_s of silence), "limit" (phrase limit), "timeout"
     (no speech began within start_timeout_s), "dead" (hub stopped delivering frames).
     Time is measured in frames (20 ms each), so it is exact and testable.
+
+    Before speech the onset threshold follows the hub's live noise floor frame by
+    frame (it used to be fixed once, from whatever the floor was when "Yes, sir?"
+    ended). From onset on, the floor is frozen and the lower end threshold
+    applies. `diag`, when given, is filled with what the capture saw: thresholds,
+    floor and the loudest pre-speech frame, so a TIMEOUT can say why.
     """
     import queue as _q
     from collections import deque
     import numpy as np
 
-    thr = max(hub.noise_floor() * (10.0 ** (ONSET_DB / 20.0)), energy_floor)
+    floor = hub.noise_floor()
+    thr = onset_threshold(floor, energy_floor)
+    end_thr = end_threshold(thr, floor)
+    peak = 0.0
+    if diag is not None:
+        diag.update(floor_start=floor, onset_thr=thr)
     roll = deque(maxlen=int(round(PREROLL_S / HUB_FRAME_S)) + ONSET_FRAMES)
     fsz = int(HUB_RATE * HUB_FRAME_S)
     q = hub.tap(tap_name)
@@ -220,12 +250,18 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                 reason = "dead"
                 break
             n += 1
-            loud = _frame_rms(fr) > thr
+            rms = _frame_rms(fr)
             if not started:
+                # the room as it is now, not as it was when capture opened
+                floor = hub.noise_floor()
+                thr = onset_threshold(floor, energy_floor)
+                peak = max(peak, rms)
+                loud = rms > thr
                 roll.append(fr)
                 run = run + 1 if loud else 0
                 if run >= ONSET_FRAMES:
                     started = True
+                    end_thr = end_threshold(thr, floor)   # frozen for the utterance
                     frames = list(roll)
                     speech_n = ONSET_FRAMES
                     if stt is not None:
@@ -248,7 +284,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                         on_partial(r["partial"])
                 except Exception:  # noqa: BLE001
                     pass
-            if loud:
+            if rms > end_thr:
                 silent = 0
                 provisional_fired = False
             else:
@@ -265,6 +301,10 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
             if speech_n * HUB_FRAME_S >= phrase_limit_s:
                 reason = "limit"
                 break
+        if diag is not None:
+            diag.update(floor=floor, onset_thr=thr, end_thr=end_thr, peak=peak,
+                        frames=n, waited_s=round(n * HUB_FRAME_S, 2), reason=reason,
+                        started=started)
         if not started:
             return None, reason
         pcm = np.concatenate([np.asarray(f, dtype=np.int16) for f in frames]).tobytes()
@@ -287,6 +327,21 @@ def _publish_partial(text: str, provisional: bool) -> None:
         pass
 
 
+def timeout_line(diag: dict, path: str = "hub") -> str:
+    """One line saying why a capture heard nothing (WP-4.8 run 214046: the
+    TIMEOUT branch returned without a word, so a missed command left no trace)."""
+    def f(key):
+        v = diag.get(key)
+        return f"{v:.4f}" if isinstance(v, (int, float)) else "n/a"
+    peak, thr = diag.get("peak"), diag.get("onset_thr")
+    ratio = (f"{peak / thr:.2f}" if isinstance(peak, (int, float))
+             and isinstance(thr, (int, float)) and thr > 0 else "n/a")
+    return (f"[EARS] TIMEOUT ({path}): no speech began in {diag.get('waited_s', 'n/a')} s "
+            f"- reason={diag.get('reason', 'timeout')} onset_thr={f('onset_thr')} "
+            f"floor={f('floor')} floor_at_open={f('floor_start')} peak={f('peak')} "
+            f"peak/thr={ratio}")
+
+
 def _listen_hub(hub, status_callback=None):
     from modules.config import get_settings
     st = get_settings()
@@ -307,6 +362,7 @@ def _listen_hub(hub, status_callback=None):
     except Exception:
         pass
 
+    diag: dict = {}
     audio, reason = capture_utterance(
         hub,
         pause_s=st.jarvis_stt_pause_s,
@@ -316,8 +372,10 @@ def _listen_hub(hub, status_callback=None):
         energy_floor=ENERGY_FLOOR / 32768.0,
         stt=stt,
         on_partial=lambda t: _publish_partial(t, False),
-        on_provisional=lambda t: _publish_partial(t, True) if t else None)
+        on_provisional=lambda t: _publish_partial(t, True) if t else None,
+        diag=diag)
     if audio is None:
+        print(timeout_line(diag, "hub"), flush=True)
         if reason == "dead":
             print("[EARS WARNING] Audio hub stopped delivering frames.")
             time.sleep(2)
@@ -445,7 +503,11 @@ def _listen_legacy(status_callback=None):
                 return text
                 
             except sr.WaitTimeoutError:
-                # Replaced print statement with silent timeout
+                # Never silent (WP-4.8 run 214046). The legacy recogniser keeps
+                # no peak, so the line carries its threshold only.
+                print(timeout_line({"waited_s": START_TIMEOUT_S, "reason": "timeout",
+                                    "onset_thr": recognizer.energy_threshold / 32768.0},
+                                   "legacy"), flush=True)
                 return "TIMEOUT"
             except sr.UnknownValueError:
                 # Was silent. Live-gate F-35: the owner answered a governance

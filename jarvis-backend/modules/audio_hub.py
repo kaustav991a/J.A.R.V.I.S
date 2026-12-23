@@ -47,8 +47,20 @@ class AudioHub:
                  publish: Optional[Callable[[Any], None]] = None,
                  device: Optional[Any] = None,
                  backoff_initial_s: float = 1.0, backoff_max_s: float = 30.0,
-                 stale_after_s: float = 1.5, publish_levels: bool = True) -> None:
+                 stale_after_s: float = 1.5, publish_levels: bool = True,
+                 is_speaking: Optional[Callable[[], bool]] = None,
+                 speech_hold_s: float = 0.5,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._factory = stream_factory or _default_factory
+        # WP-4.8 run 214046: the floor tracked every frame up to 3x itself, so
+        # his own voice through the speaker ("Yes, sir?" ramping up) dragged it
+        # up, the next capture's onset threshold went with it, and the owner's
+        # command fell under it: a silent TIMEOUT. While he speaks (and for
+        # `speech_hold_s` after, the room's tail) the floor is frozen.
+        self._is_speaking = is_speaking
+        self._speech_hold_s = float(speech_hold_s)
+        self._clock = clock
+        self._floor_frozen_until = 0.0
         self._publish = publish or _default_publish
         self._device_override = device
         self._backoff_initial = backoff_initial_s
@@ -124,6 +136,8 @@ class AudioHub:
         rms = float(np.sqrt(np.mean(np.square(frame.astype(np.float32))))) / 32768.0
         if not self._floor_init:
             self._floor, self._floor_init = rms, True
+        elif self.floor_frozen():
+            pass                                       # his own voice is not the room
         elif rms <= max(self._floor * 3.0, 1e-4):     # non-speech frame: track the floor
             self._floor += 0.05 * (rms - self._floor)
         self._last_frame_t = time.monotonic()
@@ -187,6 +201,22 @@ class AudioHub:
 
     def noise_floor(self) -> float:
         return self._floor
+
+    def set_speaking_probe(self, fn: Optional[Callable[[], bool]]) -> None:
+        """Install the "is JARVIS speaking right now" probe (None removes it)."""
+        self._is_speaking = fn
+
+    def floor_frozen(self) -> bool:
+        """True while JARVIS speaks and for `speech_hold_s` after: no floor updates."""
+        now = self._clock()
+        probe = self._is_speaking
+        if probe is not None:
+            try:
+                if probe():
+                    self._floor_frozen_until = now + self._speech_hold_s
+            except Exception:  # noqa: BLE001 -- a probe fault must not stop the floor
+                pass
+        return now < self._floor_frozen_until
 
     def health(self) -> dict[str, Any]:
         return {"state": self._state, "frames": self._frames, "noise_floor": round(self._floor, 6),

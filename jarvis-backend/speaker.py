@@ -661,7 +661,50 @@ def _note_cloud_voice_ok() -> None:
         print("[SPEAKER] ✅ Cloud voice is answering again.", flush=True)
 
 
+# ── Wake acknowledgement, from memory ──────────────────────────────────────
+# WP-4.8 run 214046: "Yes, sir?" was synthesised by the cloud voice on EVERY
+# wake, and capture only opens once it has played, so whatever he said in the
+# synthesis wait was lost. These fixed lines are synthesised once (at boot, by
+# `prewarm_phrases`) and replayed from memory afterwards. Only a CLOUD clip is
+# kept: an offline-voice stand-in made during an outage is not frozen in.
+CACHED_PHRASES = ("Yes, sir?", "Yes, Madam?")
+_PHRASE_CACHE: dict = {}
+
+
+def phrase_cached(text: str) -> bool:
+    """True when `text` would play from memory. Keyed on the text alone: the
+    acknowledgement keeps the prosody it was cached with whatever the mood."""
+    return text in _PHRASE_CACHE
+
+
+async def prewarm_phrases(phrases=CACHED_PHRASES) -> int:
+    """Synthesise the wake acknowledgements once. Returns how many are cached.
+    Never raises: a failed prewarm only means the first wake waits as before."""
+    pitch, rate = _emotion_baseline()
+    n = 0
+    for text in phrases:
+        try:
+            await _synth_clip(text, pitch, rate)
+        except Exception as e:  # noqa: BLE001
+            _slog.warn("phrase prewarm failed", text=text, err=f"{type(e).__name__}: {e}")
+        if text in _PHRASE_CACHE:
+            n += 1
+    print(f"[SPEAKER] wake acknowledgements cached: {n}/{len(phrases)}", flush=True)
+    return n
+
+
 async def _synth_clip(text: str, pitch: str, rate: str) -> _Clip:
+    if text in CACHED_PHRASES:
+        hit = _PHRASE_CACHE.get(text)
+        if hit is not None:
+            return hit
+    clip = await _synth_clip_uncached(text, pitch, rate)
+    if text in CACHED_PHRASES and clip.fmt == "mp3":
+        _PHRASE_CACHE[text] = clip
+    return clip
+
+
+async def _synth_clip_uncached(text: str, pitch: str, rate: str) -> _Clip:
     fmt = "mp3"
     try:
         audio = await _synth_mp3(text, pitch, rate)
