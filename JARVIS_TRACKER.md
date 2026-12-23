@@ -1926,6 +1926,103 @@ the working tree was clean.
     clean.
   - **UNPROVED LIVE.** Step 7 is owed a re-run on webcam 0, and the HUD's
     click path is owed a run in Electron.
+- **WP-4.8 live run 214046 (2026-12-23, 21:40 to 22:21, 40 min).** This was
+  the first run after `2eb085b`. The log is
+  `jarvis-backend/logs/desk-20261223-214046.log`, cited as `D:`. `D:` numbers
+  are `grep -n` lines; PowerShell's `Get-Content` counts 3 more after `D:199`,
+  because that line holds a carriage-return progress bar. Kaustav's live notes
+  and his HUD screenshot from 22:09:51 are included and marked as his.
+  - **PROVED PASS LIVE:**
+    - **Stability.**
+      - 0 watchdog restarts: `watchdog.log:804` shows start #1 only.
+      - 0 crash tracebacks.
+      - Clean authenticated shutdown (`D:984-1000`,
+        `watchdog.log:805-807`).
+      - `D:22-74` is a stall-monitor dump, not a crash. It reads
+        `Timeout (0:00:25)!` and was taken while boot imported
+        pyautogui/mouseinfo. Boot carried on, and the server was ready at
+        53.9 s (`D:108`).
+    - **`680eff0`.** Three visible rotations, one line each: `D:263`,
+      `D:438`, `D:491`. Keys 0, 1 and 2 each hit a 429. There was no silent
+      SDK sleep.
+    - **Latency against 221437.** `first_sentence_ms` went from 20253 to 4700
+      and `first_audio_ms` from 22007 to 6508.
+      - **Caveat:** this is n=1, set against 221437's p50.
+      - The measured turn (`D:404`) hit no 429. The rotations were on the
+        calendar turns, and those left no latency record.
+      - So the drop is real for that turn, but this data does not tie it to
+        `680eff0`.
+    - **`53bd877`.** All five stages were filled on one turn (`D:421`,
+      `D:423`). `tools/measure_latency.py --since 2026-12-23T21:40:00` exited
+      1:
+
+      | Stage | Value | Target | Verdict |
+      |---|---|---|---|
+      | `wake_ms` | 0 ms | 300 ms | OK |
+      | `stt_ms` | 635 ms | 400 ms | **MISS** |
+      | `first_token_ms` | 4682 ms | 900 ms | **MISS** |
+      | `first_sentence_ms` | 4700 ms | 900 ms | **MISS** |
+      | `first_audio_ms` | 6508 ms | 1250 ms | **MISS** |
+
+      - `turns=1`, `speculative_hits=0`, `interrupted=2` (voice 2).
+    - **`cacbf3a`, the startup line only.** `D:162` reads `mirror=on for
+      camera local:0 (from default (local webcam))`.
+      - The same-day read-only diagnosis found a side effect. The gesture
+        face gate now checks MIRRORED frames (`gesture_daemon.py:898-910`).
+      - But `enroll_face.py:244-245` still resolves mirror from the legacy
+        global `"mirror": false` (`models/gesture_calibration.json:8`). So
+        the 2026-12-21 enrolment is unflipped.
+      - A fix is owed.
+    - **`d666c78` and `2eb085b`: PARTIAL PASS, on Kaustav's report only.** In
+      the browser HUD tab the pointer was smooth and a left click registered.
+      No pointer or click line in the log can cross-check it.
+  - **LIVE DEFECTS AND GAPS:**
+    1. **False stranger and intruder alarms against the owner.**
+       - Face match at `D:184` (21:44:46).
+       - Ambient's raw intruder flag was up 13 s after a known sighting
+         (`D:209`).
+       - Gesture control was denied five times, each logged as "stranger
+         alert SUPPRESSED" (`D:293-302`).
+       - About 21:49 a confirmed intruder alert locked the display and alerted
+         his phone (`D:348`, `background_monitor.py:418`). He was saying wake
+         words at the time (`D:337`, `D:367`).
+       - A false "stepped away" came at `D:527`, and he barged it at `D:531`.
+    2. **Step 10 unlocked in silence.**
+       - His screenshot at 22:09:51 shows "Welcome back, sir. I've been
+         keeping the systems secure in your absence. Unlocking the interface
+         now." on the HUD.
+       - The log has no `[JARVIS]` line for it, so there was no TTS.
+       - The bottom-left still read `STATUS: SECURITY_LOCKED`.
+       - He was away from `D:579` (about 21:57) to `D:811` (about 22:11).
+    3. **OS gestures outside the HUD tab (his report).** The pointer is still
+       shaky, and a two-finger scroll stops partway.
+    4. **Unanswered turns and the Step 4 split.**
+       - Many `[EARS] Listening...` cycles ended with no `Processing
+         speech...` (for example `D:275-305`, `D:320-344`, `D:367-399`).
+       - He reports that his sentence with a 2 s pause came out as separate
+         turns: `D:404` and `D:430`, then `D:478` and `D:503-505`. The last
+         one ended in "Speech not understood".
+    5. **Latency and calendar.**
+       - `first_token` minus `stt` is 4.05 s. `first_audio` minus
+         `first_sentence` is 1.81 s. `stt` itself is 635 ms.
+       - The action turns (`D:248`, `D:430`, `D:478`) left no
+         `[VOICE_LATENCY]` line.
+       - The first calendar call failed with
+         `[SSL: WRONG_VERSION_NUMBER]` (`D:260-261`), and the error was
+         spoken (`D:265`).
+       - A later call with target `'tomorrow'` (`D:489`) answered "clear
+         today" (`D:492`).
+       - The model also asked for an action that does not exist,
+         `calendar_query`, and was refused (`D:439-445`).
+    6. **Not exercised:**
+       - Step 6, the open-palm interrupt. Both interrupts were voice.
+       - Step 8 and `9fb2c5d`.
+       - Step 9 and `fa57725`.
+       - The Mousumi bridge, for `3f20099`, `5d3ce35` and `76cd2de`. Mousumi
+         appears only in the identities line (`D:118`).
+  - **Also seen:** the mic input was lost and restored twice (`D:136-139`,
+    `D:169-171`).
+  - **WP-4.8 stays open.** Steps 4, 6, 7 (OS target), 8, 9 and 10 are owed.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
