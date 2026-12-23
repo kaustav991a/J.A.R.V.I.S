@@ -94,6 +94,50 @@ def roi_face_box(face_box, frame_w: float, mirror: bool):
         x = float(frame_w) - x - w
     return (x, y, w, h)
 
+
+class OwnerHold:
+    """The owner check HOLDS mid-gesture while the hand is tracked continuously.
+
+    Kaustav's decision, 2026-12-23, knowing it trades some security for
+    smoother control. In WP-4.8 run 214046 SFace lost his face whenever he
+    looked down at his hand. The 3.5 s `OWNER_GRACE_S` ran out, and the gate
+    dropped his hand partway through a two-finger scroll.
+
+    The hold arms only on a frame where the raw owner verdict is good, the
+    hand is in view and the engine is engaged. After that, the hands keep the
+    owner verdict for as long as all of these stay true:
+      * the hand stays tracked, with no gap longer than `gap_s` (the engine's
+        own `lost_grace_s`: a dropout it treats as the same gesture);
+      * the engine stays engaged;
+      * no stranger is CONFIRMED at the desk.
+    Any break disarms it, and only a fresh owner sighting re-arms it. It never
+    applies to unlocking the soft lock (the daemon passes it only to the
+    hands). `JARVIS_GESTURE_OWNER_HOLD=0` turns it off.
+    """
+
+    def __init__(self, gap_s: float, enabled: bool = True):
+        self.gap_s = float(gap_s)
+        self.enabled = bool(enabled)
+        self._armed = False
+        self._last_hand_t = None
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    def update(self, *, owner_ok: bool, hand: bool, engaged: bool,
+               stranger: bool, now: float) -> bool:
+        """The owner verdict the hands use on this frame."""
+        last = self._last_hand_t
+        broken = last is None or (now - last) > self.gap_s
+        if hand:
+            self._last_hand_t = now
+        if not self.enabled or stranger or not engaged or broken:
+            self._armed = False
+        if self.enabled and owner_ok and hand and engaged and not stranger:
+            self._armed = True
+        return bool(owner_ok) or self._armed
+
 # Live state mirror for GET /api/gesture/state (single-writer: daemon thread).
 gesture_state: dict = {
     "enabled": True,        # gesture control switch (voice-toggleable)
@@ -876,6 +920,10 @@ class GestureDaemon:
                   flush=True)
             roi_enabled = os.getenv("JARVIS_GESTURE_ROI", "1") == "1"  # G5.4 distance ROI
             roi = gesture_roi.RoiTracker.from_env()
+            # Kaustav's call: the owner check holds while the hand is tracked.
+            hold = OwnerHold(engine.cfg.lost_grace_s,
+                             enabled=os.getenv("JARVIS_GESTURE_OWNER_HOLD", "1") == "1")
+            holding = False
         except BaseException:
             # Release and re-raise: the retry shell still sees the real fault, but
             # it no longer inherits a camera nobody owns.
@@ -1063,10 +1111,22 @@ class GestureDaemon:
 
                 intents = engine.process(pts, now, handedness)
 
+                # The hands' owner verdict: the raw one, held while the hand
+                # that an owner sighting armed stays tracked (see OwnerHold).
+                hands_owner_ok = hold.update(
+                    owner_ok=owner_ok, hand=pts is not None, engaged=engine.engaged,
+                    stranger=bool(gesture_state.get("stranger")), now=now)
+                if (hands_owner_ok and not owner_ok) != holding:
+                    holding = not holding
+                    print("[GESTURE] owner check "
+                          + ("HELD: face out of grace, hand tracked since the last "
+                             "owner sighting" if holding else "hold ended"),
+                          flush=True)
+
                 # owner gate -> publish (WP-3.3) -> pointer; see _handle_intents
                 intents, denied = self._handle_intents(
                     engine, pointer, stranger, frame, pts, intents,
-                    owner_ok, handedness, now)
+                    hands_owner_ok, handedness, now)
                 action = next((_ACTION_LABEL[i[0]] for i in intents
                                if i[0] in _ACTION_LABEL), None)
                 if action:

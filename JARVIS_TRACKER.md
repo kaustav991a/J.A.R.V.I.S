@@ -2175,6 +2175,48 @@ the working tree was clean.
   - **UNPROVED LIVE.** Barge a proactive line, leave, and come back: the
     greeting should be spoken, the HUD should leave SECURITY_LOCKED, and
     the log should carry the `[ORCH] decision` lines.
+- **feat(gesture): owner check holds mid-gesture while the hand is
+  tracked.** This is **Kaustav's decision, 2026-12-23**: "should the owner
+  check hold mid-gesture while the hand is tracked continuously? It trades
+  security for smoother control. == yes".
+  - **Why.** At 214046 SFace lost his face whenever he looked down at his
+    hand. The 3.5 s `OWNER_GRACE_S` ran out mid-gesture, `_handle_intents`
+    denied, and the two-finger scroll stopped partway.
+  - **What it does.** The new `OwnerHold` in `gesture_daemon` arms on a frame
+    where the raw owner verdict is good, the hand is in view and the engine is
+    engaged. The hands keep the owner verdict while all of these stay true:
+    - the hand stays tracked, with no gap over the engine's own
+      `lost_grace_s` (0.25 s);
+    - the engine stays engaged;
+    - no stranger is confirmed.
+  - Any break disarms the hold, and only a fresh owner sighting re-arms it.
+  - Unlocking the soft lock still needs the raw verdict.
+  - `[GESTURE] owner check HELD` / `hold ended` is logged on each
+    transition.
+  - `JARVIS_GESTURE_OWNER_HOLD=0` restores the strict gate.
+  - **The security cost, accepted by him.** Once armed, a hand that never
+    leaves the frame keeps control without a face check. Only a confirmed
+    stranger, a lost hand or a disengage ends it.
+  - **Proof.** New `test_gesture_owner_hold.py`, 20/20.
+    - Unit cases: control is kept through 10 s on one sighting. A 0.2 s
+      dropout keeps it. A 0.5 s loss, a confirmed stranger or a disengage
+      breaks it until the next sighting. It never arms without an owner,
+      and the switch-off is strict.
+    - An AST pin shows `_session` feeds `hold.update` after
+      `engine.process(pts)` and gives `hands_owner_ok` to `_handle_intents`
+      only. The locked branch still tests raw `owner_ok`.
+    - Against HEAD it scores 2/14.
+  - **Affected harnesses, all green:** `test_face_unmirrored` 28/28,
+    `test_gesture_mirror` 22/22, `test_gesture_engine` 91/91,
+    `test_gesture_click` 12/12, `test_gesture_reticle` 10/10,
+    `test_gesture_dropout` 23/23, `test_gesture_roi` 29,
+    `test_gesture_camera` 61, `test_perception_proc` 91/91,
+    `test_live_gate_session4` 100, `test_lockdown_exits` 84/84,
+    `test_camera_owner` 68/68, `test_review_batch5` 72,
+    `test_cursor_overlay` 61, `test_single_source` 27, `test_shm_frame`
+    35/35, `test_gesture_calibration` 48.
+  - **UNPROVED LIVE.** A long two-finger scroll while he looks at his hand
+    should run to the end, with `owner check HELD` in the log.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
