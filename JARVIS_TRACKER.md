@@ -2415,6 +2415,92 @@ the working tree was clean.
   - **UNPROVED LIVE.** On the next run, `measure_latency` should show
     `paths=` with action turns in it, and the steps table should split the
     4.05 s.
+- **WP-4.8 live run 000541 (2026-12-24, 00:05 to 00:42, 37 min).** This was
+  the first run after `0b4942c`, so Batch A (`06e26bf`, `9224c2c`, `09a2ac1`,
+  `a03fbf3`) and Batch B (`ccc0873`, `4334585`, `0b4942c`) were all live. The
+  log is `jarvis-backend/logs/desk-20261224-000541.log`, cited as `G:`. `G:`
+  numbers are `grep -n` lines; PowerShell's `Get-Content` counts 2 more after
+  `G:69`, because that line holds a carriage-return progress bar. Kaustav's
+  live notes are included and marked as his.
+  - **PROVED PASS LIVE:**
+    - **Stability, 37 min.**
+      - 0 watchdog restarts: `watchdog.log:825` shows start #1 only.
+      - 0 crash tracebacks.
+      - 8 Groq 429s, each a one-line key rotation with no failed turn
+        (`G:213`, `G:240`, `G:503`, `G:526`, `G:559`, `G:586`, `G:640`,
+        `G:661`).
+      - Clean authenticated shutdown (`G:985-1001`, `watchdog.log:826-828`).
+    - **`06e26bf`.** No gesture stranger alert fired in 37 min. One was
+      suppressed inside the owner's 90 s grace (`G:352`). Run 214046 had five
+      denials and an intruder lockdown.
+    - **`9224c2c`.** No intruder alert and no lockdown. The one "stepped
+      away" (`G:712`, 00:25:13) is the Step 10 walk-out.
+    - **`09a2ac1`.**
+      - The return greeting was spoken: the `[ORCH] decision ...
+        kind=greeting` line and its `[JARVIS]` line (`G:958-959`, 00:41:16).
+        Kaustav confirms he heard "Welcome back, sir..." aloud. In 214046 it
+        was silent.
+      - 5 `[ORCH] decision` lines (`G:301`, `G:323`, `G:447`, `G:712`,
+        `G:958`).
+      - 3 barge-in state restores outside a voice turn (`G:256`, `G:451`,
+        `G:966`).
+    - **`0b4942c`.** All four paths published a record with its steps:
+      `delegated` (`G:208`), `stream` (`G:290`), `action` (`G:561`) and
+      `fast_path` (`G:576`). Each has its `[VOICE.LATENCY]` JSONL echo.
+    - **Step 6.** An open palm cut the jet-engine answer,
+      `reason=gesture spoken_chars=206` (`G:292`).
+    - **Step 8 (`9fb2c5d`).** "can you fix the error on my screen" was forced
+      to `read_screen` with no model asked (`G:575`). It was a `fast_path`
+      turn of 684 ms (`G:576`), and the ZeroDivisionError was quoted with a
+      fix (`G:588`).
+    - **Step 9 with the TV off (`fa57725`).** `tv_volume mute` (`G:663`)
+      timed out twice (`G:673`, `G:677`). He answered with the likely causes
+      and the detail (`G:679`).
+    - **Step 5 by "hey jarvis".** Voice barge-in silenced him in 32, 24 and
+      2 ms (`logs/jarvis-20261224.jsonl` rows 59-60, 97-98 and 118-120).
+  - **MEASURED.** Kaustav ran `tools/measure_latency.py --since
+    2026-12-24T00:15:00`. It exited 1 with 8 turns
+    (`paths=action:2 delegated:2 fast_path:1 stream:3`). The full log has 11
+    turns.
+
+    | Stage | p50 | p95 | Target | Verdict |
+    |---|---|---|---|---|
+    | `wake_ms` | 0 ms | 1 ms | 300 ms | OK |
+    | `stt_ms` | 687 ms | 1126 ms | 400 ms | **MISS** |
+    | `first_token_ms` | 4640 ms | 5015 ms | 900 ms | **MISS** |
+    | `first_sentence_ms` | 4434 ms | 4685 ms | 900 ms | **MISS** |
+    | `first_audio_ms` | 5557 ms | 5863 ms | 1250 ms | **MISS** |
+
+    - Steps, p50: `classify_intent_ms` 1758 ms, `main_llm_ttft_ms` 1379 ms,
+      `tts_synth_ms` 1024 ms, `process_command_ms` 4038 ms, `action_ms`
+      4999 ms.
+    - `ollama_probe_ms` p50 is 602 ms, and it sits inside
+      `classify_intent_ms`. Classify is the turn's first light-tier call, and
+      Ollama was not running (`G:60`), so every probe ran to its 0.6 s
+      timeout.
+    - On stream turns, 0.69 to 1.66 s of `first_token_ms` is not covered by
+      stt + classify + ttft (`G:290`, `G:488`, `G:507`, `G:643`).
+  - **REMAINING GAPS:**
+    - **Step 10 took about 10 s (his note; the target is 3 s).** The HUD's
+      `SECURITY_LOCKED` was not checked. No log line marks the moment he sat
+      down, so the log can't measure the delay.
+    - **The capture onset clamp rejects his speech.** The floor read
+      `0.0000` on all six TIMEOUTs, so the onset sat on the 0.0046 clamp.
+      Speech peaks of 0.0043 and 0.0035 were rejected (`G:165` peak/thr
+      0.94, `G:174` 0.77). Inside the `G:165` window the KWS heard "hey
+      jarvis" (`G:160`).
+    - **Minor.**
+      - "...the error you can see on my own screen" (`G:516`) missed the
+        fast-path regex, because "my own" breaks it.
+      - "ok" re-ran `read_screen` (`G:596-614`).
+      - The `a03fbf3` hold released control mid-gesture twice: after a
+        0.29 s dropout (`G:380-381`), and at `G:350-351` with no dropout line
+        and no logged reason.
+    - **Not exercised:** Step 4 (the 2 s pause), Step 9 with the TV on, and
+      the Mousumi bridge (`3f20099`, `5d3ce35`, `76cd2de`).
+  - **WP-4.8 stays open.** Step 4, Step 7 (the log has no pointer or click
+    line, so OS and HUD need his check), Step 9 with the TV on, and Step 10
+    (3 s, and the HUD state) are owed.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
