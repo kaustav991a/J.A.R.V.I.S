@@ -2118,6 +2118,63 @@ the working tree was clean.
     `test_conversational_truthfulness` 151, `test_partner_messaging` 36/36.
   - **UNPROVED LIVE.** The next run should show no intruder raise or phone
     alert while he sits at the desk looking at the screen.
+- **fix(proactive): return greeting speaks and clears SECURITY_LOCKED.**
+  This fixes the 22:09:51 HUD screenshot at 214046: "Welcome back, sir. ...
+  Unlocking the interface now." shown under STATUS: SECURITY_LOCKED, and
+  never spoken.
+  - **What was wrong.** There were three faults, one per layer.
+    - `barge_in.trigger` always set INTERRUPTED then LISTENING. "jarvis stop"
+      on the proactive "stepped away" line (`D:527-534`) came from STANDBY,
+      so no voice turn was waiting to capture, and the state stayed
+      LISTENING.
+    - `orchestrator.decide` turns a PROACTIVE stimulus during LISTENING into
+      SHOW: HUD-only and never retried. So the greeting reached the screen
+      and not the speaker. No decision was logged, so the desk log could not
+      say why.
+    - `App.jsx`: the absence lock frame is proactive and its status starts
+      with `security_`, so it put the UI to sleep. The unlock frame is
+      proactive too, and the asleep gate (`:417`) dropped it.
+  - **The fix.**
+    - `barge_in` D6: LISTENING only inside a voice turn (`TURN_STATES` =
+      LISTENING/THINKING/EXECUTING/SPEAKING). Otherwise the state goes back to
+      what it was (STANDBY here). `main.py` passes
+      `voice_state=_ORCHESTRATOR.voice_state` through `start_barge_in`.
+    - `orchestrator`: a greeting (`kind == "greeting"`) DEFERs while he is
+      mid-turn, for its own 20 s ttl, and is spoken when the turn ends.
+      Other proactive lines stay SHOW. Every decision with something to say
+      or show is logged as `[ORCH] decision <VERDICT> why=... kind=...
+      state=...`, including dedup and expiry drops.
+    - `background_monitor` marks its unlock frame `unlock: True`. `App.jsx`
+      arms `proactiveLockRef` on a proactive `security_locked` frame. Only a
+      frame carrying that marker passes the asleep gate while the ref is
+      armed. It disarms the ref and wakes the UI back up. Any session frame
+      disarms it too. A generic proactive `online` revert still cannot unlock
+      an absent-locked UI.
+  - **Proof.** New `test_proactive_return.py`, 29/29.
+    - It drives the real `BargeIn` on a real `EventBus`: from STANDBY or
+      OFFLINE the state is restored, and from SPEAKING or THINKING it goes
+      to LISTENING.
+    - It drives the real `Orchestrator`: a greeting mid-turn DEFERs and is
+      spoken on the next tick after STANDBY. It is dropped and logged after
+      21 s. A non-greeting stays SHOW. A dedup drop is logged. A gesture
+      intent logs nothing.
+    - It replays the 214046 sequence (barge, then greeting). It checks the
+      monitor's lock/unlock frames and pins the App.jsx gate and ref
+      branches.
+    - Against HEAD it scores 8/29: "after 'jarvis stop' on a proactive line
+      the state is STANDBY (LISTENING)".
+  - **Affected harnesses, 44 run, all green:**
+    - `test_barge_in` 93/93, `test_orchestrator` 59/59,
+      `test_voice_session` 69/69, `test_wake_kws` 42/42,
+      `test_proactive_rules` 134/134, `test_hud_source_states` 67/67,
+      `test_ws_hub` 52/52, `test_lockdown_exits` 84/84.
+    - All 32 other harnesses that read `main.py` are green.
+  - **Frontend.** `npm run build` exits 0. `npx eslint src/App.jsx` exits 1
+    with the same 6 errors as HEAD (2 `no-unused-vars`, 4
+    `react-hooks/set-state-in-effect`) and none new.
+  - **UNPROVED LIVE.** Barge a proactive line, leave, and come back: the
+    greeting should be spoken, the HUD should leave SECURITY_LOCKED, and
+    the log should carry the `[ORCH] decision` lines.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

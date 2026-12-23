@@ -293,14 +293,18 @@ async def start_audio_stack(*, hub_factory: Callable[[], Any], kws: Any, recorde
 
 def start_barge_in(stack: AudioStack, *, barge_factory: Callable[..., Any], bus: Any,
                    stop_fn: Callable[..., None], interrupt_flag: Any,
-                   set_state: Optional[Callable[..., Awaitable[None]]], enabled: bool) -> Any:
-    """Loop thread only. barge_in stays the ONLY barge-in trigger path."""
+                   set_state: Optional[Callable[..., Awaitable[None]]], enabled: bool,
+                   voice_state: Optional[Callable[[], Any]] = None) -> Any:
+    """Loop thread only. barge_in stays the ONLY barge-in trigger path.
+    `voice_state` lets a barge-in outside a voice turn restore the state
+    instead of leaving LISTENING behind (barge_in D6)."""
     if not enabled:
         return None
     try:
+        extra = {} if voice_state is None else {"voice_state": voice_state}
         barge = barge_factory(bus, stop_fn=stop_fn, spotter=stack.spotter,
                               interrupt_flag=interrupt_flag, set_state=set_state,
-                              hub=stack.hub)
+                              hub=stack.hub, **extra)
         barge.start()
         stack.barge = barge
         return barge

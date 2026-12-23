@@ -219,6 +219,10 @@ function App() {
   const [isScreenScanning, setIsScreenScanning] = useState(false);
   const [isLockdown, setIsLockdown] = useState(false);
   const isLockdownRef = useRef(false); // F-20: read inside the WS handler
+  // WP-4.8 run 214046: true while a lock that a PROACTIVE frame applied
+  // ("USER ABSENT. UI LOCKED.") is up. Only that lock's own proactive unlock
+  // frame (unlock: true) may pass the asleep gate to lift it.
+  const proactiveLockRef = useRef(false);
 
   const [logSpeaker, setLogSpeaker] = useState("SYSTEM");
   const [logTextRaw, setLogTextRaw] = useState(
@@ -414,7 +418,14 @@ function App() {
       //
       // Only the owner speaking the wake word could clear it, which is not an
       // exit for a screen that says an intruder is in the room.
-      if (data.is_proactive && !hasWokenUpRef.current && !isLockdownRef.current) {
+      //
+      // WP-4.8 run 214046, the same trap for the absence lock: its proactive
+      // "security_locked" frame put the UI to sleep, so the matching unlock
+      // ("USER DETECTED. UNLOCKING UI.") hit this return and the HUD said
+      // "Unlocking the interface now" under STATUS: SECURITY_LOCKED.
+      const liftsProactiveLock = data.unlock === true && proactiveLockRef.current;
+      if (data.is_proactive && !hasWokenUpRef.current && !isLockdownRef.current
+          && !liftsProactiveLock) {
         // Do nothing. Allow JARVIS to speak in the background without unlocking the UI.
         return;
       }
@@ -425,6 +436,18 @@ function App() {
         // --- STICKY SECURITY BARRIER ---
         if (data.status === "offline" || data.status.startsWith("security_")) {
           setHasWokenUp(false);
+        }
+
+        // A proactive lock is undone by its own unlock: the HUD goes back the
+        // way the lock found it (it only applied because the UI was awake).
+        // Any session frame supersedes it.
+        if (data.is_proactive && data.status === "security_locked") {
+          proactiveLockRef.current = true;
+        } else if (liftsProactiveLock && data.status === "online") {
+          proactiveLockRef.current = false;
+          setHasWokenUp(true);
+        } else if (!data.is_proactive) {
+          proactiveLockRef.current = false;
         }
 
         if (data.status === "security_override") {

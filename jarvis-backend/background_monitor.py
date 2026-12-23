@@ -609,7 +609,11 @@ class ProactiveAgent:
                         # If DeepFace hasn't verified them yet, just wait. Intruder protocol will handle it if they remain unknown.
                         return
                     
-                    await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.", "is_proactive": True})
+                    # `unlock` marks THE frame that lifts the absence lock above,
+                    # so the HUD can let it through its asleep gate without
+                    # letting every proactive "online" revert unlock the UI.
+                    await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.",
+                                                   "is_proactive": True, "unlock": True})
                     await self._say(message, kind="greeting", dedup_key="greeting:" + person,
                                     ttl_s=GREETING_TTL_S,
                                     cooldown_s=self._settings_fn().jarvis_greet_cooldown_s)

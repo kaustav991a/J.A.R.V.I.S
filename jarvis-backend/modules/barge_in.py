@@ -37,6 +37,9 @@ D5  "Names him" means token CO-OCCURRENCE, not the contiguous phrase "jarvis sto
     pairing is made ACROSS results inside ROLLING_WINDOW_S, because the recogniser
     may finalise between the two words. A bare stop word alone is still ignored,
     and D3 still applies: a pairing his own sentence contains is his own echo.
+D6  A barge-in sets LISTENING only inside a voice turn (`TURN_STATES`). On a
+    proactive line spoken from STANDBY nobody is waiting to capture, so the
+    state goes back to what it was. See `TURN_STATES`.
 """
 from __future__ import annotations
 
@@ -72,6 +75,17 @@ ROLLING_TOKENS = 8
 ROLLING_WINDOW_S = 2.5
 #: a bare "hey jarvis" this soon after he starts speaking is the wake phrase's tail
 WAKE_TAIL_S = 1.2
+
+#: D6 -- voice states that mean a voice TURN is running. After a barge-in in
+#: one of these the session's loop is about to capture, so LISTENING is true.
+#: Anything else (STANDBY, OFFLINE, AUTH...) means he interrupted a proactive
+#: line nobody is waiting to answer: the state goes back to what it was.
+#: WP-4.8 run 214046: "jarvis stop" on the proactive "stepped away" line
+#: (D:531-534) left the state on LISTENING with no capture behind it, and the
+#: orchestrator showed every later proactive line HUD-only, the return
+#: greeting included.
+TURN_STATES = frozenset({VoiceState.LISTENING, VoiceState.THINKING,
+                         VoiceState.EXECUTING, VoiceState.SPEAKING})
 
 
 def addressed_stop(words: "list[str]", *, name_first: bool = False) -> Optional[str]:
@@ -113,8 +127,12 @@ class BargeIn:
                  hub: Any = None, clock: Callable[[], float] = time.monotonic,
                  has_reference: Optional[Callable[[], bool]] = None,
                  register_preroll: Optional[Callable[[Any], None]] = None,
-                 enabled: Optional[bool] = None) -> None:
+                 enabled: Optional[bool] = None,
+                 voice_state: Optional[Callable[[], Any]] = None) -> None:
         self._bus = bus
+        #: D6: the orchestrator's current state. None keeps the old behaviour
+        #: (always LISTENING after a barge-in).
+        self._voice_state = voice_state
         self._stop_fn = stop_fn
         self._spotter = spotter
         self._flag = interrupt_flag
@@ -263,6 +281,7 @@ class BargeIn:
             reason = "voice"
         if not self._active or self._interrupted:
             return False
+        resume = self._resume_state()
         self._interrupted = True
         self._active = False
         self.triggers += 1
@@ -274,8 +293,27 @@ class BargeIn:
         self._handoff_preroll()
         if self._set_state is not None:
             await self._set_state(VoiceState.INTERRUPTED, reason=f"barge-in:{reason}")
-            await self._set_state(VoiceState.LISTENING, reason="barge-in")
+            if resume == VoiceState.LISTENING:
+                await self._set_state(VoiceState.LISTENING, reason="barge-in")
+            else:
+                _log.info("barge-in outside a voice turn; state restored",
+                          state=resume.value, reason=reason)
+                await self._set_state(resume, reason="barge-in:no-turn")
         return True
+
+    def _resume_state(self) -> VoiceState:
+        """D6: LISTENING inside a voice turn; otherwise the state he was in."""
+        if self._voice_state is None:
+            return VoiceState.LISTENING
+        try:
+            cur = VoiceState(self._voice_state())
+        except Exception:  # noqa: BLE001 -- an unreadable state keeps the old answer
+            return VoiceState.LISTENING
+        if cur in TURN_STATES:
+            return VoiceState.LISTENING
+        if cur == VoiceState.INTERRUPTED:
+            return VoiceState.STANDBY
+        return cur
 
     # ── pre-roll hand-off ───────────────────────────────────────────────────
     def _handoff_preroll(self) -> None:

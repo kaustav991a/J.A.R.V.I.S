@@ -64,10 +64,37 @@ def decide(evt: JarvisEvent, voice_state: VoiceState, floor_holder: Optional[Flo
         return "DEFER" if (speaking and not busy) else "SPEAK"
     # TASK / PROACTIVE
     if busy:
-        return "SHOW"
+        # A greeting waits for his turn to end instead of going HUD-only; its
+        # own short ttl (20 s) is how long it waits. WP-4.8 run 214046: the
+        # return greeting reached the HUD and was never spoken.
+        return "DEFER" if waits_for_turn(evt) else "SHOW"
     if speaking:
         return "DEFER"
     return "SPEAK"
+
+
+def waits_for_turn(evt: JarvisEvent) -> bool:
+    """A stimulus that is deferred, not shown, while he is mid-turn."""
+    return evt.type == Ev.STIMULUS and evt.payload.get("kind") == "greeting"
+
+
+def _why(verdict: str, state: VoiceState, floor_held: bool) -> str:
+    """The rule in `decide()` that produced this verdict, for the decision log."""
+    if verdict == "SHOW":
+        if state == VoiceState.LOCKDOWN:
+            return "lockdown"
+        if state in PRE_SESSION:
+            return "pre-session"
+        if state in BUSY_USER:
+            return "user-turn"
+        return "shown"
+    if verdict == "DEFER":
+        if state in BUSY_USER:
+            return "waits-for-turn"
+        return "floor-held" if floor_held else "speaking"
+    if verdict == "PREEMPT":
+        return "preempts"
+    return "floor-free"
 
 
 def _speech_text(evt: JarvisEvent) -> str:
@@ -173,11 +200,27 @@ class Orchestrator:
             except Exception as exc:  # noqa: BLE001
                 _log.error("on_user failed", error=repr(exc))
 
+    def _note(self, evt: JarvisEvent, verdict: str, why: str) -> None:
+        """Log one delivery/suppression decision. An event with nothing to say
+        or show (a gesture intent, a wake) has no decision to record."""
+        text = _show_text(evt)
+        if not text:
+            return
+        _log.info(f"decision {verdict}", why=why,
+                  kind=evt.payload.get("kind") or evt.type.value,
+                  pri=evt.priority.name, state=self._state.value,
+                  floor=self._floor is not None, key=evt.dedup_key or "-",
+                  text=repr(text[:60]))
+
     async def handle(self, evt: JarvisEvent) -> Verdict:
         self._check_watchdog()
         now = self._clock()
         if evt.expired(now) or evt.priority >= Priority.AMBIENT or self._deduped(evt):
+            why = ("expired" if evt.expired(now) else
+                   "ambient" if evt.priority >= Priority.AMBIENT else "dedup-cooldown")
+            self._note(evt, "DROP", why)
             return "DROP"
+        floor_held = self._floor is not None
         verdict = decide(evt, self._state, self._floor)
         if verdict == "DEFER":
             if evt.ttl_s is None:
@@ -185,16 +228,22 @@ class Orchestrator:
                 evt = evt.model_copy(update={"ttl_s": ttl})
             self._seq += 1
             heapq.heappush(self._deferred, (int(evt.priority), self._seq, evt))
+            self._note(evt, "DEFER", _why("DEFER", self._state, floor_held))
             return "DEFER"
         if verdict in ("PREEMPT", "SPEAK"):
             text = self._guarded(evt)
             if not text:
                 verdict = "SHOW"
+                why = "guard-refused"
             else:
+                self._note(evt, verdict, _why(verdict, self._state, floor_held))
                 await self._say(evt, text, preempt=(verdict == "PREEMPT"))
                 self._forward_user(evt)
                 return verdict
+        else:
+            why = _why(verdict, self._state, floor_held)
         if verdict == "SHOW":
+            self._note(evt, "SHOW", why)
             self._show(evt)
             self._forward_user(evt)
         return verdict
@@ -237,6 +286,7 @@ class Orchestrator:
         while self._deferred:
             item = heapq.heappop(self._deferred)
             if item[2].expired(now):
+                self._note(item[2], "DROP", "expired-while-deferred")
                 continue
             ready.append(item)
         for item in ready:

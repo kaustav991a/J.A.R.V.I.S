@@ -1481,7 +1481,8 @@ async def lifespan(app: FastAPI):
                 _vs.start_barge_in(
                     _audio_stack, barge_factory=BargeIn, bus=_BUS,
                     stop_fn=speaker.stop_audio, interrupt_flag=interrupt_flag,
-                    set_state=_ORCHESTRATOR.set_voice_state, enabled=True)
+                    set_state=_ORCHESTRATOR.set_voice_state, enabled=True,
+                    voice_state=_ORCHESTRATOR.voice_state)
         except Exception as e:  # noqa: BLE001
             print(f"[VOICE] audio stack skipped, legacy microphone path stays: {e}", flush=True)
         try:
