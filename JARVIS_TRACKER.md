@@ -2277,6 +2277,75 @@ the working tree was clean.
     - `wake acknowledgements cached: 2/2` appears at boot.
     - Every miss has an `[EARS] TIMEOUT` line.
     - A Step-4 sentence with a 2 s pause arrives whole.
+- **fix(gesture): the OS pointer goes through the engine filter, with gesture
+  diagnostics.** WP-4.8 run 214046, Step 7: the HUD pointer inside Chrome was
+  steady, and the desktop cursor was not.
+  - **What was wrong.**
+    - The absolute OS cursor (`_update_move`) ran its own One-Euro filter. It
+      was fed only on frames where the raw pose was an open palm, while the
+      HUD's `_reticle` filtered every frame.
+    - One frame where a finger read as curled starved that filter. It also
+      dropped the easing anchor, so the next frame snapped the full gap. In
+      the harness that snap is 0.0162 against a normal step of 0.0043.
+    - The G5.5 precision easing ran on raw centroid speed, so landmark
+      jitter counted as motion.
+    - `PointerBackend` sent each target as it came, so the cursor stepped.
+    - The log named neither the mapping mode nor the sensitivity in force.
+      The file says 3.0 and the engine caps it at 2.0.
+  - **The fix.**
+    - `GestureEngine.filtered_xy` / `filtered_v` are the continuous filtered
+      point and speed, updated in `_reticle` on every hand frame.
+      `_update_move` targets that point and eases on that speed. The old
+      `_move_prev_*` anchor is gone.
+    - A non-palm frame still holds the cursor: that freeze is G2's
+      drag-select guard. The filter keeps running underneath, so nothing
+      snaps afterwards.
+    - `PointerBackend` glides on absolute moves. Each `execute()`, one per
+      frame, covers half the remaining gap (`JARVIS_POINTER_GLIDE`, default
+      0.5, 0 = old behaviour). The cursor lands exactly within 0.0005.
+      A click, right click or grab lands on the target first, never a
+      midpoint. A sub-pixel change sends nothing. `release_all` and
+      `disengaged` end the glide. Relative moves are unchanged.
+    - `gesture_daemon` logs one startup line:
+      `[GESTURE] pointer mapping=absolute box=35% of the frame
+      sensitivity=3 effective=2 (capped) smooth(...) deadzone= precision=
+      glide=` (relative mode names gain/accel).
+    - `EngagedLog` adds `[GESTURE] dropout: hand back after N s
+      (engaged=yes|no)` or `... hand lost N s - disengaged` for gaps of
+      0.1 s or more while engaged. It also adds `[GESTURE] DENIED while
+      engaged: owner not verified (last owner sighting N s ago) - control
+      released`. Each is one line per event, never one per frame.
+  - **Proof.** New `test_gesture_os_pointer.py`, 43/43. Against HEAD it
+    scores 12/24.
+    - One flicker frame: worst step 0.0057 vs 0.0043 (HEAD 0.0162). It
+      trails at most the one step it held (0.0042; HEAD 0.0079).
+    - Resting tremor over 20 seeds: a flicker every 9 frames adds 0.0003 to
+      the OS spread (HEAD 0.0053, doubling it to 0.0080).
+    - **The absolute spread-limit checks pass on HEAD too.** Worst
+      tremor-only is 0.0039, against the 0.008 HUD limit, so they are
+      regression guards. The flicker-adds-shake check is the one that fails
+      first.
+    - Also covered: the glide lands, clicks land on the target, glide 0
+      passes through, the env clamp, the startup line plus its `_session`
+      pin, dropout and denial lines.
+  - **Seen on the way.** The HUD reticle's own spread over 20 seeds peaks
+    at 0.0084, over its 0.008 limit. `test_gesture_reticle` uses seed 7
+    only. Not touched here.
+  - **Affected harnesses, all green:** `test_gesture_engine` 91/91,
+    `test_gesture_reticle` 10/10, `test_gesture_click` 12/12,
+    `test_gesture_dropout` 23/23, `test_gesture_owner_hold` 20/20,
+    `test_face_unmirrored` 28/28, `test_gesture_mirror` 22/22,
+    `test_lockdown_exits` 84/84, `test_shm_frame` 35/35,
+    `test_gesture_camera` 61, `test_camera_owner` 68/68,
+    `test_review_batch5` 72, `test_perception_proc` 91/91,
+    `test_screen_context` 59/59, `test_live_gate_session4` 100,
+    `test_single_source` 27, `test_gesture_calibration` 48,
+    `test_ambient_camera` 15, `test_calibrate_gesture` 14/14,
+    `test_cursor_overlay` 61, `test_gesture_roi` 29.
+  - **UNPROVED LIVE.** Things to check on a Step-7 run:
+    - The startup `pointer mapping=` line appears.
+    - A resting hand on the desktop holds the cursor as still as the HUD.
+    - Every drop or denial leaves a line.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

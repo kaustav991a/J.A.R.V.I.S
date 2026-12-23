@@ -17,6 +17,7 @@ calling the real SendInput (see test_gesture_engine.py).
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 
 MOUSEEVENTF_MOVE = 0x0001
@@ -95,19 +96,81 @@ def to_absolute(n: float) -> int:
     return int(round(min(max(n, 0.0), 1.0) * 65535))
 
 
+#: Default glide: the share of the remaining gap to an absolute target that is
+#: left for the next frame. 0 jumps straight to every target (the old
+#: behaviour). `JARVIS_POINTER_GLIDE` overrides it.
+DEFAULT_GLIDE = 0.5
+#: Within this distance of the target (normalised) the glide lands exactly.
+GLIDE_LAND = 0.0005
+
+
+def glide_from_env(default: float = DEFAULT_GLIDE) -> float:
+    """`JARVIS_POINTER_GLIDE`, clamped to 0..0.9; unset or unparseable = default."""
+    try:
+        v = float(os.getenv("JARVIS_POINTER_GLIDE", ""))
+    except (TypeError, ValueError):
+        return default
+    return min(max(v, 0.0), 0.9)
+
+
 class PointerBackend:
-    """Executes gesture_engine intent tuples as real mouse input."""
+    """Executes gesture_engine intent tuples as real mouse input.
+
+    Absolute moves GLIDE (WP-4.8 run 214046). The engine hands over a filtered
+    target only when it has moved past the deadzone, so the OS cursor used to
+    jump in steps where the HUD pointer, which the HUD lerps every frame, was
+    steady. Now each `execute()` call (one per camera frame) moves the cursor a
+    share of the way to the newest target and lands on it exactly once close,
+    so a still hand settles where it points. A click, right click or grab
+    lands on the target first, never on a glide midpoint. Relative moves are
+    untouched: they read the live cursor."""
 
     MOVE_FLAGS = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
                   | MOUSEEVENTF_VIRTUALDESK)
 
-    def __init__(self, send_fn=None, cursor_fn=None):
+    def __init__(self, send_fn=None, cursor_fn=None, glide: float | None = None):
         self._send = send_fn or _real_send
         # live normalised cursor position source (relative/trackpad mode).
         self._cursor = cursor_fn or _real_cursor_norm
+        self.glide = glide_from_env() if glide is None else min(max(float(glide), 0.0), 0.9)
+        self._pos: tuple[float, float] | None = None      # where the glide has the cursor
+        self._target: tuple[float, float] | None = None   # the engine's newest target
+        self._sent: tuple[int, int] | None = None         # last absolute coordinate sent
+
+    def _send_pos(self, x: float, y: float) -> None:
+        ax, ay = to_absolute(x), to_absolute(y)
+        if (ax, ay) == self._sent:
+            return            # sub-pixel change: nothing to move
+        self._sent = (ax, ay)
+        self._send(self.MOVE_FLAGS, ax, ay)
 
     def move(self, nx: float, ny: float) -> None:
-        self._send(self.MOVE_FLAGS, to_absolute(nx), to_absolute(ny))
+        """Set a new absolute target and take this frame's glide step."""
+        self._target = (min(max(nx, 0.0), 1.0), min(max(ny, 0.0), 1.0))
+        if self._pos is None or self.glide <= 0.0:
+            self._pos = self._target
+            self._send_pos(*self._pos)
+            return
+        self._step()
+
+    def _step(self) -> None:
+        """One glide step toward the target (a no-op once it has landed)."""
+        if self._target is None or self._pos is None or self._pos == self._target:
+            return
+        tx, ty = self._target
+        px, py = self._pos
+        if abs(tx - px) <= GLIDE_LAND and abs(ty - py) <= GLIDE_LAND:
+            self._pos = self._target
+        else:
+            k = 1.0 - self.glide
+            self._pos = (px + k * (tx - px), py + k * (ty - py))
+        self._send_pos(*self._pos)
+
+    def _land(self) -> None:
+        """Finish the glide now, so a button press lands on the target."""
+        if self._target is not None and self._pos != self._target:
+            self._pos = self._target
+            self._send_pos(*self._pos)
 
     def move_rel(self, dx: float, dy: float) -> None:
         """Relative (trackpad) move: add signed screen-fraction deltas to the
@@ -115,6 +178,7 @@ class PointerBackend:
         placement (not MOUSEEVENTF_MOVE mickeys) so Windows pointer ballistics
         can't distort the engine's own acceleration curve; read-add-write keeps
         it correct even if the cursor was moved by something else."""
+        self._pos = self._target = self._sent = None   # no absolute glide to fight
         cx, cy = self._cursor()
         x = min(max(cx + dx, 0.0), 1.0)
         y = min(max(cy + dy, 0.0), 1.0)
@@ -144,25 +208,39 @@ class PointerBackend:
 
     def release_all(self) -> None:
         """Safety: never leave a button stuck down (daemon crash/disengage)."""
+        self._pos = self._target = None    # and no glide carries on afterwards
         self.left_up()
 
     def execute(self, intents) -> None:
+        """Run one frame's intents. Called every frame, empty or not: a frame
+        with no new target still takes the glide's next step."""
+        moved = False
         for intent in intents:
             kind = intent[0]
             if kind == "move":
                 self.move(intent[1], intent[2])
+                moved = True
             elif kind == "move_delta":
                 self.move_rel(intent[1], intent[2])
+                moved = True
             elif kind == "click":
+                self._land()
                 self.click()
             elif kind == "double_click":
+                self._land()
                 self.double_click()
             elif kind == "right_click":
+                self._land()
                 self.right_click()
             elif kind == "drag_start":
+                self._land()
                 self.left_down()
             elif kind == "drag_end":
                 self.left_up()
             elif kind == "scroll":
                 self.scroll(intent[1])
-            # "engaged"/"disengaged" are daemon/HUD concerns, not pointer ones
+            elif kind == "disengaged":
+                self._pos = self._target = None   # the next engage starts fresh
+            # "engaged" is a daemon/HUD concern, not a pointer one
+        if not moved:
+            self._step()

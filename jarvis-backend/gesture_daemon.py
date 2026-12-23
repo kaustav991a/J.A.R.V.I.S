@@ -138,6 +138,69 @@ class OwnerHold:
             self._armed = True
         return bool(owner_ok) or self._armed
 
+
+def pointer_config_line(cfg, glide: float) -> str:
+    """The startup line naming how the hand maps to the OS pointer.
+
+    WP-4.8 run 214046 left no trace of the mapping mode or the sensitivity
+    actually in force (the calibration file says 3.0, the engine caps it at
+    MAX_SENSITIVITY), so a Step-7 log could not say what the cursor was doing."""
+    from modules.gesture_engine import MAX_SENSITIVITY
+    sens = float(cfg.sensitivity)
+    eff = min(max(sens, 0.1), MAX_SENSITIVITY)
+    box = 2.0 * max(0.35 / eff, 0.05)
+    capped = " (capped)" if eff != sens else ""
+    if cfg.mapping_mode == "relative":
+        mode = f"mapping=relative gain={cfg.base_gain:g} accel={cfg.accel_slow:g}-{cfg.accel_fast:g}"
+    else:
+        mode = f"mapping=absolute box={box:.0%} of the frame"
+    return (f"[GESTURE] pointer {mode} sensitivity={sens:g} effective={eff:g}{capped}"
+            f" smooth(min_cutoff={cfg.min_cutoff:g} beta={cfg.beta:g})"
+            f" deadzone={cfg.deadzone:g}"
+            f" precision={'on' if cfg.precision else 'off'} glide={glide:g}")
+
+
+class EngagedLog:
+    """Concise log lines for what goes wrong WHILE the hand is engaged.
+
+    WP-4.8 run 214046: Step 7 (OS pointer) left no log evidence, so a pointer
+    that stopped or jumped could not be told apart from one that was denied.
+    Two kinds of line, one per event, never one per frame:
+      * a dropout: the hand left the tracker while engaged. Logged when the
+        hand comes back (with the gap) or when the engine disengages without it;
+        gaps shorter than `min_gap_s` are tracker noise and are not logged.
+      * a denial: the owner gate took control away from an engaged hand.
+    """
+
+    def __init__(self, min_gap_s: float = 0.1, emit=None):
+        self.min_gap_s = float(min_gap_s)
+        self._emit = emit or (lambda line: print(line, flush=True))
+        self._lost_t: float | None = None
+
+    def frame(self, *, hand: bool, engaged_before: bool, engaged_after: bool,
+              now: float) -> None:
+        if not hand and engaged_before and self._lost_t is None:
+            self._lost_t = now
+        lost = self._lost_t
+        if lost is None:
+            return
+        gap = now - lost
+        if hand:
+            self._lost_t = None
+            if gap >= self.min_gap_s:
+                self._emit(f"[GESTURE] dropout: hand back after {gap:.2f} s "
+                           f"(engaged={'yes' if engaged_after else 'no'})")
+        elif not engaged_after:
+            self._lost_t = None
+            self._emit(f"[GESTURE] dropout: hand lost {gap:.2f} s - disengaged")
+
+    def denied(self, *, was_engaged: bool, owner_age_s: float | None) -> None:
+        if not was_engaged:
+            return
+        age = "never" if owner_age_s is None else f"{owner_age_s:.1f} s ago"
+        self._emit(f"[GESTURE] DENIED while engaged: owner not verified "
+                   f"(last owner sighting {age}) - control released")
+
 # Live state mirror for GET /api/gesture/state (single-writer: daemon thread).
 gesture_state: dict = {
     "enabled": True,        # gesture control switch (voice-toggleable)
@@ -438,6 +501,7 @@ class GestureDaemon:
         self._last_checks_ok = -1
         self._last_alert_t = -1e9
         self._last_toast_t = -1e9
+        self._engaged_log = EngagedLog()      # dropout / denial lines (run 214046)
         self._last_hud: dict | None = None
         self._last_hud_beat = -1e9   # wall-clock of the last gesture_state frame sent
         self._last_face_t = -1e9
@@ -587,6 +651,10 @@ class GestureDaemon:
             # hands moving but the verified owner isn't in front of the
             # camera -> deny. Never leave a stranger an engaged session.
             denied = True
+            self._engaged_log.denied(
+                was_engaged=bool(engine.engaged),
+                owner_age_s=(None if self._last_owner_t <= -1e8
+                             else now - self._last_owner_t))
             if engine.engaged:
                 engine.engaged = False
                 engine._reset_motion_state()
@@ -904,6 +972,7 @@ class GestureDaemon:
 
             engine = GestureEngine(GestureConfig.from_env())
             pointer = PointerBackend()
+            print(pointer_config_line(engine.cfg, pointer.glide), flush=True)
             gate = FaceGate()
             motion = MotionDetector()
             absence = AbsenceTracker(absent_after_s=self.absent_after)
@@ -1109,7 +1178,11 @@ class GestureDaemon:
                     if roi_enabled:
                         roi.miss()
 
+                engaged_before = engine.engaged
                 intents = engine.process(pts, now, handedness)
+                self._engaged_log.frame(hand=pts is not None,
+                                        engaged_before=engaged_before,
+                                        engaged_after=engine.engaged, now=now)
 
                 # The hands' owner verdict: the raw one, held while the hand
                 # that an owner sighting armed stays tracked (see OwnerHold).

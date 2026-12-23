@@ -423,8 +423,6 @@ class GestureEngine:
         self._last_emit: tuple[float, float] | None = None   # absolute mode last target
         self._rel_prev: tuple[float, float] | None = None    # relative: prev smoothed centroid
         self._rel_prev_t: float | None = None
-        self._move_prev_c: tuple[float, float] | None = None  # G5.5: prev centroid (speed for precision)
-        self._move_prev_t: float | None = None
         self._scroll_y: float | None = None
         self._scroll_acc = 0.0
         self._last_seen_t: float | None = None
@@ -434,6 +432,11 @@ class GestureEngine:
         self._hy = OneEuroFilter(self.cfg.min_cutoff, self.cfg.beta, self.cfg.d_cutoff)
         self._ret_last: tuple[float, float] | None = None
         self._ret_t: float | None = None
+        # The continuous filtered point (band-mapped, One-Euro) and its speed in
+        # palm-centroid units/s, updated on EVERY hand frame whatever the pose.
+        # The absolute OS cursor reads these (WP-4.8 run 214046, see _update_move).
+        self.filtered_xy: tuple[float, float] | None = None
+        self.filtered_v = 0.0
         self._ext_state: dict[str, bool] = {}              # finger -> extended (hysteresis)
         self.pinch_amount = 0.0                            # 0..1, 1 = thumb+index touching
         self._cmd_hist: deque = deque()                    # (t, wrist x, wrist y) while palm
@@ -636,9 +639,18 @@ class GestureEngine:
             self._hx.reset()
             self._hy.reset()
             self._ret_last = None
-        self._ret_t = t
+            self.filtered_xy = None
+            self.filtered_v = 0.0
+        prev_t, self._ret_t = self._ret_t, t
         bx, by = self._band_map(centroid)
         fx, fy = self._hx(bx, t), self._hy(by, t)
+        if self.filtered_xy is not None and prev_t is not None:
+            # back to centroid units (x band span), the units precision_v_* use
+            self.filtered_v = (_dist((fx, fy), self.filtered_xy) / max(t - prev_t, 1e-6)
+                               * 2.0 * self._band_half())
+        else:
+            self.filtered_v = 0.0
+        self.filtered_xy = (fx, fy)
         prev = self._ret_last
         if prev is not None and not self._dragging and (
                 self.pinch_amount > RETICLE_FREEZE_PINCH
@@ -837,8 +849,6 @@ class GestureEngine:
         velocity). Called on every non-move frame (clutch, pinch, scroll, loss)."""
         self._rel_prev = None
         self._rel_prev_t = None
-        self._move_prev_c = None
-        self._move_prev_t = None
 
     def _reset_motion_state(self) -> None:
         self._fx.reset()
@@ -952,34 +962,32 @@ class GestureEngine:
         return True
 
     def _update_move(self, driver, t, intents) -> None:
-        # sensitivity-scaled active region centred on the frame: only a band of
-        # half-width `half` maps to the full screen, so higher sensitivity =
-        # a narrower band = less hand travel. Clamped so it can't collapse, and
-        # capped (MAX_SENSITIVITY) so it can't amplify landmark noise either.
-        half = self._band_half()
-        lo = 0.5 - half
-        span = 2.0 * half
-        nx = min(max((driver[0] - lo) / span, 0.0), 1.0)
-        ny = min(max((driver[1] - lo) / span, 0.0), 1.0)
-        tx = self._fx(nx, t)   # filtered target
-        ty = self._fy(ny, t)
-        # G5.5 precision: when the palm is moving slowly (centroid speed, the same
-        # units the accel curve uses), EASE toward the target instead of snapping,
-        # so a tremor can't knock the cursor off a tiny target. The deadzone is
-        # tested against the RAW target (not the eased step), so the cursor keeps
-        # inching until it is within deadzone of the target — same landing point
-        # as with precision off, just a gentler approach (no settling bias). The
-        # first frame after a (re)sync has no prior centroid, so no easing.
+        # The target is the engine's CONTINUOUS filtered point (`filtered_xy`,
+        # set by `_reticle` on every hand frame): the sensitivity-scaled band
+        # map through the same One-Euro filter the HUD pointer uses.
+        #
+        # WP-4.8 run 214046: the OS cursor used to run its own filter, fed only
+        # on open-palm frames, and eased on the RAW centroid speed with an
+        # anchor that any non-palm frame dropped. A single-frame pose flicker
+        # starved the filter for a frame and then snapped the cursor (no easing
+        # on the first frame after the drop), and raw landmark jitter read as
+        # speed, so a resting hand got no precision damping at all. The HUD
+        # pointer, filtered every frame, was steady; the desktop was not.
+        if self.filtered_xy is None:          # process() always runs _reticle first
+            self.filtered_xy = self._band_map(driver)
+        tx, ty = self.filtered_xy
+        # G5.5 precision: when the palm is moving slowly (filtered speed, in the
+        # centroid units the accel curve uses), EASE toward the target instead
+        # of snapping, so a tremor can't knock the cursor off a tiny target. The
+        # deadzone is tested against the target (not the eased step), so the
+        # cursor keeps inching until it is within deadzone of the target - same
+        # landing point as with precision off, just a gentler approach.
         nx, ny = tx, ty
-        if self._move_prev_c is not None and self._move_prev_t is not None \
-                and self._last_emit is not None:
-            v = _dist(driver, self._move_prev_c) / max(t - self._move_prev_t, 1e-6)
-            p = self._precision_gain(v)
+        if self._last_emit is not None:
+            p = self._precision_gain(self.filtered_v)
             if p < 1.0:
                 nx = self._last_emit[0] + p * (tx - self._last_emit[0])
                 ny = self._last_emit[1] + p * (ty - self._last_emit[1])
-        self._move_prev_c = driver
-        self._move_prev_t = t
         if self._last_emit is not None \
                 and _dist((tx, ty), self._last_emit) < self.cfg.deadzone:
             return
