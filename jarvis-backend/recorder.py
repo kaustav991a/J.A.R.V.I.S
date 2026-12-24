@@ -177,9 +177,34 @@ def _frame_rms(frame) -> float:
     return float(np.sqrt(np.mean(x * x))) / 32768.0
 
 
-def onset_threshold(floor: float, energy_floor: float) -> float:
+# A digitally silent mic. WP-4.8 run 000541: Kaustav's Realtek rear-panel input
+# reads a hub floor of 0.0000 between words, so the onset threshold was the
+# clamp alone, ENERGY_FLOOR 150/32768 = 0.0046, and his quieter commands
+# (peaks 0.0035-0.0043) timed out. With no room noise to stand above, the clamp
+# drops to QUIET_MIC_ONSET. A mic with a measurable floor, or an explicit
+# JARVIS_STT_ENERGY_FLOOR, keeps the old clamp.
+DIGITAL_SILENCE_FLOOR = 1e-4
+QUIET_MIC_ONSET = 0.0025
+
+
+def quiet_onset_for_listen() -> float | None:
+    """The quiet-mic clamp the hub listener uses; None when the env names a floor."""
+    if (os.getenv("JARVIS_STT_ENERGY_FLOOR") or "").strip():
+        return None
+    return QUIET_MIC_ONSET
+
+
+def onset_clamp(floor: float, energy_floor: float, quiet_onset: float | None = None) -> float:
+    """The lowest onset threshold allowed: `quiet_onset` on a digitally silent mic."""
+    if quiet_onset is not None and float(floor) < DIGITAL_SILENCE_FLOOR:
+        return min(energy_floor, quiet_onset)
+    return energy_floor
+
+
+def onset_threshold(floor: float, energy_floor: float, quiet_onset: float | None = None) -> float:
     """RMS a frame must exceed for speech to START."""
-    return max(float(floor) * (10.0 ** (ONSET_DB / 20.0)), energy_floor)
+    return max(float(floor) * (10.0 ** (ONSET_DB / 20.0)),
+               onset_clamp(floor, energy_floor, quiet_onset))
 
 
 def end_threshold(onset_thr: float, floor: float) -> float:
@@ -191,7 +216,8 @@ def end_threshold(onset_thr: float, floor: float) -> float:
 def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeout_s: float,
                       provisional_s: float, energy_floor: float = 0.0, stt=None,
                       on_partial=None, on_provisional=None, tap_name: str = "capture",
-                      idle_timeout_s: float = 3.0, diag: dict | None = None):
+                      idle_timeout_s: float = 3.0, diag: dict | None = None,
+                      quiet_onset: float | None = None):
     """Read hub frames until the utterance ends. Returns `(AudioData|None, reason)`.
 
     reason: "ok" (ended on pause_s of silence), "limit" (phrase limit), "timeout"
@@ -203,13 +229,15 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
     ended). From onset on, the floor is frozen and the lower end threshold
     applies. `diag`, when given, is filled with what the capture saw: thresholds,
     floor and the loudest pre-speech frame, so a TIMEOUT can say why.
+    `quiet_onset`, when given, is the lower clamp used while the floor reads as
+    digital silence (onset_clamp).
     """
     import queue as _q
     from collections import deque
     import numpy as np
 
     floor = hub.noise_floor()
-    thr = onset_threshold(floor, energy_floor)
+    thr = onset_threshold(floor, energy_floor, quiet_onset)
     end_thr = end_threshold(thr, floor)
     peak = 0.0
     if diag is not None:
@@ -254,7 +282,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
             if not started:
                 # the room as it is now, not as it was when capture opened
                 floor = hub.noise_floor()
-                thr = onset_threshold(floor, energy_floor)
+                thr = onset_threshold(floor, energy_floor, quiet_onset)
                 peak = max(peak, rms)
                 loud = rms > thr
                 roll.append(fr)
@@ -370,6 +398,7 @@ def _listen_hub(hub, status_callback=None):
         start_timeout_s=st.jarvis_stt_start_timeout_s,
         provisional_s=st.jarvis_stt_provisional_s,
         energy_floor=ENERGY_FLOOR / 32768.0,
+        quiet_onset=quiet_onset_for_listen(),
         stt=stt,
         on_partial=lambda t: _publish_partial(t, False),
         on_provisional=lambda t: _publish_partial(t, True) if t else None,

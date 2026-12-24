@@ -2723,6 +2723,37 @@ the working tree was clean.
     the first call on each key, and Groq calls on reused connections. The
     classify flags stay unset until Kaustav picks ids from the LIVE catalogue
     and the preflight is taught to check them.
+- **fix(voice): a digitally silent mic hears his quiet commands.** Sprint
+  batch 2, P5, from the 000541 diagnosis.
+  - **What was wrong.** His Realtek rear-panel input reads a hub floor of
+    0.0000 between words. The onset threshold was then its clamp alone,
+    `ENERGY_FLOOR` 150/32768 = 0.0046. His quieter commands peaked at
+    0.0035-0.0043 and timed out.
+  - **The fix.**
+    - When the live floor is under `DIGITAL_SILENCE_FLOOR` (1e-4), the clamp
+      drops to `QUIET_MIC_ONSET` (0.0025): `onset_clamp`, and a new
+      `quiet_onset` argument on `capture_utterance`.
+    - `_listen_hub` passes `quiet_onset_for_listen()`, which returns None
+      when `JARVIS_STT_ENERGY_FLOOR` is set, so an explicit floor keeps the
+      old clamp.
+    - A mic with a measurable floor keeps its old threshold. Callers that do
+      not pass `quiet_onset` (every existing harness) are unchanged.
+  - **Proof.** New `test_quiet_mic_onset.py`, 11/11. Settings are kept off
+    `.env`.
+    - On a 0.0 floor, speech at 0.0035 and 0.0043 is captured, and the
+      threshold reads 0.0025. 0.0002 noise still times out.
+    - Floors 0.0005 and 0.002 give the same threshold as before.
+    - With `JARVIS_STT_ENERGY_FLOOR=150`, the quiet clamp is off and 0.0035
+      times out.
+    - `_listen_hub` passes it (AST).
+    - Against HEAD it scores 1/7: 0.0035 and 0.0043 time out at 0.00458.
+  - **Affected harnesses, all green:** `test_capture_threshold` 27/27,
+    `test_capture` 48/48, `test_voice_session` 69/69, `test_wake_kws` 42/42,
+    `test_barge_in` 93/93, `test_audio_hub` 45/45, `test_speech_engine`
+    124/124, `test_turn_latency_stages` 45/45.
+  - **UNPROVED LIVE.** His quiet commands should open a capture. The
+    `[EARS] TIMEOUT` line should read `onset_thr=0.0025` when the floor is
+    0.0000. A rise in false captures on a silent mic needs watching.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
