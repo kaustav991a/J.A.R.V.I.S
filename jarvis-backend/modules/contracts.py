@@ -175,6 +175,8 @@ class LatencyPayload(BaseModel):
     main_llm_ttft_ms: Optional[float] = None
     process_command_ms: Optional[float] = None
     tts_synth_ms: Optional[float] = None
+    tts_net_ms: Optional[float] = None      # the first clip: the cloud voice's reply
+    tts_decode_ms: Optional[float] = None   # the first clip: decode for the AEC reference
 
 
 class GesturePose(str, Enum):

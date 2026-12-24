@@ -2544,6 +2544,58 @@ the working tree was clean.
   - **UNPROVED LIVE.** With Ollama off, the next run should show
     `ollama_probe_ms` on at most one turn a minute, and an `[LLM]` line for
     every model call.
+- **perf(speaker): the wake-up tone plays during synthesis, and tts_synth_ms
+  is split into net and decode.** Sprint batch 1, P2, from the 000541
+  diagnosis.
+  - **What was wrong.**
+    - On all four stream turns in 000541, first_audio - first_sentence -
+      tts_synth came to 151-152 ms. That is `jarvis_tts_prepad_ms` (150).
+    - `_PygameOutput.start()` played a 30 Hz tone to wake a speaker idle for
+      2 s. It then slept the tone out before the first word, after the clip
+      was already synthesised.
+    - tts_synth_ms (1024 ms p50) did not say whether the time went to the
+      cloud voice or to the decode for the AEC reference.
+  - **The fix.**
+    - `begin_prepad()` starts the tone when the first clip's synthesis starts.
+      `start()` waits only for what is left of it, which is nothing once
+      synthesis is longer than the tone.
+    - A fast or cached clip still gets the full 150 ms wake-up.
+    - A tone more than 2 s old does not count, and the serial wake-up plays
+      as before. An output without `begin_prepad` (every test fake) is left
+      alone.
+    - The first clip also records `tts_net_ms` (the voice's reply, edge-tts or
+      the offline voice) and `tts_decode_ms` (the decode to 16 kHz PCM).
+      `tts_synth_ms` still covers both.
+    - Both steps are in `turn_timing.STEPS`, `LatencyPayload` and
+      `measure_latency.STEPS`.
+    - **AEC guard.** The decode stays before playback, so the clip's PCM is in
+      the AEC reference from its first sample. Moving it would let barge-in
+      hear his opening syllable as someone else talking.
+  - **Proof.** New `test_tts_prepad_overlap.py`, 21/21. It drives the real
+    `_PygameOutput` over a fake mixer. No sound, no network, and settings are
+    stubbed so `.env` is never read.
+    - A 200 ms clip: the tone starts inside synthesis, and the first word
+      follows synthesis by under 80 ms (measured 1 ms; HEAD 152 ms).
+    - A 30 ms clip still waits out the tone (150 ms).
+    - No tone when the speaker just talked, for the second clip, or with
+      prepad 0. A stale early tone falls back to the serial wake-up.
+    - The AEC reference: the PCM is decoded before `start()`, the first push
+      lands within one poll of play, and all 800 samples reach it.
+    - `tts_net_ms` 60 and `tts_decode_ms` 31 come from the first clip, not
+      the second. They are published, carried by the payload, and aggregated
+      by `measure_latency`.
+    - Against HEAD it scores 13/21.
+  - **Affected harnesses, all green:** `test_latency_paths` 60/60,
+    `test_capture_threshold` 27/27, `test_turn_latency_stages` 45/45,
+    `test_stall_monitor` 20/20, `test_barge_in` 93/93, `test_speech_engine`
+    124/124, `test_latency_soak` 45/45, `test_answer_provenance` 50/50,
+    `test_live_gate_session4` 100, `test_single_source` 27,
+    `test_speaker_errors` 5, `test_stream_turn` 52/52, `test_speculative`
+    63/63, `test_contracts` 68/68.
+  - **UNPROVED LIVE.** The next run should show first_audio - first_sentence -
+    tts_synth near 0 ms instead of ~151 ms. It should also show
+    `tts_net_ms` + `tts_decode_ms` in every turn that speaks. Barge-in on his
+    first syllable still needs his check.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

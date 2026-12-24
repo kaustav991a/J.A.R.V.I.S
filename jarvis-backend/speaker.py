@@ -256,29 +256,68 @@ class _PygameOutput:
 
     def __init__(self) -> None:
         self._last_audio = 0.0          # time.monotonic() when speech last played
+        self._prepad_end = 0.0          # when a tone begin_prepad started ends; 0 = none
 
-    def _prepad(self) -> None:
+    def _prepad_ms(self) -> int:
         try:
             from modules.config import get_settings
-            ms = int(get_settings().jarvis_tts_prepad_ms)
+            return int(get_settings().jarvis_tts_prepad_ms)
         except Exception:  # noqa: BLE001
-            ms = 150
-        if ms <= 0 or not pygame.mixer.get_init():
-            return
-        if time.monotonic() - self._last_audio < self._PREPAD_IDLE_S:
-            return                      # he was just talking: the speaker is awake
+            return 150
+
+    def _idle(self, now: float) -> bool:
+        return now - self._last_audio >= self._PREPAD_IDLE_S
+
+    def _play_tone(self, ms: int) -> bool:
+        """Start the sub-audible tone without waiting for it. False if it cannot play."""
         try:
             import numpy as np
             freq, size, channels = pygame.mixer.get_init()
             if abs(size) != 16:
-                return
+                return False
             n = int(freq * ms / 1000)
             tone = (np.sin(2 * np.pi * 30.0 * np.arange(n) / freq) * 40).astype(np.int16)   # ~-58 dBFS, 30 Hz
             buf = np.repeat(tone[:, None], channels, axis=1).tobytes()
             pygame.mixer.find_channel(True).play(pygame.mixer.Sound(buffer=buf))
-            time.sleep(ms / 1000.0)
+            return True
         except Exception as e:  # noqa: BLE001 -- a failed pre-pad must never cost the sentence
             _slog.warn("speaker pre-pad failed", err=f"{type(e).__name__}: {e}")
+            return False
+
+    def begin_prepad(self) -> None:
+        """Wake a sleeping speaker while the first clip is still synthesising.
+
+        WP-4.8 run 000541: the tone played only once the clip was ready, then
+        slept its 150 ms before the first word. first_audio - first_sentence -
+        tts_synth was 151-152 ms on every stream turn. Started here it plays
+        inside the synthesis, and start() waits only for what is left of it.
+        Never blocks; called from the event loop.
+        """
+        ms = self._prepad_ms()
+        if ms <= 0 or not pygame.mixer.get_init():
+            return
+        now = time.monotonic()
+        if not self._idle(now):
+            return                      # he was just talking: the speaker is awake
+        if self._play_tone(ms):
+            self._prepad_end = now + ms / 1000.0
+
+    def _prepad(self) -> None:
+        early, self._prepad_end = self._prepad_end, 0.0
+        now = time.monotonic()
+        if early and now - early < self._PREPAD_IDLE_S:
+            # begin_prepad already woke it: wait out only the rest of that tone,
+            # which is nothing once synthesis took longer than the tone.
+            if early > now:
+                time.sleep(early - now)
+            return
+        ms = self._prepad_ms()
+        if ms <= 0 or not pygame.mixer.get_init():
+            return
+        if not self._idle(now):
+            return                      # he was just talking: the speaker is awake
+        if self._play_tone(ms):
+            time.sleep(ms / 1000.0)
 
     def start(self, clip: _Clip) -> None:
         self._prepad()
@@ -306,6 +345,17 @@ _output = _PygameOutput()
 
 def _get_output():
     return _output
+
+
+def _begin_prepad() -> None:
+    """Wake a sleeping speaker while the first clip synthesises (begin_prepad).
+    An output without it (a test fake) is left alone; a fault never costs speech."""
+    try:
+        fn = getattr(_get_output(), "begin_prepad", None)
+        if fn is not None:
+            fn()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _set_output(out) -> None:
@@ -694,19 +744,21 @@ async def prewarm_phrases(phrases=CACHED_PHRASES) -> int:
     return n
 
 
-async def _synth_clip(text: str, pitch: str, rate: str) -> _Clip:
+async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> _Clip:
+    """`timed` = this is a voice turn's first clip: record tts_net_ms / tts_decode_ms."""
     if text in CACHED_PHRASES:
         hit = _PHRASE_CACHE.get(text)
         if hit is not None:
             return hit
-    clip = await _synth_clip_uncached(text, pitch, rate)
+    clip = await _synth_clip_uncached(text, pitch, rate, timed)
     if text in CACHED_PHRASES and clip.fmt == "mp3":
         _PHRASE_CACHE[text] = clip
     return clip
 
 
-async def _synth_clip_uncached(text: str, pitch: str, rate: str) -> _Clip:
+async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = False) -> _Clip:
     fmt = "mp3"
+    _net_ms = _turn_timing.stopwatch()
     try:
         audio = await _synth_mp3(text, pitch, rate)
         _note_cloud_voice_ok()
@@ -718,7 +770,15 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str) -> _Clip:
         audio = await asyncio.to_thread(_offline_wav, text)
         fmt = "wav"
         _note_offline_voice(e)
+    if timed:
+        _turn_timing.note_step("tts_net_ms", _net_ms(), first_only=True)
+    # The decode stays BEFORE playback: the AEC reference must hold the clip's
+    # PCM from its first sample, or barge-in hears his opening syllable as a
+    # stranger's voice. Only its cost is measured here.
+    _dec_ms = _turn_timing.stopwatch()
     pcm = await asyncio.to_thread(_decode_pcm16k, audio)
+    if timed:
+        _turn_timing.note_step("tts_decode_ms", _dec_ms(), first_only=True)
     if pcm is not None:
         dur = len(pcm) / 16000.0
     elif fmt == "wav":
@@ -811,11 +871,14 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
     first_synth = [True]
 
     def spawn(item: _Item):
-        aw = _synth_clip(item.text, item.pitch, item.rate)
-        if first_synth[0]:
+        first = first_synth[0]
+        aw = _synth_clip(item.text, item.pitch, item.rate, timed=first)
+        if first:
             # A voice turn's tts_synth_ms: the first clip's synthesis. A no-op
-            # outside a turn (turn_timing drops it).
+            # outside a turn (turn_timing drops it). The pre-pad tone plays
+            # during that synthesis instead of after it.
             first_synth[0] = False
+            _begin_prepad()
             aw = _turn_timing.timed(aw, "tts_synth_ms")
         t = asyncio.ensure_future(aw)
         synth_tasks.append(t)
