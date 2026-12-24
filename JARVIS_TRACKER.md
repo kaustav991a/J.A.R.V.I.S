@@ -3169,6 +3169,31 @@ the working tree was clean.
     and the log should show `his own clip gives it here` with a `lag_ms`. Then
     say "jarvis stop" over a long answer, and rest an open palm on the cursor
     while he speaks.
+- **perf(router): decide route before probing Ollama.** Pre-reset sprint batch
+  1, item b, from the 004205 run (defect 2). It finishes P1 `8b048d5`.
+  - **What was wrong.** `_route_order` asked Ollama first and decided after.
+    Turns are about a minute apart, so the 60 s cache had run out each time
+    and four of six LLM voice turns paid 601 to 900 ms. All 17 decisions in
+    that run came from rules that never read the answer.
+  - **The fix.**
+    - `_route_order` decides as if the local model were ready. Only a turn that
+      would then go local asks Ollama, and it decides again with the answer.
+    - A turn that skips the probe records `ollama_probe_ms: 0.0`, so the
+      latency table shows 0 instead of a gap.
+    - The probe, its two reuse windows, `_warm_local` and the boot preflight
+      are unchanged.
+  - **Proof.** `test_router_probe_telemetry.py`, 37/37 (14 new checks). Against
+    HEAD it scores 31/37. Five cloud turns 75 s apart made 4 probes before
+    and make none now.
+  - **Affected harnesses, all green:** router_warm 18, llm_failover 70,
+    cloud_breaker 32, nvidia_provider 51, urgency_budget 12, desk_fixes 93,
+    agent_core 47, tool_call 52, boot_preflight 109, screen_context 59,
+    live_gate_session2 168, live_gate_session4 100, ram_budget 49,
+    single_source 27, model_ids 8, llm_client_reuse 34, turn_context_parallel
+    24, turn_latency_stages 45, latency_paths 60, speculative 63,
+    groq_no_sdk_sleep 27.
+  - **UNPROVED LIVE.** With Ollama off, every conversation turn should show
+    `ollama_probe_ms` 0, and `classify_intent_ms` should drop by about 600 ms.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

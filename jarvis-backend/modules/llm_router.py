@@ -436,13 +436,22 @@ def _route_order(complexity: str, model: str | None, messages: list | None = Non
         return ["ollama"]
     if BRAIN_MODE == "local":
         return ["ollama"]
+    # Decide first, as if the local model were ready. Only a turn that would then go
+    # local needs to know whether it is. WP-4.8 run 004205: this probed first, and
+    # four of six voice turns paid 601-900 ms for an answer no rule looked at.
+    def decide(local_state: str) -> tuple[str, str]:
+        return _brain_mode.decide(
+            BRAIN_MODE, messages, complexity=complexity, max_tokens=max_tokens,
+            num_ctx=LOCAL_NUM_CTX, local_state=local_state, cold_wait=LOCAL_COLD_WAIT)
+
     state = "warm"
-    if BRAIN_MODE == "hybrid" and complexity != "heavy":
-        state = _local_state(model)
-    tier, why = _brain_mode.decide(
-        BRAIN_MODE, messages, complexity=complexity, max_tokens=max_tokens,
-        num_ctx=LOCAL_NUM_CTX, local_state=state, cold_wait=LOCAL_COLD_WAIT)
+    tier, why = decide(state)
     if BRAIN_MODE == "hybrid":
+        if tier == "local":
+            state = _local_state(model)
+            tier, why = decide(state)
+        else:
+            _turn_timing.note_step("ollama_probe_ms", 0.0)     # says "no probe", not "unknown"
         if state == "cold" and tier == "cloud" and "not loaded" in why:
             _warm_local(model)
         print(f"[ROUTER] hybrid -> {tier} ({why}).", flush=True)

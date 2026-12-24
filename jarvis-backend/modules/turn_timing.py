@@ -32,7 +32,8 @@ not the speculative stream, which runs in its own thread, or anything spoken
 before the turn began. Inside the turn:
 
   classify_intent_ms   time in brain.classify_intent (summed if it runs twice)
-  ollama_probe_ms      time in the router's GET /api/ps probe (summed)
+  ollama_probe_ms      time in the router's GET /api/ps probe (summed; 0 = the turn
+                       was routed without one, absent = a cached answer was reused)
   main_llm_ttft_ms     main streamed model call -> its first non-empty chunk
                        (includes any probe that call made)
   process_command_ms   a delegated turn: process_command run whole
