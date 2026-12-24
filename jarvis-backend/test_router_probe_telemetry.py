@@ -22,8 +22,10 @@ any turn. Each answered call now prints one `[LLM] <provider> answered
 model=<id> <n> ms (<kind>)` line.
 
 Fakes only: requests.get / requests.post and every provider leg are stubbed;
-nothing dials. The desk's .env is never loaded (dotenv is stubbed before
-groq_key_manager's import-time load_dotenv).
+nothing dials. The desk's .env is never loaded. dotenv is stubbed before
+groq_key_manager's import-time load_dotenv, and the settings are kept off the
+file: llm_router builds Settings at import (`_brain_settings`), and
+pydantic-settings would otherwise parse .env into it.
 """
 import contextlib
 import io
@@ -38,6 +40,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from modules import config as _config  # noqa: E402
+
+_config.Settings.model_config["env_file"] = None      # never parse the desk's .env
+_config.get_settings.cache_clear()
 _saved_dotenv = sys.modules.get("dotenv")
 sys.modules["dotenv"] = types.SimpleNamespace(load_dotenv=lambda *a, **k: False)
 try:

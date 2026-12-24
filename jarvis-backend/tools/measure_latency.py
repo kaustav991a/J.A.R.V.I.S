@@ -39,8 +39,9 @@ STAGES = ("wake_ms", "stt_ms", "first_token_ms", "first_sentence_ms", "first_aud
 # judged. action_ms is endpoint -> an action decision; the rest are per-step
 # DURATIONS inside the turn (modules.turn_timing.STEPS). Records from before
 # 2026-12-23 carry no `path` ("untagged"); they were all streamed turns.
-STEPS = ("action_ms", "classify_intent_ms", "ollama_probe_ms", "main_llm_ttft_ms",
-         "process_command_ms", "tts_synth_ms", "tts_net_ms", "tts_decode_ms")
+STEPS = ("action_ms", "classify_intent_ms", "ollama_probe_ms", "context_ms",
+         "main_llm_ttft_ms", "process_command_ms", "tts_synth_ms", "tts_net_ms",
+         "tts_decode_ms")
 TARGETS_MS = {"wake_ms": 300.0, "stt_ms": 400.0, "first_token_ms": 900.0,
               "first_sentence_ms": 900.0, "first_audio_ms": 1250.0}
 _LAT_RE = re.compile(r"\[VOICE_LATENCY\]\s*(\{.*\})")

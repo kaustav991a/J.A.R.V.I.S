@@ -36,6 +36,7 @@ before the turn began. Inside the turn:
   main_llm_ttft_ms     main streamed model call -> its first non-empty chunk
                        (includes any probe that call made)
   process_command_ms   a delegated turn: process_command run whole
+  context_ms           a streamed turn's memory reads, run alongside classify_intent
   tts_synth_ms         the first clip's synthesis
   tts_net_ms           ...of which: the voice's reply (edge-tts, or the offline voice)
   tts_decode_ms        ...of which: the decode to 16 kHz PCM for the AEC reference
@@ -60,7 +61,7 @@ _hook = threading.local()
 _turn: contextvars.ContextVar = contextvars.ContextVar("jarvis_voice_turn", default=None)
 
 #: The per-step durations a voice turn's latency record carries.
-STEPS = ("classify_intent_ms", "ollama_probe_ms", "main_llm_ttft_ms",
+STEPS = ("classify_intent_ms", "ollama_probe_ms", "context_ms", "main_llm_ttft_ms",
          "process_command_ms", "tts_synth_ms", "tts_net_ms", "tts_decode_ms")
 
 

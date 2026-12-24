@@ -2189,12 +2189,79 @@ def _spoken_channel_filter(sentence: str) -> str | None:
     return s
 
 
+_TURN_CTX_POOL = None
+_TURN_CTX_POOL_LOCK = threading.Lock()
+
+
+def _turn_ctx_pool():
+    """The bounded pool that fetches a streamed turn's context (lazy)."""
+    global _TURN_CTX_POOL
+    with _TURN_CTX_POOL_LOCK:
+        if _TURN_CTX_POOL is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _TURN_CTX_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="turn-ctx")
+        return _TURN_CTX_POOL
+
+
+def _start_turn_context(user_text: str, active_user: str):
+    """Start a streamed turn's memory reads; returns a join() for after classify.
+
+    WP-4.8 run 000541: the semantic and episodic recalls, then classify_intent
+    (1758 ms p50, an LLM call), then the long-term memory read all ran one
+    after another before the prompt could be built. The reads do not depend on
+    the classification, so they now run while classify_intent waits on its
+    model.
+
+    The two Chroma reads stay in ONE worker, one after the other. Both
+    collections live in the same on-disk store, and concurrent reads through
+    that client have never been exercised here; overlapping them with classify
+    is the saving anyway. The SQLite read opens its own connection per call
+    (memory_manager.get_relevant_memories), so it gets a worker of its own.
+
+    join() returns (semantic, episodic, ltm_records) and records context_ms:
+    the wall time from the start to the last read finishing. An exception
+    raised by a read (MemoryLockedError) is raised again by join(), as it was
+    when the reads ran inline.
+    """
+    import contextvars
+    import time as _time
+    pool = _turn_ctx_pool()
+    started = _time.perf_counter()
+    done_at = [started, started]
+
+    def _chroma_reads():
+        try:
+            return (memory.recall_semantic_context(active_user, user_text, n_results=2),
+                    episodic_memory.recall_past_sessions(active_user, user_text))
+        finally:
+            done_at[0] = _time.perf_counter()
+
+    def _ltm_read():
+        try:
+            return memory_manager.get_balanced_memories_for_prompt(active_user, total_limit=14)
+        finally:
+            done_at[1] = _time.perf_counter()
+
+    chroma = pool.submit(contextvars.copy_context().run, _chroma_reads)
+    ltm = pool.submit(contextvars.copy_context().run, _ltm_read)
+
+    def join():
+        try:
+            semantic, episodic = chroma.result()
+            records = ltm.result()
+        finally:
+            if chroma.done() and ltm.done():
+                _turn_timing.note_step("context_ms", (max(done_at) - started) * 1000.0)
+        return semantic, episodic, records
+
+    return join
+
+
 def _stream_turn_messages(user_text: str, active_user: str, is_locked: bool):
     """Prompt for the streamed turn — the same ingredients as process_stream.
 
     Returns (messages, temperature, deterministic_action)."""
-    semantic_context = memory.recall_semantic_context(active_user, user_text, n_results=2)
-    episodic_context = episodic_memory.recall_past_sessions(active_user, user_text)
+    _join_context = _start_turn_context(user_text, active_user)
     visual_ctx = "Optical sensors offline."
     try:
         from ambient_vision import vision_is_fresh
@@ -2230,7 +2297,7 @@ def _stream_turn_messages(user_text: str, active_user: str, is_locked: bool):
                 or _should_force_action_json(user_text):
             classification["brevity_mode"] = False
 
-    _ltm_records = memory_manager.get_balanced_memories_for_prompt(active_user, total_limit=14)
+    semantic_context, episodic_context, _ltm_records = _join_context()
     _ltm_block = memory_manager.format_memory_block(_ltm_records)
 
     deterministic_action = _should_force_action_json(user_text)

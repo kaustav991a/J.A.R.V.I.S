@@ -172,6 +172,7 @@ class LatencyPayload(BaseModel):
     action_ms: Optional[float] = None
     classify_intent_ms: Optional[float] = None
     ollama_probe_ms: Optional[float] = None
+    context_ms: Optional[float] = None      # memory reads, alongside classify_intent
     main_llm_ttft_ms: Optional[float] = None
     process_command_ms: Optional[float] = None
     tts_synth_ms: Optional[float] = None

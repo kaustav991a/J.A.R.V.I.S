@@ -2524,7 +2524,11 @@ the working tree was clean.
       chunk. OpenRouter and NVIDIA name the list model that actually
       answered.
   - **Proof.** New `test_router_probe_telemetry.py`, 23/23. Nothing dials, and
-    `dotenv` is stubbed so the desk's `.env` is never loaded.
+    `dotenv` is stubbed.
+    - **Correction (made in the P3 commit).** As first committed, the harness
+      still let `llm_router`'s import-time `Settings()` (`_brain_settings`,
+      `llm_router.py:110`) parse `.env` through pydantic-settings. No value
+      was printed or used. It now sets `env_file` to None first.
     - A refused probe is made once in 60 s, and the next turn records no
       `ollama_probe_ms`. It probes again at 61 s.
     - warm is re-probed after 5 s. `_warm_local` and a local answer both clear
@@ -2596,6 +2600,54 @@ the working tree was clean.
     tts_synth near 0 ms instead of ~151 ms. It should also show
     `tts_net_ms` + `tts_decode_ms` in every turn that speaks. Barge-in on his
     first syllable still needs his check.
+- **perf(brain): a streamed turn reads its memory while classify_intent
+  waits, and records context_ms.** Sprint batch 1, P3, from the 000541
+  diagnosis.
+  - **What was wrong.** `_stream_turn_messages` ran four things one after
+    another before it could build the prompt:
+    - the semantic recall (Chroma)
+    - the episodic recall (Chroma)
+    - classify_intent, an LLM call at 1758 ms p50
+    - the long-term memory read (SQLite)
+  - **The fix.** `_start_turn_context` starts the reads on a bounded pool
+    (`turn-ctx`, 4 workers, lazy) before classify_intent. Its `join()` runs
+    after classify, before `build_dynamic_prompt`.
+    - The two Chroma reads share one worker and run one after the other. Both
+      collections live in the same on-disk store, and concurrent reads
+      through it have never been exercised here. Overlapping them with
+      classify is the saving either way.
+    - The SQLite read gets its own worker. `get_relevant_memories` opens a
+      connection per call. The DEK cache can race only to the same value
+      (DPAPI unwrap, stateless AES-GCM).
+    - **Persona stays inline, against the spec.** `get_persona_instructions`
+      returns constant strings (`brain.py:1234-1261`); it has no I/O to hide.
+    - Each read runs in `contextvars.copy_context()`. The collaborators are
+      looked up as module globals at call time, so the harness fakes still
+      apply.
+    - A read's exception (MemoryLockedError) is raised again by `join()`, as
+      it was inline.
+    - `context_ms` is the reads' wall time. It is in `turn_timing.STEPS`,
+      `LatencyPayload` and `measure_latency.STEPS`.
+  - **Proof.** New `test_turn_context_parallel.py`, 24/24. Settings are kept
+    off `.env`.
+    - classify 200 ms + reads 200 ms finish in 0.201 s. HEAD takes 0.601 s.
+    - The reads run on `turn-ctx` inside classify's span, and classify stays
+      in the caller. The Chroma reads share a worker and do not overlap.
+    - The `build_dynamic_prompt` arguments and the messages are identical,
+      slot by slot.
+    - context_ms 200.7 is recorded, and classify_intent_ms stays its own. A
+      locked store still raises. There is one pool, of 4 workers.
+    - context_ms is published and aggregated.
+    - Against HEAD it scores 14/24.
+  - **Affected harnesses, all green** (35): `test_stream_turn` 52/52,
+    `test_speculative` 63/63, `test_conversational_truthfulness` 151,
+    `test_intent_fallback` 22, `test_user_memory_isolation` 21/21,
+    `test_partner_log_privacy` 3/3, `test_screen_error_intent` 59/59,
+    `test_latency_paths` 60/60, `test_turn_latency_stages` 45/45,
+    `test_romanise_nudge` 15, `test_claims_guard` 103,
+    `test_live_gate_session2` 168, and 23 more that import brain.
+  - **UNPROVED LIVE.** The next run should show `context_ms` on stream turns,
+    and first_token should drop by the reads' former serial cost.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
