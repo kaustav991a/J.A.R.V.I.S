@@ -931,7 +931,7 @@ class ActionEngine:
         elif action == "gmail_reply":
             return await asyncio.to_thread(self._gmail_reply, target)
         elif action == "check_calendar":
-            return await asyncio.to_thread(self._check_calendar)
+            return await asyncio.to_thread(self._check_calendar, target)
         elif action == "create_event":
             return await asyncio.to_thread(self._create_event, target)
         elif action == "clear_schedule":
@@ -1743,11 +1743,13 @@ class ActionEngine:
             print(f"[ACTION ENGINE] gmail_read_unread failed: {e}")
             return "I couldn't retrieve your unread emails, Sir."
     
-    def _check_calendar(self) -> str:
+    def _check_calendar(self, target: str = "") -> str:
         try:
             from modules.calendar_agent import CalendarAgent
             agent = CalendarAgent()
-            return agent.get_summary_string()
+            # The target picks the day ("tomorrow", "week", a weekday). It was
+            # dropped here, so tomorrow was answered with today (run 000541).
+            return agent.get_schedule_for(target)
         except Exception as e:
             print(f"[ACTION ENGINE] Calendar check failed: {e}")
             return "I'm unable to access your calendar at the moment, Sir."

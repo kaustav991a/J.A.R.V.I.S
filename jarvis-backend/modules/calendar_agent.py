@@ -8,14 +8,18 @@ Changes from Phase 6:
     (utcnow() is deprecated in Python 3.12+).
   - Day-boundary queries now computed in IST (UTC+5:30) so midnight–5:30am
     events are not silently dropped.
-  - Singleton service client — built once, reused across calls.
+  - One service client PER THREAD (sprint batch 2 P9; it was a process-wide
+    singleton, which httplib2 cannot share across threads).
   - get_summary_string() added for TTS-direct action_engine call.
+  - get_schedule_for(target) routes "today" / "tomorrow" / "week" / a weekday
+    or ISO date to the right window (sprint batch 2 P9).
   - get_week_preview() added for Morning Briefing (Phase 7).
   - Event strings now include event IDs in structured output so the brain can
     reference specific events by name for cancellation.
 """
 import datetime
 import re
+import threading
 from typing import Optional
 from googleapiclient.discovery import build
 from modules.google_auth import (get_google_credentials, is_google_configured,
@@ -24,15 +28,20 @@ from modules.google_auth import (get_google_credentials, is_google_configured,
 # IST offset (UTC+5:30)
 _IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
-# Module-level singleton
-_service_singleton = None
+# One Calendar service PER THREAD. httplib2, the transport under
+# googleapiclient, is not thread-safe. One service shared by the HUD widget,
+# the proactive agent and voice turns put two requests on one connection at
+# once, and the TLS stream came apart: [SSL: WRONG_VERSION_NUMBER] (WP-4.8 run
+# 000541). Each build() makes its own AuthorizedHttp, so a service per thread
+# is an http per thread.
+_tls = threading.local()
 
 
 def _get_service():
-    """Return a cached Google Calendar service, building it on first call."""
-    global _service_singleton
-    if _service_singleton is not None:
-        return _service_singleton
+    """Return this thread's Google Calendar service, building it on first use."""
+    service = getattr(_tls, "service", None)
+    if service is not None:
+        return service
 
     creds = get_google_credentials()
     if not creds:
@@ -40,23 +49,76 @@ def _get_service():
         return None
 
     try:
-        _service_singleton = build("calendar", "v3", credentials=creds)
-        print("[CALENDAR_WIDGET] Google Calendar service initialised (first call — singleton cached).", flush=True)
-        return _service_singleton
+        service = build("calendar", "v3", credentials=creds)
+        _tls.service = service
+        print(f"[CALENDAR_WIDGET] Google Calendar service initialised for thread "
+              f"{threading.current_thread().name}.", flush=True)
+        return service
     except Exception as e:
         print(f"[CALENDAR] Failed to build service: {e}", flush=True)
         return None
 
 
-def _ist_day_bounds() -> tuple[str, str]:
+def reset_service() -> None:
+    """Forget this thread's service, so the next call builds a fresh one."""
+    _tls.__dict__.pop("service", None)
+
+
+def _ist_day_bounds(day_offset: int = 0) -> tuple[str, str]:
     """
-    Return (timeMin, timeMax) RFC3339 strings for today in IST.
+    Return (timeMin, timeMax) RFC3339 strings for one IST day: today, or
+    `day_offset` days from it.
     Fixes the UTC-boundary bug that dropped midnight–5:30am IST events.
     """
     now_ist = datetime.datetime.now(_IST)
-    start   = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+    start   = (now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+               + datetime.timedelta(days=day_offset))
     end     = start + datetime.timedelta(days=1)
     return start.isoformat(), end.isoformat()
+
+
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def resolve_target(target: str, today: Optional[datetime.date] = None):
+    """Read a check_calendar target. Returns ("week", None, "this week") or
+    ("day", offset_days, label), the label being how the reply names the day.
+    Anything it cannot read is today, as every target was before."""
+    today = today or datetime.datetime.now(_IST).date()
+    t = re.sub(r"[^a-z0-9\- ]", " ", (target or "").lower())
+    t = re.sub(r"\s+", " ", t).strip()
+
+    def _day(offset: int):
+        if offset == 0:
+            return ("day", 0, "today")
+        if offset == 1:
+            return ("day", 1, "tomorrow")
+        if offset == -1:
+            return ("day", -1, "yesterday")
+        when = today + datetime.timedelta(days=offset)
+        return ("day", offset, f"on {when.strftime('%A')}, {when.strftime('%B')} {when.day}")
+
+    if "day after tomorrow" in t:
+        return _day(2)
+    if "tomorrow" in t:
+        return _day(1)
+    if "yesterday" in t:
+        return _day(-1)
+    if re.search(r"\b(?:week|7 days|seven days)\b", t):
+        return ("week", None, "this week")
+    m = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", t)
+    if m:
+        try:
+            return _day((datetime.date(*map(int, m.groups())) - today).days)
+        except ValueError:
+            pass
+    for idx, name in enumerate(_WEEKDAYS):
+        if re.search(rf"\b{name}\b", t):
+            offset = (idx - today.weekday()) % 7
+            if offset == 0 and re.search(r"\bnext\b", t):
+                offset = 7
+            return _day(offset)
+    return _day(0)
 
 
 def _format_event_time(start_str: str) -> tuple[str, bool]:
@@ -82,19 +144,38 @@ class CalendarAgent:
 
     # ── Public query methods ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _unavailable() -> str:
+        # "not configured yet" was the only sentence here, and with a REVOKED
+        # token it is false in the direction that matters: it reads as a
+        # feature never set up, so nothing gets re-authorised and every day
+        # after this one is answered the same way.
+        if needs_reauth():
+            return unauthorised_reply("your calendar")
+        return "Calendar integration is not configured yet, Sir."
+
+    def get_schedule_for(self, target: str = "") -> str:
+        """TTS-ready answer for a check_calendar target: "today", "tomorrow",
+        "week", a weekday or an ISO date. WP-4.8 run 000541: he asked about
+        tomorrow, the target was dropped, and he was told today was clear."""
+        kind, offset, label = resolve_target(target)
+        if kind == "week":
+            if not _get_service():
+                return self._unavailable()
+            return self.get_week_preview() or "I couldn't read your calendar for the week, Sir."
+        return self.get_day_schedule(offset, label)
+
     def get_today_schedule(self) -> str:
         """TTS-ready summary of today's events (IST day boundaries)."""
+        return self.get_day_schedule(0, "today")
+
+    def get_day_schedule(self, day_offset: int = 0, day_label: str = "today") -> str:
+        """TTS-ready summary of one IST day's events, named by `day_label`."""
         service = _get_service()
         if not service:
-            # "not configured yet" was the only sentence here, and with a REVOKED
-            # token it is false in the direction that matters: it reads as a
-            # feature never set up, so nothing gets re-authorised and every day
-            # after this one is answered the same way.
-            if needs_reauth():
-                return unauthorised_reply("your calendar")
-            return "Calendar integration is not configured yet, Sir."
+            return self._unavailable()
         try:
-            time_min, time_max = _ist_day_bounds()
+            time_min, time_max = _ist_day_bounds(day_offset)
             events_result = service.events().list(
                 calendarId="primary",
                 timeMin=time_min,
@@ -106,7 +187,7 @@ class CalendarAgent:
 
             events = events_result.get("items", [])
             if not events:
-                return "Your calendar is clear today, Sir. No scheduled events."
+                return f"Your calendar is clear {day_label}, Sir. No scheduled events."
 
             event_strings = []
             for event in events:
@@ -118,7 +199,7 @@ class CalendarAgent:
 
             count = len(events)
             plural = "s" if count != 1 else ""
-            return f"You have {count} event{plural} today: {', '.join(event_strings)}."
+            return f"You have {count} event{plural} {day_label}: {', '.join(event_strings)}."
 
         except Exception as e:
             print(f"[CALENDAR] Error fetching schedule: {e}", flush=True)

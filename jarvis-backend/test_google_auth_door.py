@@ -202,7 +202,7 @@ def _say(module_name: str, call):
 
 def test_an_unauthorised_calendar_says_so_rather_than_clear():
     from modules import calendar_agent
-    calendar_agent._service_singleton = None
+    calendar_agent.reset_service()       # a service per thread since sprint batch 2 P9
     said = _say("calendar", lambda: calendar_agent.CalendarAgent().get_today_schedule())
     check("authorisation has expired" in said,
           f"the calendar names the cause: {said!r}")

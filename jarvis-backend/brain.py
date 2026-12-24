@@ -248,7 +248,7 @@ GMAIL ROUTING RULES — ABSOLUTE:
 5. NEVER use check_email or send_email for new requests — use gmail_read_unread and gmail_send respectively.
 6. For gmail_send: ALWAYS populate all three fields (to, subject, body) before emitting the action. If the user hasn't provided a recipient, ask for it FIRST in Mode 1 before emitting the action JSON.
 7. OUTGOING EMAIL VOICE — ABSOLUTE (gmail_send, gmail_reply, legacy send_email): The subject and body are the exact text delivered from the user’s Gmail to the recipient(s). Draft them as **the principal writing to those people**—first person toward the addressee, with a normal greeting/sign-off when appropriate. **Never** draft as J.A.R.V.I.S. reporting to the user: no "Sir", no Butler-to-Stark phrasing, no content that only fits a voice session (bad example mailed to a client: "I am not available, Sir" — good: "I’m not available …" or "I won’t be available …" speaking to the recipient). gmail_reply bodies MUST follow the same rule.
-- "check_calendar": today's events. target="today".
+- "check_calendar": events for a day. target="today"|"tomorrow"|"week"|a weekday.
 - "create_event": target=event description.
 - "clear_schedule": target="today".
 - "find_file": target=filename/query.
@@ -389,7 +389,7 @@ CORE ACTIONS (always available):
 - "search_documents": semantic search over the user's OWN indexed notes/documents. target=query.
 - "morning_briefing": health+calendar+email digest. target="". AUTO.
 - "check_vitals": health metrics (voice/readout only). target="vitals".
-- "check_calendar": today's events. target="today". | "create_event": target=event description. | "clear_schedule": target="today".
+- "check_calendar": events for a day. target="today"|"tomorrow"|"week"|a weekday. | "create_event": target=event description. | "clear_schedule": target="today".
 - "find_file": target=filename/query. | "create_note": target="Title: Content".
 - "read_screen": OCR the screen. target="screen".
 - "look": ONE look through the desk camera. "can you see me"/"what am I holding"/"look at this". target=his question verbatim. Never claim to see without it.

@@ -94,7 +94,7 @@ ACTIONS = [
      '- "check_vitals": health metrics (voice/readout only). target="vitals".',
      "how am I doing health, my steps, heart rate, my vitals, fitness readout"),
     ("check_calendar", "core",
-     '- "check_calendar": today\'s events. target="today". | "create_event": target=event description. | "clear_schedule": target="today".',
+     '- "check_calendar": events for a day. target="today"|"tomorrow"|"week"|a weekday. | "create_event": target=event description. | "clear_schedule": target="today".',
      "what's on my calendar, my schedule today, any meetings, add an event, schedule a meeting, clear my schedule"),
     ("find_file", "core",
      '- "find_file": target=filename/query.',

@@ -146,7 +146,7 @@ COMMS & LIFE
 - read_email / gmail_read_unread: read mail. target=""
 - send_email / gmail_send: target="recipient | subject | body"
 - gmail_reply: target="message_id | body"   - search_email: target="query"
-- check_calendar: target="today"|"week"   - create_event: target="title | when"
+- check_calendar: target="today"|"tomorrow"|"week"   - create_event: target="title | when"
 - check_vitals: target=""   - morning_briefing: target=""
 - telegram_send_file: send a file to the operator. target="filepath" or {"path":..,"caption":..}
 CODE / FILES (headless — never GUI)

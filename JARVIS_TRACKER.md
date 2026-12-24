@@ -2914,6 +2914,65 @@ the working tree was clean.
   - **UNPROVED LIVE.** "ok" after a screen read should get "Very good, Sir."
     with no `[BRAIN] screen intent` line. The run 000541 phrasing should log
     `screen intent: forcing read_screen`.
+- **fix(calendar): "tomorrow" reads tomorrow, and no two threads share one
+  Calendar connection.** Sprint batch 2, P9, from the 000541 run.
+  - **What was wrong.**
+    - He asked about tomorrow. The engine dispatched `self._check_calendar()`
+      without its target, and `_check_calendar` called
+      `get_summary_string()` (today). He was told his calendar was clear
+      today.
+    - The Calendar service was a process-wide singleton. httplib2, under
+      googleapiclient, is not thread-safe. The HUD widget, the proactive
+      agent and voice turns used it at once, and the TLS stream came apart:
+      `[SSL: WRONG_VERSION_NUMBER]`.
+  - **The fix.**
+    - `action_engine` passes `target` to `_check_calendar`, which calls the
+      new `CalendarAgent.get_schedule_for(target)`.
+    - `resolve_target` reads today, tomorrow, yesterday, day after tomorrow,
+      week, a weekday (with "next") or an ISO date. Anything else is today,
+      as every target was before.
+    - `get_day_schedule(offset, day_label)` queries that IST day and names it
+      in the reply: "clear tomorrow", "2 events on Friday, December 25".
+      Today's sentences are unchanged. "week" uses `get_week_preview`.
+      Without credentials it still says not-configured, or names the expired
+      token.
+    - `_get_service` keeps one service per thread (`threading.local`).
+      Each `build()` makes its own AuthorizedHttp. `reset_service()` replaces
+      the old `_service_singleton = None` reset.
+    - The prompt docs say what the target can be: brain.py (both action
+      tables), the action_router shelf line and planner.py now list
+      today|tomorrow|week|a weekday.
+    - Not changed: the agent-tool registry's `check_calendar` takes no
+      parameters (pinned by `test_agent_schema`), so the agent loop still
+      asks for today.
+  - **Proof.** New `test_calendar_target_threads.py`, 19/19. A socket
+    guard refuses every connection, the credentials are fake, and Settings
+    are kept off `.env`: 0 `Settings()` builds.
+    - The engine method, lifted from source, queries 25 Dec 00:00 to 26 Dec
+      00:00 IST for "tomorrow". It says "You have 2 events tomorrow: ..." or
+      "Your calendar is clear tomorrow".
+    - today, "" and "my schedule" keep today's window and sentence.
+    - Week is seven days. Weekday, "next", ISO date and "day after
+      tomorrow" resolve. The no-service sentences still hold.
+    - Four threads get four services and four http objects. A real offline
+      `build()` from the static discovery document gives two threads two
+      AuthorizedHttp objects. Each thread's second call waits on a barrier,
+      so a shared cache cannot pass by racing.
+    - Against HEAD it scores 1/12: a TypeError on the target, and one shared
+      Resource for both threads.
+    - Writing it caught a real bug: the event loop's own `label` variable
+      overwrote the day label.
+    - `test_google_auth_door.py` now calls `reset_service()`, 27/27.
+  - **Affected harnesses, all green:** `test_dry_engine` 50/50,
+    `test_agent_schema` 27/27, `test_agent_tools` 50/50,
+    `test_agent_wave1` 20/20, `test_agent_wave3` 22/22,
+    `test_reference_compliance` 32, `test_schedule_claims` 67/67,
+    `test_answer_provenance` 50/50, `test_shelf_preload` 46.
+  - **Full suite after P9 (end of sprint batch 2, P5-P9):** `184/184
+    harnesses green | 7102 checks passed, 0 failed | 399.7s`.
+  - **UNPROVED LIVE.** "what's on tomorrow" should answer for tomorrow. The
+    log should show one `service initialised for thread` line per worker
+    thread and no `WRONG_VERSION_NUMBER`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
