@@ -214,12 +214,14 @@ _SCREEN_ERR_RE = re.compile(
     # "this python error", "these warnings"
     r"\b(?:this|that|these|those) (?:\w+ )?" + _SCREEN_ERR_NOUN + r"\b|"
     # "the error on my screen", "error in the terminal"
-    r"\b" + _SCREEN_ERR_NOUN + r" (?:on|in) (?:my|the|this) "
+    # ("my own screen" counts too: WP-4.8 run 000541 said "error you can see
+    # on my own screen", and the extra word broke every form below.)
+    r"\b" + _SCREEN_ERR_NOUN + r" (?:on|in) (?:my|the|this)(?: own)? "
     r"(?:screen|monitor|display|terminal|console|window)\b|"
     # "check it on the screen", "see on the screen", "read what's on my screen"
-    r"\b(?:read|check|see|scan|look)\b(?: \w+){0,4} (?:on|at) (?:my|the) screen\b|"
-    r"\b(?:read|check|scan) (?:my|the) screen\b|"
-    r"\bwhat(?:'?s| is) on (?:my|the) screen\b")
+    r"\b(?:read|check|see|scan|look)\b(?: \w+){0,4} (?:on|at) (?:my|the)(?: own)? screen\b|"
+    r"\b(?:read|check|scan) (?:my|the)(?: own)? screen\b|"
+    r"\bwhat(?:'?s| is) on (?:my|the)(?: own)? screen\b")
 _SCREEN_ERR_NEGATE_RE = re.compile(
     r"\b(?:don'?t|do not|never|ignore|stop|without|forget)\b")
 _SCREEN_ERR_MAX_CHARS = 100
@@ -234,6 +236,26 @@ def screen_error_intent(user_text: str) -> bool:
     return bool(_SCREEN_ERR_RE.search(text)) and not _SCREEN_ERR_NEGATE_RE.search(text)
 
 
+# A bare acknowledgement asks for nothing, so it is answered here: no model, no
+# action. WP-4.8 run 000541: after a read_screen turn he said "ok", the model
+# saw "[Executed: read_screen. Done.]" as the last thing it had done, and ran
+# the read again. Only the WHOLE utterance counts. "ok fix this error", "okay
+# open chrome" and "ok mute the tv" are commands, and never match. Yes/no words
+# are left out on purpose: those answer questions.
+_ACK_WORD = (r"(?:ok(?:ay)?|okey|alright|all right|got it|thanks|thank you|cool|"
+             r"great|perfect|noted|understood|fine|nice)")
+_BARE_ACK_RE = re.compile(
+    r"(?:(?:hey )?jarvis )?" + _ACK_WORD + r"(?: " + _ACK_WORD + r")?(?: (?:jarvis|sir))?")
+ACK_REPLY = "Very good, Sir."
+
+
+def bare_ack(user_text: str) -> bool:
+    """True when the whole utterance is an acknowledgement and nothing more."""
+    text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    return bool(text) and bool(_BARE_ACK_RE.fullmatch(text))
+
+
 def match(user_text: str):
     """Return a fast-path directive dict, or None to defer to the brain."""
     if not user_text:
@@ -245,6 +267,10 @@ def match(user_text: str):
     if explicit_lock(user_text):
         return {"action": {"action_type": "os_control", "target": "lock_screen"},
                 "say": "Locking down, Sir."}
+    if bare_ack(user_text):
+        # "ack" lets the voice door hand it to the model after all when the
+        # last reply asked him something ("Shall I open it?" "Okay.").
+        return {"say": ACK_REPLY, "ack": True}
     norm = _normalise(user_text)
     if not norm or len(norm) > 40:   # trivial commands are short
         return None

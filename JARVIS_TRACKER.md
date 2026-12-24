@@ -2860,6 +2860,60 @@ the working tree was clean.
   - **UNPROVED LIVE.** In the next Step 7, a short blur while he looks at
     his hand should not drop control. Every lost hold should show one
     `owner hold released: reason=...` line.
+- **fix(fast_path): "ok" is acknowledged, not obeyed, and "my own screen" is
+  his screen.** Sprint batch 2, P8, from the 000541 run.
+  - **What was wrong.**
+    - After a read_screen turn he said "ok". The model saw `[Executed:
+      read_screen. Done.]` as the last thing it had done, and read the
+      screen again.
+    - "error you can see on my own screen" went to the model. Every
+      screen-pointer form in `screen_error_intent` wanted "my screen" or
+      "the screen", so "own" broke them all.
+  - **The fix.**
+    - `fast_path.bare_ack` matches a whole utterance that is only an
+      acknowledgement, optionally with "jarvis"/"sir": ok, okay, alright,
+      all right, got it, thanks, thank you, cool, great, perfect, noted,
+      understood, fine, nice. Two of them may be combined.
+    - `match()` answers it with `ACK_REPLY` ("Very good, Sir.") and
+      `"ack": True`. There is no action, and no model is asked.
+    - **Guardrail.** "ok fix this error", "okay open chrome" and "ok mute
+      the tv" never match. `_PREFIX_RE` still strips the "ok", so "ok mute"
+      and "ok lock the screen" stay commands. Yes/no words are left out
+      because they answer questions. Pending governance and notepad answers
+      are read before `match()` on every door (main.py:4321, :2915, :2464),
+      so an "okay" there is unaffected.
+    - **Added beyond the spec, on the voice door only.** If JARVIS's last
+      reply ended with "?", the bare "okay" is his answer, and
+      `process_command_stream` hands it to the model. The remote and
+      backdoor doors call `match()` directly and get the plain
+      acknowledgement.
+    - The screen regex accepts `(?: own)?` in all four my/the-screen forms.
+  - **Proof.** New `test_fast_path_ack.py`, 50/50. Settings are kept off
+    `.env`: one `Settings()` build at the llm_router import, with
+    `env_file=None`.
+    - 17 acknowledgement forms are answered with no action. 14 commands and
+      answers are not, including the three named in the spec.
+    - Five "my own screen" phrasings read the screen. "don't read my own
+      screen" does not.
+    - Through `process_command_stream` with the real `match()`, "ok" after
+      a read_screen stub makes no action and zero model or classifier
+      calls, and speaks one line.
+    - "okay" after "Shall I open it?" reaches the model.
+    - "error you can see on my own screen" is one read_screen with zero
+      model calls.
+    - "okay open chrome" reaches the model.
+    - Against HEAD it scores 24/50: every acknowledgement form returned
+      None, and "my own screen" did not read the screen.
+  - **Affected harnesses, all green:** `test_latency_paths` 60/60,
+    `test_screen_error_intent` 59/59, `test_stream_turn` 52/52,
+    `test_turn_latency_stages` 45/45, `test_partner_log_privacy` 3/3,
+    `test_speculative` 63/63, `test_user_memory_isolation` 21/21,
+    `test_desk_fixes` 93/93, `test_soft_lock_exit` 31/31, `test_voice_lock`
+    57, `test_perception_proc` 91/91, `test_face_gate` 21/21,
+    `test_claims_guard` 103, `test_confirm_path` 81.
+  - **UNPROVED LIVE.** "ok" after a screen read should get "Very good, Sir."
+    with no `[BRAIN] screen intent` line. The run 000541 phrasing should log
+    `screen intent: forcing read_screen`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

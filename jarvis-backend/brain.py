@@ -2404,6 +2404,16 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
 
     # ── 1. deterministic lane first ─────────────────────────────────────────
     _fp = fast_path.match(user_text)
+    if _fp is not None and _fp.get("ack"):
+        # A bare "okay" right after JARVIS asked him something is his answer,
+        # not an acknowledgement: the model hears it.
+        try:
+            _last = next((str(m.get("content") or "") for m in reversed(
+                memory.get_working_memory(active_user)) if m.get("role") == "assistant"), "")
+        except Exception:  # noqa: BLE001
+            _last = ""
+        if _last.rstrip().endswith("?"):
+            _fp = None
     if _fp is not None and not persist:
         yield ("final", "")
         return
