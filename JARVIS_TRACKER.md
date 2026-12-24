@@ -3222,7 +3222,7 @@ the working tree was clean.
     to a request (USER, CONFIRM). Neither is a routine line.
   - **Known limit.** The absence lock lifts when the camera names him. If the
     camera dies while he is away, routine lines stay HUD-only until it is back.
-  - **Proof.** `test_absence_gate.py`, 80/80. Against HEAD it scores 32/80 and
+  - **Proof.** `test_absence_gate.py`, 80/80. Against HEAD it scores 33/80 and
     replays the night: both 1 AM lines are spoken there.
   - **Affected harnesses, all green:** orchestrator 59, proactive_return 29,
     proactive_rules 134, presence_grace 18, return_greeting 22,
@@ -3262,6 +3262,56 @@ the working tree was clean.
     review_batch5 72, ambient_presence 62, governor 28.
   - **UNPROVED LIVE.** With nothing going on, SYSTEM_LOG should type one line
     per daemon after start and then stay still.
+- **fix(stt): log empty capture stats, skip own TTS tail, and speak brief retry
+  once.** Pre-reset sprint batch 1, item g, from the 004205 run (defect 6).
+  - **What was wrong.** Six captures ended with no transcript (`H:168`,
+    `H:355`, `H:520`, `H:612`, `H:635`, `H:685`). The log said nothing about
+    what had been recorded, and J.A.R.V.I.S. said nothing to Kaustav. Three of
+    them (`H:168`, `H:355`, `H:685`) opened right after a barge-in. The audio
+    handed to the recorder starts 50 ms before the cut, so the end of his own
+    line counted as the start of a command.
+  - **The fix.**
+    - The "no transcript" line now carries the capture's length, the speech in
+      it, its peak and its RMS (`capture=`, `speech=`, `peak=`, `rms=`), on the
+      hub and on the legacy microphone.
+    - `speaker.quiet_for()` says how long ago his voice was last audible.
+      Nothing in the first 0.5 s after his last sound starts a capture, neither
+      in the handed-over audio nor live. If Kaustav talks through that time and
+      goes on, the capture keeps every syllable. A TIMEOUT line names the part
+      that was ignored (`own_tail=`).
+    - A capture with at least 150 ms of speech and no transcript gets "I didn't
+      catch that, Sir." once, until a turn lands or he is called again.
+      Silence, a knock, a filler word ("um") and his own tail get no answer. A
+      pending confirmation keeps its own two re-asks (F-35).
+    - `stt_route.py` is unchanged. A rejected capture still gets no second
+      opinion (F-38), and only the recorder knows the levels.
+  - **Cost.** An answer that starts and ends within 0.5 s of his last sound is
+    ignored.
+  - **Not proved.** Why `H:520`, `H:612` and `H:635` were empty. They followed
+    lines that he finished, and that log keeps no level or length. The new line
+    will say.
+  - **Proof.** `test_empty_capture.py`, 57/57, runs the real recorder, play
+    loop, `BargeIn` and `main.py` turn loop on a simulated microphone. Against
+    HEAD it scores 19/53. Fourteen single breakages of the fix each fail it.
+  - **Affected harnesses, all green:** absence_gate 80, admin_override 34,
+    agent_trigger 52, answer_provenance 50, audio_hub 45, backdoor_gate 15,
+    barge_in 93, briefing_truthfulness 48, capture 48, capture_threshold 27,
+    clock_sanity 20, confirm_path 81, daemon_supervisor 24, desk_fixes 93,
+    dry_engine 50, gate_row_43 29, groq_no_sdk_sleep 27, identity_challenge 61,
+    latency_paths 60, live_gate_session2 168, live_gate_session4 100,
+    lockdown_exits 84, log_encoding 11, loop_hygiene 28, orchestrator 59,
+    partner_contact 47, partner_messaging 36, partner_send_gate 26,
+    perception_proc 91, presence_grace 18, proactive_return 29,
+    proactive_rules 134, quiet_mic_onset 11, review_batch1 31,
+    review_batch1_medium 114, review_batch2_medium 83, review_batch3 20,
+    router_warm 18, schedule_claims 67, self_cut 50, single_source 27,
+    speaker_errors 5, speculative 63, speech_engine 124, stall_monitor 20,
+    stream_turn 52, tts_prepad_overlap 21, turn_latency_stages 45,
+    voice_lock 57, voice_loop_owner 66, voice_session 69, wake_kws 42,
+    watchdog_policy 93, ws_reader 31.
+  - **UNPROVED LIVE.** Say "Jarvis, stop" over a long line, then keep quiet:
+    the log must show a TIMEOUT with `own_tail=` and no "Speech not
+    understood". Then mumble twice: "I didn't catch that, Sir." must come once.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

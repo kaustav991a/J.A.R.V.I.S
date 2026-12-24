@@ -2,6 +2,7 @@
 # A log character must not be able to abort an operation:
 # the recorder runs standalone and prints its transcription failures. See modules/utf8_stdout.py.
 import modules.utf8_stdout  # noqa: F401,E402
+import math
 import os
 import speech_recognition as sr
 import speaker
@@ -115,6 +116,17 @@ ONSET_DB = 9.0
 # threshold, but never closer than END_MIN_DB to the noise floor.
 END_HYST_DB = 6.0
 END_MIN_DB = 3.0
+# His own tail, WP-4.8 run 004205: three captures that opened right after a barge-in
+# recorded the end of his own line and ended on an empty transcript. For this long
+# after his last sound the microphone may still hear him, so nothing in it starts a
+# capture. Speech that goes on past it does, and is then kept from its first syllable.
+# Simulated rooms rang for up to 0.28 s, and a Bluetooth speaker plays late on top;
+# AudioHub freezes its floor for the same 0.5 s.
+OWN_TAIL_S = 0.5
+# An empty transcript means somebody spoke only when the capture holds this much
+# speech. One-word answers measured 160 to 500 ms (offline voices, quiet and normal);
+# a click is over before it is an onset.
+SPOKE_MIN_MS = 150
 _hub_override = None
 
 
@@ -134,8 +146,13 @@ def set_preroll_provider(fn) -> None:
     _preroll_provider = fn
 
 
-def _take_preroll(hub, fsz: int, thr: float):
-    """Frames from the first onset of the handed-off audio, or None."""
+def _take_preroll(hub, fsz: int, thr: float, own_quiet_s: float = math.inf):
+    """`(frames, lead)` of the handed-off audio, or None when nobody spoke in it. The
+    first `lead` frames came before the onset.
+
+    The audio starts where he was cut off, so its first part may be his own tail
+    (OWN_TAIL_S) and holds no onset. Speech that began inside that part is kept whole.
+    """
     global _preroll_provider
     fn, _preroll_provider = _preroll_provider, None
     if fn is None:
@@ -147,11 +164,16 @@ def _take_preroll(hub, fsz: int, thr: float):
     if pcm is None or len(pcm) < fsz * ONSET_FRAMES:
         return None
     frames = [pcm[i:i + fsz] for i in range(0, len(pcm) - fsz + 1, fsz)]
+    own = max(0.0, len(pcm) / HUB_RATE + OWN_TAIL_S - own_quiet_s) / HUB_FRAME_S
     run = 0
     for i, fr in enumerate(frames):
-        run = run + 1 if _frame_rms(fr) > thr else 0
+        run = run + 1 if i >= own and _frame_rms(fr) > thr else 0
         if run >= ONSET_FRAMES:
-            return frames[max(0, i - ONSET_FRAMES + 1 - int(PREROLL_S / HUB_FRAME_S)):]
+            onset = i - ONSET_FRAMES + 1
+            start = onset - int(PREROLL_S / HUB_FRAME_S)
+            if start <= own:
+                start = 0
+            return frames[start:], onset - start
     return None
 
 
@@ -217,7 +239,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                       provisional_s: float, energy_floor: float = 0.0, stt=None,
                       on_partial=None, on_provisional=None, tap_name: str = "capture",
                       idle_timeout_s: float = 3.0, diag: dict | None = None,
-                      quiet_onset: float | None = None):
+                      quiet_onset: float | None = None, own_quiet_s: float = math.inf):
     """Read hub frames until the utterance ends. Returns `(AudioData|None, reason)`.
 
     reason: "ok" (ended on pause_s of silence), "limit" (phrase limit), "timeout"
@@ -230,7 +252,8 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
     applies. `diag`, when given, is filled with what the capture saw: thresholds,
     floor and the loudest pre-speech frame, so a TIMEOUT can say why.
     `quiet_onset`, when given, is the lower clamp used while the floor reads as
-    digital silence (onset_clamp).
+    digital silence (onset_clamp). `own_quiet_s` is how long he has been quiet as the
+    capture opens: what is left of OWN_TAIL_S is recorded but starts nothing.
     """
     import queue as _q
     from collections import deque
@@ -240,13 +263,16 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
     thr = onset_threshold(floor, energy_floor, quiet_onset)
     end_thr = end_threshold(thr, floor)
     peak = 0.0
+    own = math.ceil(max(0.0, OWN_TAIL_S - own_quiet_s) / HUB_FRAME_S)   # frames that may be him
     if diag is not None:
-        diag.update(floor_start=floor, onset_thr=thr)
-    roll = deque(maxlen=int(round(PREROLL_S / HUB_FRAME_S)) + ONSET_FRAMES)
+        diag.update(floor_start=floor, onset_thr=thr, own_tail_s=own * HUB_FRAME_S)
+    # Kaustav may have started talking the moment he went quiet: hold all of it.
+    lead_s = own_quiet_s + 0.05 if own else PREROLL_S
+    roll = deque(maxlen=int(round(lead_s / HUB_FRAME_S)) + own + ONSET_FRAMES)
     fsz = int(HUB_RATE * HUB_FRAME_S)
     q = hub.tap(tap_name)
     try:
-        seed = hub.recent(PREROLL_S)
+        seed = hub.recent(lead_s)
         for i in range(0, len(seed) - fsz + 1, fsz):
             roll.append(seed[i:i + fsz])
         if stt is not None:
@@ -256,14 +282,14 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                 pass
         frames: list = []
         started = False
-        run = silent = n = speech_n = 0
+        run = silent = n = speech_n = lead = 0
         provisional_fired = False
         last_partial = ""
         reason = "ok"
-        handed = _take_preroll(hub, fsz, thr)
+        handed = _take_preroll(hub, fsz, thr, own_quiet_s)
         if handed:                              # WP-2.5: speech already under way
             started = True
-            frames = list(handed)
+            frames, lead = list(handed[0]), handed[1]
             speech_n = len(frames)
             if stt is not None:
                 try:
@@ -284,13 +310,14 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                 floor = hub.noise_floor()
                 thr = onset_threshold(floor, energy_floor, quiet_onset)
                 peak = max(peak, rms)
-                loud = rms > thr
+                loud = rms > thr and n > own
                 roll.append(fr)
                 run = run + 1 if loud else 0
                 if run >= ONSET_FRAMES:
                     started = True
                     end_thr = end_threshold(thr, floor)   # frozen for the utterance
                     frames = list(roll)
+                    lead = len(frames) - ONSET_FRAMES
                     speech_n = ONSET_FRAMES
                     if stt is not None:
                         try:
@@ -332,7 +359,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
         if diag is not None:
             diag.update(floor=floor, onset_thr=thr, end_thr=end_thr, peak=peak,
                         frames=n, waited_s=round(n * HUB_FRAME_S, 2), reason=reason,
-                        started=started)
+                        started=started, lead=lead)
         if not started:
             return None, reason
         pcm = np.concatenate([np.asarray(f, dtype=np.int16) for f in frames]).tobytes()
@@ -367,7 +394,51 @@ def timeout_line(diag: dict, path: str = "hub") -> str:
     return (f"[EARS] TIMEOUT ({path}): no speech began in {diag.get('waited_s', 'n/a')} s "
             f"- reason={diag.get('reason', 'timeout')} onset_thr={f('onset_thr')} "
             f"floor={f('floor')} floor_at_open={f('floor_start')} peak={f('peak')} "
-            f"peak/thr={ratio}")
+            f"peak/thr={ratio} own_tail={diag.get('own_tail_s', 0.0):.2f}s")
+
+
+def capture_stats(audio, speech_thr: float, lead: int = 0) -> dict:
+    """What a capture held: length, loudest 20 ms frame, overall RMS (full scale 1.0,
+    like the thresholds) and how long somebody spoke in it. Speech is ONSET_FRAMES in a
+    row over `speech_thr`, so a click is not. The first `lead` frames came before the
+    onset and may be his own tail, so they don't count as speech."""
+    import numpy as np
+    n = int(audio.sample_rate * HUB_FRAME_S)
+    pcm = np.frombuffer(audio.get_raw_data(), dtype=np.int16)
+    levels = [_frame_rms(pcm[i:i + n]) for i in range(0, len(pcm) - n + 1, n)]
+    speech = run = 0
+    for level in levels[lead:]:
+        run = run + 1 if level > speech_thr else 0
+        speech += ONSET_FRAMES if run == ONSET_FRAMES else int(run > ONSET_FRAMES)
+    return {"ms": round(1000 * len(pcm) / audio.sample_rate),
+            "speech_ms": round(1000 * speech * HUB_FRAME_S),
+            "peak": max(levels, default=0.0), "rms": _frame_rms(pcm)}
+
+
+_not_understood = False
+
+
+def take_not_understood() -> bool:
+    """True once after a capture in which somebody spoke and nothing was transcribed.
+    "UNKNOWN" alone does not say that: noise and a filler word return it too."""
+    global _not_understood
+    was, _not_understood = _not_understood, False
+    return was
+
+
+def _no_transcript(audio, speech_thr: float, lead: int = 0, own_tail_s: float = 0.0) -> str:
+    """The transcript came back empty: log what it was made from, note whether somebody
+    spoke. Never raises: a fault here would send a finished turn to the legacy mic."""
+    global _not_understood
+    try:
+        st = capture_stats(audio, speech_thr, lead)
+        _not_understood = st["speech_ms"] >= SPOKE_MIN_MS
+        what = (f"capture={st['ms']}ms speech={st['speech_ms']}ms peak={st['peak']:.4f} "
+                f"rms={st['rms']:.4f} speech_thr={speech_thr:.4f} own_tail={own_tail_s:.2f}s")
+    except Exception as e:  # noqa: BLE001
+        what = f"no stats ({type(e).__name__}: {e})"
+    print(f"[EARS] Speech not understood — no transcript. {what}", flush=True)
+    return "UNKNOWN"
 
 
 def _listen_hub(hub, status_callback=None):
@@ -402,7 +473,8 @@ def _listen_hub(hub, status_callback=None):
         stt=stt,
         on_partial=lambda t: _publish_partial(t, False),
         on_provisional=lambda t: _publish_partial(t, True) if t else None,
-        diag=diag)
+        diag=diag,
+        own_quiet_s=speaker.quiet_for())
     if audio is None:
         print(timeout_line(diag, "hub"), flush=True)
         if reason == "dead":
@@ -423,8 +495,8 @@ def _listen_hub(hub, status_callback=None):
                            prefer_local=USE_LOCAL_STT, tag="EARS")
     _tt.note_transcript()
     if not text or len(text.strip()) < 2:
-        print("[EARS] Speech not understood — no transcript.")
-        return "UNKNOWN"
+        return _no_transcript(audio, diag.get("end_thr", 0.0), diag.get("lead", 0),
+                              diag.get("own_tail_s", 0.0))
     if _is_filler(text):
         print(f"[EARS] Filler/noise ignored: '{text}'")
         return "UNKNOWN"
@@ -434,6 +506,7 @@ def _listen_hub(hub, status_callback=None):
 
 def listen_to_mic(status_callback=None):
     """Public entry. Hub capture when an AudioHub is running, else the legacy mic."""
+    take_not_understood()                    # whatever an earlier capture left is stale
     from modules.config import get_settings  # WP-2.5: deafen only without barge-in
     if speaker.is_system_speaking and not get_settings().jarvis_barge_in:
         while speaker.is_system_speaking:
@@ -522,8 +595,7 @@ def _listen_legacy(status_callback=None):
                 if not text or len(text.strip()) < 2:
                     # F-35: this must never be silent. It is the branch that
                     # ate a spoken "yes" to a live authorisation prompt.
-                    print("[EARS] Speech not understood — no transcript.")
-                    return "UNKNOWN"
+                    return _no_transcript(audio, recognizer.energy_threshold / 32768.0)
                 if _is_filler(text):
                     print(f"[EARS] Filler/noise ignored: '{text}'")
                     return "UNKNOWN"
@@ -544,8 +616,7 @@ def _listen_legacy(status_callback=None):
                 # short word, and the log showed "Processing speech…" followed
                 # by nothing at all — an answered question that looked, in the
                 # only record there is, like an unanswered one.
-                print("[EARS] Speech not understood — no transcript.")
-                return "UNKNOWN"
+                return _no_transcript(audio, recognizer.energy_threshold / 32768.0)
             except sr.RequestError as e:
                 print(f"[EARS] Network error with transcription service: {e}")
                 # --- Phase 8: If cloud STT fails, try local as fallback ---

@@ -67,7 +67,7 @@ from brain import (
 stall_monitor.mark("action engine")
 from action_engine import ActionEngine, tier_allows, ADMIN_TIER, TIER_BLOCKED_PREFIX
 stall_monitor.mark("recorder / wakeword")
-from recorder import listen_to_mic
+from recorder import listen_to_mic, take_not_understood
 from wakeword import wait_for_wake_word, wait_for_jarvis, is_shutting_down, pop_pending_utterance
 stall_monitor.mark("vision / camera stack")
 import vision # --- Optical Biometrics ---
@@ -4236,6 +4236,8 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 # ...and which prompt it is counting. The budget belongs to
                 # the PROMPT, not to the turn — see the reset below.
                 _confirm_reask_cid = None
+                # He has said "I didn't catch that" since the last turn he understood.
+                _said_missed = False
 
                 while True:
                     if _fd_pending:
@@ -4277,6 +4279,16 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             await safe_send({"status": "pending_confirmation",
                                              "action": "reask", "result": _re_ask})
                             await speaker.speak_text(_re_ask)
+                        # WP-4.8 run 004205: six captures got no transcript and
+                        # no word from him. Speech gets one answer until a turn
+                        # lands; noise and his own tail (recorder) get none.
+                        elif (_DESK_PENDING["cid"] is None and not _said_missed
+                              and take_not_understood()):
+                            _said_missed = True
+                            _t = "Madam" if active_user == "MOUSUMI" else "Sir"
+                            _missed = f"I didn't catch that, {_t}."
+                            await safe_send({"status": "speaking", "message": _missed})
+                            await speaker.speak_text(_missed)
                         continue
 
                     if command_text == "TIMEOUT" or not command_text:
@@ -4304,6 +4316,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                     # If he heard an actual command, process it
                     if command_text:
                         command_lower = command_text.lower().strip()
+                        _said_missed = False
                         # F-35 reset it here on every landed turn, which was
                         # right while the only re-ask came from a FAILED
                         # transcription — those `continue` above this line

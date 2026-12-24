@@ -738,6 +738,19 @@ def _tell_own_voice(method: str, *args) -> None:
         _slog.warn("own-voice map failed", step=method, err=f"{type(e).__name__}: {e}")
 
 
+# ── When he was last audible ───────────────────────────────────────────────
+# WP-4.8 run 004205: a capture that opened right after a barge-in recorded the end
+# of his own line, and the turn ended on an empty transcript. The recorder asks this
+# before it takes a sound for Kaustav's.
+_QUIET_PCM = 300                  # int16 peak; under it is the silence a clip ends in
+_voiced_t = float("-inf")         # time.monotonic() when his voice last played
+
+
+def quiet_for() -> float:
+    """Seconds since his voice was last playing; inf before his first word."""
+    return time.monotonic() - _voiced_t
+
+
 # ── Wake acknowledgement, from memory ──────────────────────────────────────
 # WP-4.8 run 214046: "Yes, sir?" was synthesised by the cloud voice on EVERY
 # wake, and capture only opens once it has played, so whatever he said in the
@@ -833,6 +846,7 @@ def _mark_first_audio(u: "_Utterance", t: float) -> None:
 
 def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
     """Runs on the `tts-play` thread. True = played to the end, False = stopped."""
+    global _voiced_t
     out = _get_output()
     if u.stopped():
         return False
@@ -857,10 +871,14 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
             if target > pushed:
                 chunk = clip.pcm[pushed:target]
                 push_reference_pcm(chunk)
+                if max(chunk) > _QUIET_PCM:
+                    _voiced_t = time.monotonic()
                 if elapsed - last_level >= _LEVEL_EVERY_S:
                     last_level = elapsed
                     _publish_level(u, chunk)
                 pushed = target
+        else:
+            _voiced_t = time.monotonic()      # no PCM to judge, so all of it counts
         if not out.busy():
             break
         time.sleep(_POLL_S)
