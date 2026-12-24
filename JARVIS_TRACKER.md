@@ -2501,6 +2501,49 @@ the working tree was clean.
   - **WP-4.8 stays open.** Step 4, Step 7 (the log has no pointer or click
     line, so OS and HUD need his check), Step 9 with the TV on, and Step 10
     (3 s, and the HUD state) are owed.
+- **perf(router): a dead Ollama is probed once a minute, and every answered
+  call names its provider.** Sprint batch 1, P1, from the 000541 diagnosis.
+  - **What was wrong.**
+    - `_local_state` reused a probe result for 5 s, whatever it said
+      (`LOCAL_PROBE_TTL`). Turns are further apart than that.
+    - Ollama was not running in 000541. A refused connect on Windows loopback
+      does not return fast, so every probe ran to its 0.6 s timeout. Each LLM
+      turn paid `ollama_probe_ms` 601 ms (p50) inside `classify_intent_ms`.
+    - No line said which provider answered a call. The run had eight Groq 429s
+      and no way to tie a latency number to a provider.
+  - **The fix.**
+    - A "down" answer is reused for `LOCAL_DOWN_TTL` (60 s;
+      `JARVIS_LOCAL_DOWN_TTL` overrides it). warm, cold and unknown keep the
+      5 s reuse.
+    - `_warm_local` still clears the cache. A local answer now clears a cached
+      "down" too, so an Ollama that came up is believed at once.
+    - The boot preflight is untouched; it runs its own probe. `_route_order`
+      is still the only caller of `_local_state`.
+    - Every answered call prints `[LLM] <provider> answered model=<id> <n> ms
+      (whole reply | first chunk)`. For a stream the time is to its first
+      chunk. OpenRouter and NVIDIA name the list model that actually
+      answered.
+  - **Proof.** New `test_router_probe_telemetry.py`, 23/23. Nothing dials, and
+    `dotenv` is stubbed so the desk's `.env` is never loaded.
+    - A refused probe is made once in 60 s, and the next turn records no
+      `ollama_probe_ms`. It probes again at 61 s.
+    - warm is re-probed after 5 s. `_warm_local` and a local answer both clear
+      a cached down.
+    - One answer line per call, naming the provider, model and ms. A failed
+      leg leaves none. A stream is timed to its first chunk. A list-walking
+      leg names the second model when the first fails.
+    - Against HEAD it scores 12/21.
+  - **Affected harnesses, all green:** `test_latency_paths` 60/60,
+    `test_urgency_budget` 12/12, `test_speculative` 63/63, `test_desk_fixes`
+    93/93, `test_agent_core` 47/47, `test_tool_call` 52/52,
+    `test_boot_preflight` 109, `test_llm_failover` 70, `test_screen_context`
+    59/59, `test_cloud_breaker` 32/32, `test_nvidia_provider` 51/51,
+    `test_live_gate_session4` 100, `test_ram_budget` 49, `test_single_source`
+    27, `test_model_ids` 8/8, `test_live_gate_session2` 168,
+    `test_router_warm` 18/18, `test_groq_no_sdk_sleep` 27/27.
+  - **UNPROVED LIVE.** With Ollama off, the next run should show
+    `ollama_probe_ms` on at most one turn a minute, and an `[LLM]` line for
+    every model call.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

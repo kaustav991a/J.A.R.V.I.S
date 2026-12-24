@@ -112,7 +112,14 @@ BRAIN_MODE, LOCAL_NUM_CTX, LOCAL_COLD_WAIT = _brain_settings()
 # the server was started by something that did not set OLLAMA_KEEP_ALIVE.
 LOCAL_KEEP_ALIVE  = os.getenv("OLLAMA_KEEP_ALIVE", "2m")
 LOCAL_PROBE_TIMEOUT = 0.6     # seconds; /api/ps answers in single-digit ms when up
-LOCAL_PROBE_TTL     = 5.0     # seconds a probe result is reused
+LOCAL_PROBE_TTL     = 5.0     # seconds a warm / cold / unknown probe result is reused
+# A refused or timed-out probe ("down") is reused for much longer. WP-4.8 run
+# 000541: Ollama was not running (it is opt-in and never auto-starts), every
+# probe ran to its full timeout because a refused connect on Windows loopback
+# does not come back fast, and the 5 s reuse expired between turns, so each
+# voice turn paid ~601 ms inside classify_intent for nothing. A started Ollama
+# is noticed within this window; `_warm_local` and a local answer clear it.
+LOCAL_DOWN_TTL      = float(os.getenv("JARVIS_LOCAL_DOWN_TTL", "60"))
 
 
 # ===========================================================================
@@ -341,19 +348,25 @@ _local_probe = {"at": 0.0, "state": "unknown", "model": None}
 _warming = threading.Event()
 
 
+def _probe_ttl(state: str) -> float:
+    """How long a probe result is reused: a dead Ollama for far longer."""
+    return LOCAL_DOWN_TTL if state == "down" else LOCAL_PROBE_TTL
+
+
 def _local_state(model: str | None = None) -> str:
     """"warm" | "cold" | "down" | "unknown" for the local text model.
 
-    One GET /api/ps, reused for LOCAL_PROBE_TTL seconds. "cold" = the server
-    answers but the model is not in VRAM (measured: 16-22 s to load on this box).
-    Anything that is not a plain connection failure is "unknown", which the
-    caller treats as warm — the breaker catches a wrong guess.
+    One GET /api/ps, reused for LOCAL_PROBE_TTL seconds, or LOCAL_DOWN_TTL when
+    the answer was "down". "cold" = the server answers but the model is not in
+    VRAM (measured: 16-22 s to load on this box). Anything that is not a plain
+    connection failure is "unknown", which the caller treats as warm — the
+    breaker catches a wrong guess.
     """
     if _ollama_breaker_open():
         return "down"
     target = (model or LOCAL_MODEL).lower()
     now = time.monotonic()
-    if _local_probe["model"] == target and now - _local_probe["at"] < LOCAL_PROBE_TTL:
+    if _local_probe["model"] == target and now - _local_probe["at"] < _probe_ttl(_local_probe["state"]):
         return _local_probe["state"]
     _probe_ms = _turn_timing.stopwatch()   # a voice turn's ollama_probe_ms (cache hits cost 0)
     try:
@@ -451,6 +464,22 @@ def _route_order(complexity: str, model: str | None, messages: list | None = Non
 # ===========================================================================
 # Public entry point
 # ===========================================================================
+#: The model id that last answered, for the providers that walk a list.
+_answered_model: dict[str, str] = {}
+
+
+def _log_answer(provider: str, model_id: str, t0: float, stream: bool) -> None:
+    """One line per answered call: which provider, which model, how long.
+
+    WP-4.8 run 000541: eight Groq 429s, but no line said which provider had
+    answered any turn, so a latency number could not be tied to a provider.
+    For a stream the time is to the first chunk, which the legs pull eagerly.
+    """
+    ms = (time.perf_counter() - t0) * 1000.0
+    kind = "first chunk" if stream else "whole reply"
+    print(f"[LLM] {provider} answered model={model_id} {ms:.0f} ms ({kind})", flush=True)
+
+
 def universal_llm_call(
     messages: list,
     temperature: float = 0.6,
@@ -488,6 +517,7 @@ def universal_llm_call(
     last_err: Exception | None = None
 
     for name in providers:
+        _t0 = time.perf_counter()
         try:
             if name == "ollama":
                 # local streaming gets a slightly longer ceiling than a single sync call
@@ -496,30 +526,37 @@ def universal_llm_call(
                     messages, temperature, max_tokens, stream, json_mode, model, local_timeout
                 )
                 _reset_ollama_breaker()  # local answered — keep using it
+                if _local_probe["state"] == "down":
+                    _local_probe["at"] = 0.0   # it answered: the cached "down" is wrong
+                _log_answer(name, model or LOCAL_MODEL, _t0, stream)
                 return result
             elif name == "gemini":
                 out = _reject_empty(name, _call_gemini(
                     messages, temperature, max_tokens, stream, json_mode,
                     timeout), stream)
                 _reset_cloud_breaker(name)
+                _log_answer(name, GEMINI_MODEL, _t0, stream)
                 return out
             elif name == "openrouter":
                 out = _reject_empty(name, _call_openrouter(
                     messages, temperature, max_tokens, stream, json_mode,
                     timeout), stream)
                 _reset_cloud_breaker(name)
+                _log_answer(name, _answered_model.get(name, "?"), _t0, stream)
                 return out
             elif name == "nvidia":
                 out = _reject_empty(name, _call_nvidia(
                     messages, temperature, max_tokens, stream, json_mode,
                     timeout), stream)
                 _reset_cloud_breaker(name)
+                _log_answer(name, _answered_model.get(name, "?"), _t0, stream)
                 return out
             else:  # groq
                 out = _reject_empty(name, _call_groq(
                     messages, temperature, max_tokens, stream, json_mode,
                     timeout), stream)
                 _reset_cloud_breaker(name)
+                _log_answer(name, GROQ_MODEL, _t0, stream)
                 return out
         except Exception as e:
             last_err = e
@@ -929,8 +966,10 @@ def _call_openrouter(messages, temperature, max_tokens, stream, json_mode, timeo
     last_err: Exception | None = None
     for m in OPENROUTER_MODELS:
         try:
-            return _call_openrouter_model(m, messages, temperature, max_tokens,
-                                          stream, json_mode, timeout)
+            out = _call_openrouter_model(m, messages, temperature, max_tokens,
+                                         stream, json_mode, timeout)
+            _answered_model["openrouter"] = m
+            return out
         except Exception as e:  # noqa: BLE001
             last_err = e
             print(f"[ROUTER] OpenRouter model '{m}' failed "
@@ -1118,8 +1157,10 @@ def _call_nvidia(messages, temperature, max_tokens, stream, json_mode, timeout):
     last_err: Exception | None = None
     for m in NVIDIA_MODELS:
         try:
-            return _call_nvidia_model(m, messages, temperature, max_tokens,
-                                      stream, json_mode, timeout)
+            out = _call_nvidia_model(m, messages, temperature, max_tokens,
+                                     stream, json_mode, timeout)
+            _answered_model["nvidia"] = m
+            return out
         except Exception as e:  # noqa: BLE001
             last_err = e
             # The status code says WHICH failure (400 bad request vs 429 vs 5xx);
