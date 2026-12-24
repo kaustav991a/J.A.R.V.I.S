@@ -216,6 +216,7 @@ class EngagedLog:
         self.min_gap_s = float(min_gap_s)
         self._emit = emit or (lambda line: print(line, flush=True))
         self._lost_t: float | None = None
+        self._palm_t = -1e9
 
     def frame(self, *, hand: bool, engaged_before: bool, engaged_after: bool,
               now: float) -> None:
@@ -240,6 +241,14 @@ class EngagedLog:
         age = "never" if owner_age_s is None else f"{owner_age_s:.1f} s ago"
         self._emit(f"[GESTURE] DENIED while engaged: owner not verified "
                    f"(last owner sighting {age}) - control released")
+
+    def palm_not_a_stop(self) -> None:
+        """One line a minute at most. The perception process cannot tell whether he is
+        speaking (speaking_probe), so there every resting palm gets here."""
+        now = time.monotonic()
+        if now - self._palm_t >= 60.0:
+            self._palm_t = now
+            self._emit("[GESTURE] open palm while steering the pointer: not a stop")
 
 # Live state mirror for GET /api/gesture/state (single-writer: daemon thread).
 gesture_state: dict = {
@@ -624,12 +633,19 @@ class GestureDaemon:
         self._target_cache = (now, target)
         return target
 
-    def _publish_intents(self, intents, target: str) -> None:
+    def _publish_intents(self, intents, target: str, steering: bool = False) -> None:
+        """`steering` = the hand is driving a pointer or the practice reticle. The open
+        palm is that pointer's own pose, so resting it is not a stop. WP-4.8 run 004205:
+        a palm resting on the cursor in Step 7 cut the midnight nudge after 1 character.
+        A released hand, his voice and the HUD stop all still cut speech."""
         for it in intents:
             name = it[0]
             if name == "stop" and not self._is_speaking():
                 # An open palm is only a STOP while JARVIS is talking; otherwise it
                 # is just a hand (desk 2026-11-16: it fired at hands passing his face).
+                continue
+            if name == "stop" and steering:
+                self._engaged_log.palm_not_a_stop()
                 continue
             if name in _COMMAND_INTENTS or (target == "hud" and name in _POINTER_INTENTS):
                 p = {"intent": name, "target": target}
@@ -713,7 +729,8 @@ class GestureDaemon:
                 # the HUD clicks once per engine click (see _publish_cursor); on
                 # the OS target the pointer below does, so it is never both
                 self._click_seq += sum(1 for it in intents if it[0] == "click")
-            self._publish_intents(intents, target)
+            self._publish_intents(intents, target,
+                                  steering=bool(engine.engaged or self.practice_mode))
             self._publish_cursor(engine, handedness, now)
         if target != "hud":
             pointer.execute(intents)

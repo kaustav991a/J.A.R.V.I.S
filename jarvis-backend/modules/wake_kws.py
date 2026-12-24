@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections import deque
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
@@ -31,6 +31,8 @@ REFRACTORY_S = 1.5
 GATE_DB = 6.0
 GATE_WINDOW_FRAMES = 25          # 0.5 s of 20 ms frames
 STABLE_PARTIALS = 2
+SCAN_FRAME = 320                 # scan() feeds the same 20 ms frames the microphone does
+SCAN_TAIL = 8000                 # ...plus 0.5 s of silence, so the last word settles
 
 Listener = Callable[[str, str, float], None]          # (phrase, mode, latency_ms)
 RecognizerFactory = Callable[[str], Any]              # grammar_json -> recogniser
@@ -281,6 +283,35 @@ class KeywordSpotter:
                 except Exception:  # noqa: BLE001
                     pass
             self._fire(phrase, mode, (now - t0) * 1000.0)
+
+    def scan(self, pcm: Any) -> Iterator[tuple[float, str]]:
+        """Yield (seconds, word) for every stop-grammar word heard in `pcm`
+        (int16 mono, 16 kHz).
+
+        For barge_in's own-voice map (D7): his clip goes through the SAME grammar
+        before the room hears it, so a sound of his that the spotter takes for a
+        stop word is known in advance. `process` reports what should fire. This
+        reports every word the running text shows, stable or not, because the copy
+        that comes back through the room rarely settles on the same frame.
+
+        It has a recogniser of its own, so the live one is untouched and this may
+        run on another thread.
+        """
+        vocab = {w for p in self._phrases["stop"] for w in p.split()}
+        rec = self._factory(json.dumps(self._phrases["stop"] + ["[unk]"]))
+        x = np.concatenate([np.asarray(pcm, dtype=np.int16), np.zeros(SCAN_TAIL, dtype=np.int16)])
+        last: list[str] = []
+        for i in range(0, len(x) - SCAN_FRAME + 1, SCAN_FRAME):
+            final = bool(rec.AcceptWaveform(x[i:i + SCAN_FRAME].tobytes()))
+            res = json.loads((rec.Result() if final else rec.PartialResult()) or "{}")
+            text = str(res.get("text" if final else "partial", "")).lower().split()
+            same = 0
+            while same < min(len(text), len(last)) and text[same] == last[same]:
+                same += 1
+            for w in text[same:]:
+                if w in vocab:
+                    yield (i + SCAN_FRAME) / 16000.0, w
+            last = [] if final else text
 
     def _fire(self, phrase: str, mode: str, ms: float) -> None:
         self.hits += 1

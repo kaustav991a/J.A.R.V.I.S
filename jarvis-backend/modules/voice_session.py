@@ -294,10 +294,13 @@ async def start_audio_stack(*, hub_factory: Callable[[], Any], kws: Any, recorde
 def start_barge_in(stack: AudioStack, *, barge_factory: Callable[..., Any], bus: Any,
                    stop_fn: Callable[..., None], interrupt_flag: Any,
                    set_state: Optional[Callable[..., Awaitable[None]]], enabled: bool,
-                   voice_state: Optional[Callable[[], Any]] = None) -> Any:
+                   voice_state: Optional[Callable[[], Any]] = None,
+                   own_voice_sink: Optional[Callable[[Any], None]] = None) -> Any:
     """Loop thread only. barge_in stays the ONLY barge-in trigger path.
     `voice_state` lets a barge-in outside a voice turn restore the state
-    instead of leaving LISTENING behind (barge_in D6)."""
+    instead of leaving LISTENING behind (barge_in D6). `own_voice_sink`
+    (speaker.set_own_voice) is handed the barge-in's own-voice map, so the
+    speaker can report the clips it plays (barge_in D7)."""
     if not enabled:
         return None
     try:
@@ -307,6 +310,8 @@ def start_barge_in(stack: AudioStack, *, barge_factory: Callable[..., Any], bus:
                               hub=stack.hub, **extra)
         barge.start()
         stack.barge = barge
+        if own_voice_sink is not None:
+            own_voice_sink(getattr(barge, "own_voice", None))
         return barge
     except Exception as exc:  # noqa: BLE001
         _log.error("barge-in failed to start", error=repr(exc))

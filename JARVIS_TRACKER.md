@@ -3116,6 +3116,59 @@ the working tree was clean.
     acknowledgement cache (0/2, because DNS was down at boot, `H:76`). Steps
     3 and 4 have no verdict from this run.
   - **WP-4.8 stays open** on Steps 3, 4, 5, 7 and 9.
+- **fix(barge-in): block self-cut echo mishears and disable palm-stop while
+  steering.** Pre-reset sprint batch 1, item a, from the 004205 run (defect 1).
+  - **What was wrong.**
+    - The stop spotter hears J.A.R.V.I.S. through the open microphone. It took
+      his "Sir" for "silence" on 7 of 9 "Yes, sir?", and cut the briefing at
+      "at your service, Sir" (`H:158-161`, `H:371-374`). The echo guard
+      compares the hit with the text of his line, and a misheard word is never
+      in the text.
+    - An open palm resting on the cursor in Step 7 cut the midnight nudge after
+      1 character (`H:431-433`). The open palm is also the cursor's own pose.
+  - **The fix.**
+    - Every clip now goes through the same stop grammar as soon as it is
+      decoded (`KeywordSpotter.scan`), once clean and once as a room would
+      return it. A live hit is ignored when his own clip gives the same stop
+      word 0.3 s before to 0.6 s after it (`OwnVoice`, barge_in D7).
+    - The stop word decides, not the name. "jarvis stop" over a line where he
+      is only misheard as "jarvis" still cuts him off.
+    - "Sir" also counts as "silence" at its place in the text, so a clip with
+      no decoded audio is covered too.
+    - The scan runs on its own thread, faster than the clip plays, so it adds
+      nothing before his first word. If it is late or fails, the hit counts as
+      Kaustav's.
+    - The daemon drops the open-palm stop while the hand steers a pointer or
+      the practice reticle, and logs that at most once a minute. A palm with
+      the pointer released, his voice and the HUD stop all still cut speech.
+  - **How good it is, offline.** Real spotter, lines from the desk logs, two
+    Windows voices, three simulated rooms:
+
+    | | Before | After |
+    |---|---|---|
+    | His own lines that cut themselves off | 75 of 480 | 19 of 480 |
+    | Real stops spoken over him, caught at the first try | 626 of 672 | 584 of 672 |
+
+    - So it is about four times rarer, not gone. The price is a real stop that
+      sometimes has to be said twice.
+    - These are Windows voices, not his cloud voice, so the rates are only
+      indicative.
+  - **Proof.** New `test_self_cut.py`, 50/50. Against HEAD it scores 16/42.
+    It replays three of his lines through the real model: all three cut
+    themselves off before, none does now, and a real "Jarvis, stop." over each
+    still works.
+  - **Affected harnesses, all green:** barge_in 93, wake_kws 42, speech_engine
+    124, tts_prepad_overlap 21, voice_session 69, voice_loop_owner 66,
+    proactive_return 29, speaker_errors 5, single_source 27, orchestrator 59,
+    live_gate_session4 100, lockdown_exits 84, capture_threshold 27,
+    turn_latency_stages 45, screen_context 59, latency_paths 60, speculative
+    63, stall_monitor 20, perception_proc 91, and the gesture and camera set
+    (engine 91, owner_hold 20, hold_gap 21, os_pointer 43, mirror 22,
+    gesture_camera 61, camera_owner 68, ambient_camera 15, face_unmirrored 28).
+  - **UNPROVED LIVE.** Wake him ten times: "Yes, sir?" should finish each time,
+    and the log should show `his own clip gives it here` with a `lag_ms`. Then
+    say "jarvis stop" over a long answer, and rest an open palm on the cursor
+    while he speaks.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

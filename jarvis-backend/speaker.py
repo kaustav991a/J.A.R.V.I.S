@@ -712,6 +712,32 @@ def _note_cloud_voice_ok() -> None:
         print("[SPEAKER] ✅ Cloud voice is answering again.", flush=True)
 
 
+# ── Own-voice map for barge-in ─────────────────────────────────────────────
+# WP-4.8 run 004205: the stop spotter heard him through the microphone, took his
+# own "Sir" for "silence" and cut him off. barge_in.OwnVoice scans each clip with
+# the same grammar. It needs two facts only this module has: the clip as soon as
+# it is decoded, and the moment it starts to play.
+_own_voice = None
+
+
+def set_own_voice(listener) -> None:
+    """`listener` gets clip_ready(clip, text) and clip_started(clip, monotonic_t).
+    None detaches it."""
+    global _own_voice
+    _own_voice = listener
+
+
+def _tell_own_voice(method: str, *args) -> None:
+    """Report to the own-voice map. A fault there never costs speech."""
+    listener = _own_voice
+    if listener is None:
+        return
+    try:
+        getattr(listener, method)(*args)
+    except Exception as e:  # noqa: BLE001
+        _slog.warn("own-voice map failed", step=method, err=f"{type(e).__name__}: {e}")
+
+
 # ── Wake acknowledgement, from memory ──────────────────────────────────────
 # WP-4.8 run 214046: "Yes, sir?" was synthesised by the cloud voice on EVERY
 # wake, and capture only opens once it has played, so whatever he said in the
@@ -749,10 +775,12 @@ async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> 
     if text in CACHED_PHRASES:
         hit = _PHRASE_CACHE.get(text)
         if hit is not None:
+            _tell_own_voice("clip_ready", hit, text)
             return hit
     clip = await _synth_clip_uncached(text, pitch, rate, timed)
     if text in CACHED_PHRASES and clip.fmt == "mp3":
         _PHRASE_CACHE[text] = clip
+    _tell_own_voice("clip_ready", clip, text)
     return clip
 
 
@@ -810,6 +838,7 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
         return False
     out.start(clip)
     t0 = time.monotonic()
+    _tell_own_voice("clip_started", clip, t0)
     _mark_first_audio(u, t0)
     pushed = 0
     last_level = 0.0

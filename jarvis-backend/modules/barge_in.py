@@ -40,13 +40,31 @@ D5  "Names him" means token CO-OCCURRENCE, not the contiguous phrase "jarvis sto
 D6  A barge-in sets LISTENING only inside a voice turn (`TURN_STATES`). On a
     proactive line spoken from STANDBY nobody is waiting to capture, so the
     state goes back to what it was. See `TURN_STATES`.
+D7  Own-voice map (`OwnVoice`). WP-4.8 run 004205: the spotter hears him through
+    the open microphone and took his own "Sir" for "silence" on 7 of 9 "Yes,
+    sir?", and the briefing ended at "at your service, Sir" on a "jarvis silence"
+    nobody said. D3 cannot see that. It compares the hit with the text of his
+    sentence, and a misheard word is not in the text. So every clip goes through
+    the same stop grammar as soon as it is decoded (`KeywordSpotter.scan`), and a
+    live hit is his own echo when the clip gave its DECIDING word at that moment.
+    The stop word decides, never the name: "jarvis stop" over a line where he is
+    only misheard as "jarvis" still cuts him off. Name words decide only when the
+    hit has no stop word ("hey jarvis" then needs both, a bare "jarvis" itself).
+    The clip is scanned twice, clean and `_as_in_a_room`, because the room changes
+    what the grammar makes of him. Offline, on lines from the desk logs in two
+    Windows voices and three simulated rooms: 19 of 480 lines still cut themselves
+    off, 75 before. The cost: of 672 real stops spoken over him, 584 cut him at the
+    first try, 626 before.
 """
 from __future__ import annotations
 
 import re
 import time
 from collections import deque
-from typing import Any, Awaitable, Callable, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Awaitable, Callable, Iterable, Optional
+
+import numpy as np
 
 from modules.config import get_settings
 from modules.contracts import Ev, VoiceState
@@ -75,6 +93,16 @@ ROLLING_TOKENS = 8
 ROLLING_WINDOW_S = 2.5
 #: a bare "hey jarvis" this soon after he starts speaking is the wake phrase's tail
 WAKE_TAIL_S = 1.2
+#: D7: a live hit may come this much later than the same word in the clean clip
+#: (speaker, room, microphone and recogniser delay) ...
+OWN_LATE_S = 0.6
+#: ... or this much earlier (the two recognisers settle on different frames)
+OWN_EARLY_S = 0.3
+#: D7: what the stop grammar is known to make of other words of his. Used at the
+#: word's estimated place in the clip, so it also covers a clip with no PCM to scan.
+MISHEARD_AS = {"sir": ("silence",)}
+#: the estimate runs early (pauses are not in the text), so it holds this much longer
+ESTIMATE_LATE_S = 0.3
 
 #: D6 -- voice states that mean a voice TURN is running. After a barge-in in
 #: one of these the session's loop is about to capture, so LISTENING is true.
@@ -120,6 +148,89 @@ def _is_addressed(words: list) -> bool:
     return addressed_stop(words) is not None or words[:2] == ["hey", "jarvis"]
 
 
+#: D7: clip scans run here, one at a time (the thread starts with the first scan)
+_scans = ThreadPoolExecutor(max_workers=1, thread_name_prefix="own-voice")
+
+
+def _as_in_a_room(pcm: Any) -> np.ndarray:
+    """The clip once more as a microphone might get it: quieter, one reflection
+    60 ms later, some hiss. Seeded, so the same clip always gives the same map."""
+    x = np.asarray(pcm, dtype=np.float32) * 0.25
+    y = x + np.random.default_rng(5).normal(0, 20, len(x)).astype(np.float32)
+    y[960:] += 0.3 * x[:-960]
+    return np.clip(y, -32768, 32767).astype(np.int16)
+
+
+def _speech_extent(clip: Any) -> "tuple[float, float]":
+    """Seconds into the clip where his speech starts and ends (a synthesised clip
+    has silence around it). The whole clip when it could not be decoded."""
+    if clip.pcm is not None and len(clip.pcm) >= 320:
+        n = len(clip.pcm) // 320
+        peak = np.abs(np.asarray(clip.pcm[:n * 320], dtype=np.int32).reshape(n, 320)).max(axis=1)
+        on = np.flatnonzero(peak > 0.03 * peak.max())
+        if len(on):
+            return float(on[0]) * 0.02, float(on[-1] + 1) * 0.02
+    return 0.0, float(clip.duration)
+
+
+class OwnVoice:
+    """D7: which stop-grammar words his own clips contain, and when each one plays.
+
+    The speaker calls `clip_ready` when a clip is decoded and `clip_started` when it
+    begins to play. The scan runs in the background, each pass about 26 times faster
+    than the clip plays, so it adds nothing to the time before his first word. A hit
+    it has not reached yet counts as Kaustav's: a slow scan must never cost him a stop.
+    """
+
+    def __init__(self, scan: Optional[Callable[[Any], Iterable[tuple[float, str]]]] = None, *,
+                 submit: Callable[..., Any] = _scans.submit) -> None:
+        self._scan = scan
+        self._submit = submit
+        #: (monotonic start, [(seconds into the clip, word)]); the list may still be filling
+        self._played: deque[tuple[float, list]] = deque(maxlen=8)
+
+    def clip_ready(self, clip: Any, text: str) -> None:
+        if getattr(clip, "own_words", None) is not None:
+            return                                   # a cached line, mapped the first time
+        words = clip.own_words = self._from_text(text, *_speech_extent(clip))
+        if self._scan is not None and clip.pcm is not None:
+            self._submit(self._fill, clip.pcm, words)
+
+    def clip_started(self, clip: Any, t: float) -> None:
+        self._played.append((t, getattr(clip, "own_words", None) or []))
+
+    def lag(self, words: "list[str]", now: float) -> Optional[float]:
+        """Seconds between his own clip giving this hit's deciding word and `now`;
+        None when the clip does not give it near this moment (so it was not him)."""
+        deciding = set(words) & STOP_WORDS or set(words) & NAME_WORDS
+        near: dict[str, float] = {}
+        for t0, said in list(self._played):
+            for at, word in list(said):
+                late = now - (t0 + at)
+                if word in deciding and -OWN_EARLY_S <= late <= OWN_LATE_S:
+                    near[word] = late
+        return max(near.values()) if near and near.keys() == deciding else None
+
+    def _fill(self, pcm: Any, words: list) -> None:
+        try:
+            for copy in (pcm, _as_in_a_room(pcm)):
+                for hit in self._scan(copy):
+                    words.append(hit)
+        except Exception as exc:  # noqa: BLE001 -- the text map still stands
+            _log.warn("own-voice scan failed", error=f"{type(exc).__name__}: {exc}")
+
+    @staticmethod
+    def _from_text(text: str, start: float, end: float) -> list:
+        """Grammar words in his text, plus MISHEARD_AS, at their estimated times."""
+        out = []
+        for m in re.finditer(r"[a-z']+", (text or "").lower()):
+            at = start + (end - start) * m.end() / len(text)
+            w = m.group(0)
+            own = ((w,) if w in STOP_WORDS | NAME_WORDS else ()) + MISHEARD_AS.get(w, ())
+            out += [(t, heard) for heard in own for t in (at, at + ESTIMATE_LATE_S)]
+        return out
+
+
 class BargeIn:
     def __init__(self, bus: Any, *, stop_fn: Callable[[str], None], spotter: Any = None,
                  interrupt_flag: Any = None,
@@ -128,8 +239,11 @@ class BargeIn:
                  has_reference: Optional[Callable[[], bool]] = None,
                  register_preroll: Optional[Callable[[Any], None]] = None,
                  enabled: Optional[bool] = None,
-                 voice_state: Optional[Callable[[], Any]] = None) -> None:
+                 voice_state: Optional[Callable[[], Any]] = None,
+                 own_voice: Optional[OwnVoice] = None) -> None:
         self._bus = bus
+        #: D7. The speaker reports its clips here (voice_session.start_barge_in).
+        self.own_voice = own_voice if own_voice is not None else OwnVoice(getattr(spotter, "scan", None))
         #: D6: the orchestrator's current state. None keeps the old behaviour
         #: (always LISTENING after a barge-in).
         self._voice_state = voice_state
@@ -241,6 +355,14 @@ class BargeIn:
             # the HUD stop are not voice and are unaffected.
             self.ignored += 1
             _log.info("stop ignored: inside the wake-phrase tail", phrase=phrase)
+            return False
+        lag = self.own_voice.lag(words, now)
+        if lag is not None:
+            # D7: his own clip gives this word here. Not kept for pairing either: run
+            # 004205 paired his own "jarvis" with his own "quiet" 2 s later.
+            self.ignored += 1
+            _log.info("stop word ignored: his own clip gives it here", phrase=phrase,
+                      lag_ms=round(lag * 1000))
             return False
         if not _is_addressed(words):
             # D5: pair it with what was heard in the last ROLLING_WINDOW_S. His
