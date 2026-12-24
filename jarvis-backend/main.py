@@ -1286,10 +1286,25 @@ async def lifespan(app: FastAPI):
         await send_ui_update(payload)
                 
     async def global_speak(text):
+        # Every caller is a background source (the routine scheduler, the morning
+        # briefing, the daemons' no-bus legs), so it passes the Orchestrator's
+        # absence gate like a stimulus does: he is away, the HUD gets the line.
+        if _ORCHESTRATOR is not None and _ORCHESTRATOR.withhold(text):
+            return
         task = asyncio.create_task(speaker.speak_text(text))
         _BG_TASKS.add(task)
         task.add_done_callback(_BG_TASKS.discard)
         task.add_done_callback(_log_bg_task_exc)
+
+    def owner_absent() -> bool:
+        """The absence gate's answer, for the daemons that have somewhere better
+        to send a line than an empty room."""
+        return _ORCHESTRATOR is not None and _ORCHESTRATOR.owner_absent()
+
+    def owner_engaged() -> bool:
+        """Online AND here. SYSTEM_ONLINE alone stays true all through an
+        absence, so a reminder never took its "he is away" path to the phone."""
+        return SYSTEM_ONLINE and not owner_absent()
 
     # Phase 4.1: register desk delivery legs with the owner-notify fan-out so
     # proactive/worker alerts can reach HUD + TTS + phone from one call.
@@ -1354,7 +1369,7 @@ async def lifespan(app: FastAPI):
     overwatch_daemon = OverwatchDaemon(
         broadcast_callback=safe_send_all,
         speak_callback=global_speak,
-        is_system_online_fn=lambda: SYSTEM_ONLINE,
+        is_system_online_fn=owner_engaged,
         active_user_fn=lambda: active_user,
     )
     daemon_supervisor.adopt("overwatch", lambda: overwatch_daemon.start(),
@@ -1437,7 +1452,7 @@ async def lifespan(app: FastAPI):
     # --- Phase 7.2: Start Zero-CPU Proactive Scheduler ---
     from background_monitor import ScheduleDaemon
     scheduler_daemon = ScheduleDaemon(asyncio.get_running_loop(), active_user,
-                                      is_online_fn=lambda: SYSTEM_ONLINE)
+                                      is_online_fn=owner_engaged)
     scheduler_daemon.start()
     _sched = {"d": scheduler_daemon}
     _sched_loop = asyncio.get_running_loop()
@@ -1445,7 +1460,7 @@ async def lifespan(app: FastAPI):
     def _restart_scheduler():
         # A threading.Thread can only start once - a restart is a fresh instance.
         _sched["d"] = ScheduleDaemon(_sched_loop, active_user,
-                                     is_online_fn=lambda: SYSTEM_ONLINE)
+                                     is_online_fn=owner_engaged)
         _sched["d"].start()
     # ScheduleDaemon has no stop flag (daemon thread, dies with the process).
     daemon_supervisor.adopt_thread("scheduler", is_alive=lambda: _sched["d"].is_alive(),
@@ -1469,6 +1484,7 @@ async def lifespan(app: FastAPI):
         active_user_fn=lambda: active_user,
         # §1.1b: feed failures back to the brain for a new plan (bounded retries).
         replan_fn=planner.replan_after_failure,
+        owner_absent_fn=owner_absent,
     )
     daemon_supervisor.adopt("overnight_worker", lambda: overnight_worker.start(),
                             _spawn_lifespan_task(overnight_worker.start(), "overnight_worker"))

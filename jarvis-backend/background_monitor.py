@@ -10,6 +10,7 @@ from modules.config import get_settings
 from modules.contracts import (AlertPayload, Ev, Priority, Source, StimulusPayload,
                                VoiceState, make_event)
 from modules.jlog import get_logger
+from modules.orchestrator import hushed_while_absent
 
 _plog = get_logger("PROACTIVE")
 
@@ -64,6 +65,16 @@ def _default_owner_at_desk() -> bool:
         return False
 
 
+def _default_desk_locked() -> bool:
+    """A lock overlay is on screen: the gesture daemon's away lock, or one he
+    asked for by voice."""
+    try:
+        from modules.screen_context import _soft_lock_up
+        return _soft_lock_up()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 #: Voice states that mean he is talking to it right now.
 _VOICE_ACTIVE = frozenset({VoiceState.LISTENING, VoiceState.THINKING})
 
@@ -88,7 +99,7 @@ class ProactiveAgent:
     def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None,
                  *, owner=OWNER_NAME, clock=time.monotonic, settings_fn=None,
                  queue_results_fn=None, top_process_fn=None, rng=None,
-                 owner_at_desk_fn=None):
+                 owner_at_desk_fn=None, desk_locked_fn=None):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
         self.is_system_online_callback = is_system_online_callback
@@ -175,6 +186,12 @@ class ProactiveAgent:
         self._last_voice_t = 0.0
         self.absence_quiet_s = float(os.getenv("JARVIS_ABSENCE_QUIET_S", "30"))
 
+        # The absence lock: "stepped away" has been said, and the HUD is locked
+        # until `_welcome_back`. Read by `owner_absent`, the absence gate's answer.
+        self.absence_notified = False
+        self.was_absent = False
+        self._desk_locked_fn = desk_locked_fn or _default_desk_locked
+
     _KNOWN_PEOPLE = ("KAUSTAV", "MOUSUMI", "KINSHUK")
 
     def _identity_is_trustworthy_as_unknown(self, now: float) -> bool:
@@ -192,12 +209,14 @@ class ProactiveAgent:
     def attach(self, bus, orchestrator=None) -> bool:
         """Subscribe the rules to the bus. Safe with no bus (returns False) and
         idempotent. `orchestrator` supplies the voice state; without it the state
-        is tracked from VOICE_STATE events. Call on the loop thread."""
+        is tracked from VOICE_STATE events. In return it gets `owner_absent`, the
+        answer its absence gate asks for. Call on the loop thread."""
         if bus is None:
             return False
         if self._bus is not None:
             return True
         self._bus, self._orch = bus, orchestrator
+        self._give_absence_answer(self.owner_absent)
         for ev, handler, name in (
                 (Ev.VISION_PRESENCE, self._on_presence, "proactive.presence"),
                 (Ev.SYS_TELEMETRY, self._on_telemetry, "proactive.telemetry"),
@@ -216,7 +235,13 @@ class ProactiveAgent:
             except Exception:  # noqa: BLE001
                 pass
         self._unsubs.clear()
+        self._give_absence_answer(None)
         self._bus = self._orch = None
+
+    def _give_absence_answer(self, fn) -> None:
+        hook = getattr(self._orch, "set_absent_fn", None)
+        if hook is not None:
+            hook(fn)
 
     def _auto_attach(self) -> None:
         if self._bus is not None:
@@ -252,13 +277,16 @@ class ProactiveAgent:
             self._last_known_person_t = now
             self._unknown_streak = 0
 
+    def _seen_at_desk(self) -> bool:
+        """The gesture camera's owner verdict, right now."""
+        try:
+            return bool(self._owner_at_desk_fn())
+        except Exception:  # noqa: BLE001
+            return False
+
     def _note_owner_signals(self, now: float) -> None:
         """Poll the gesture camera's owner verdict once per cycle."""
-        try:
-            seen = bool(self._owner_at_desk_fn())
-        except Exception:  # noqa: BLE001
-            seen = False
-        if seen:
+        if self._seen_at_desk():
             self._last_owner_sighting_t = now
             self._last_known_person_t = now
             self._unknown_streak = 0
@@ -267,6 +295,32 @@ class ProactiveAgent:
         """No owner sighting and no voice activity for `secs`."""
         return (now - self._last_owner_sighting_t) > secs and \
             (now - self._last_voice_t) > secs
+
+    def _sensed_absent(self, now: float) -> bool:
+        """The sensors agree that he has left. Ambient's "no person for 30 s" is
+        one sensor: he is not absent while the gesture camera still sees him or
+        he is still talking."""
+        return bool(shared_optical_cache.get("camera_active")
+                    and shared_optical_cache.get("user_absent")
+                    and self._owner_quiet_for(now, self.absence_quiet_s)
+                    and not self._seen_at_desk())
+
+    def _desk_locked(self) -> bool:
+        try:
+            return bool(self._desk_locked_fn())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def owner_absent(self, now=None) -> bool:
+        """Is there nobody here to speak to? The ONE answer behind the absence
+        gate (modules/orchestrator.py), whoever asks.
+
+        True while any lock is up, and already when the sensors agree that he has
+        left: the lock waits for the next 60 s cycle. Reads only, so any thread
+        may call it (ScheduleDaemon does).
+        """
+        return (self.was_absent or self._desk_locked()
+                or self._sensed_absent(time.time() if now is None else now))
 
     def _publish(self, evt) -> bool:
         if self._bus is None:
@@ -285,8 +339,11 @@ class ProactiveAgent:
     async def _say(self, message, *, kind, priority=Priority.PROACTIVE, ttl_s=None,
                    dedup_key=None, cooldown_s=300.0, level="info"):
         """Hand a line to the Orchestrator. Falls back to speak_callback only when
-        no bus is attached (legacy boot)."""
+        no bus is attached (legacy boot); that path keeps the same absence gate."""
         if self._bus is None:
+            if hushed_while_absent(priority, kind) and self.owner_absent():
+                _plog.info("not spoken, he is away", kind=kind, text=repr(message[:60]))
+                return
             await self.speak_callback(message)
             return
         stim = StimulusPayload(kind=kind, say=message, cooldown_s=cooldown_s,
@@ -410,7 +467,7 @@ class ProactiveAgent:
                                      priority=Priority.AMBIENT))
             return
         person = str(p.get("identity") or "").upper()
-        if getattr(self, "was_absent", False) and person in _WELCOME_BACK:
+        if self.was_absent and person in _WELCOME_BACK:
             # The absence lock is up: lift it now, not at the next 60 s poll.
             await self._welcome_back(person, via=p.get("via", "arrived"))
             return
@@ -578,6 +635,13 @@ class ProactiveAgent:
         if not online:
             return
 
+        # The lines below are for him. With nobody here none of them runs: the
+        # Orchestrator would not speak it, but it would use up its cooldown, and
+        # with one event per cycle it would hold back the lock further down.
+        absent = self.owner_absent(now)
+        if absent:
+            self.session_start_time = now    # being away is the break it suggests
+
         # ==========================================
         # 2. WORK SESSION TIMER (Existing, improved)
         # ==========================================
@@ -595,7 +659,7 @@ class ProactiveAgent:
         # ==========================================
         # 3. LATE NIGHT WELLNESS CHECK
         # ==========================================
-        if not self.is_focus_mode_active and (hour >= 1 and hour < 5) and (now - self.last_late_night_nudge > self.late_night_cooldown):
+        if not absent and not self.is_focus_mode_active and (hour >= 1 and hour < 5) and (now - self.last_late_night_nudge > self.late_night_cooldown):
             late_messages = [
                 f"Sir, it is currently {datetime.datetime.now().strftime('%I:%M %p')}. I appreciate the dedication, but your body may have a dissenting opinion about this schedule.",
                 f"The time is {datetime.datetime.now().strftime('%I:%M %p')}, sir. I'm rather certain your circadian rhythm would prefer you horizontal at this hour.",
@@ -610,7 +674,7 @@ class ProactiveAgent:
         # ==========================================
         # 5. MORNING BRIEFING (Phase 9)
         # ==========================================
-        if not self.is_focus_mode_active and (8 <= hour <= 9) and (now - self.last_email_digest > self.email_digest_cooldown):
+        if not absent and not self.is_focus_mode_active and (8 <= hour <= 9) and (now - self.last_email_digest > self.email_digest_cooldown):
             # Only trigger if someone is actually in the room to hear it
             if shared_optical_cache.get("camera_active") and shared_optical_cache.get("people_in_view"):
                 try:
@@ -626,17 +690,9 @@ class ProactiveAgent:
         # 5. USER ABSENCE DETECTION (Phase 8)
         # ==========================================
         if shared_optical_cache.get("camera_active"):
-            # Ambient's "no person for 30 s" is one sensor. He is not absent
-            # while the gesture camera still sees him or he is still talking.
-            user_absent = (shared_optical_cache.get("user_absent", False)
-                           and self._owner_quiet_for(now, self.absence_quiet_s))
+            user_absent = self._sensed_absent(now)
             last_known = shared_optical_cache.get("last_known_user")
-            
-            if not hasattr(self, "absence_notified"):
-                self.absence_notified = False
-            if not hasattr(self, "was_absent"):
-                self.was_absent = False
-            
+
             if user_absent and last_known and not self.absence_notified:
                 # User left the frame — lock the UI temporarily
                 message = f"I notice you've stepped away, sir. Securing the interface until your return."
@@ -709,7 +765,10 @@ class ProactiveAgent:
 
                 self.last_greeting_time[person] = now
                 return
-        
+
+        if absent:
+            return                           # weather and small talk are for him too
+
         # ==========================================
         # 5. WEATHER DELTA DETECTION
         # ==========================================

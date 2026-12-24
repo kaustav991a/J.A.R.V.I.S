@@ -30,6 +30,9 @@ BUSY_USER = frozenset({VoiceState.LISTENING, VoiceState.THINKING, VoiceState.EXE
 PRE_SESSION = frozenset({VoiceState.OFFLINE, VoiceState.AUTH, VoiceState.BOOTING})
 DEFAULT_COOLDOWN_S = 300.0
 DEFER_TTL_S = {Priority.TASK: 60.0, Priority.PROACTIVE: 30.0}
+#: The only routine/proactive kinds still spoken with nobody at the desk: the
+#: line that announces the lock, and the greeting that lifts it.
+SPOKEN_WHILE_ABSENT = frozenset({"absence", "greeting"})
 
 
 @dataclass
@@ -39,8 +42,21 @@ class Floor:
     since: float
 
 
-def decide(evt: JarvisEvent, voice_state: VoiceState, floor_holder: Optional[Floor]) -> Verdict:
-    """Pure policy table (blueprint 2.4). No clock, no I/O."""
+def hushed_while_absent(priority: Priority, kind: Optional[str]) -> bool:
+    """The absence gate's rule: is this a line an empty room must not hear?
+
+    WP-4.8 run 004205: "It's past 01 AM, sir" was spoken twice to a desk that
+    had been locked for 1 and 16 minutes. Every source had its own idea of when
+    he is away, and most had none. An alarm (SAFETY) and anything he asked for
+    (USER / CONFIRM) are neither routine nor proactive, so they are not hushed.
+    """
+    return priority >= Priority.TASK and kind not in SPOKEN_WHILE_ABSENT
+
+
+def decide(evt: JarvisEvent, voice_state: VoiceState, floor_holder: Optional[Floor],
+           absent: bool = False) -> Verdict:
+    """Pure policy table (blueprint 2.4). No clock, no I/O. `absent`: he is away
+    from the desk, or the desk is locked."""
     pri = evt.priority
     if pri >= Priority.AMBIENT:
         return "DROP"
@@ -50,6 +66,8 @@ def decide(evt: JarvisEvent, voice_state: VoiceState, floor_holder: Optional[Flo
     # WP-4.1: before the owner is through the door (no session / auth / boot) a
     # greeting or task chatter is HUD-only; SAFETY/USER/CONFIRM are unaffected.
     if voice_state in PRE_SESSION and pri >= Priority.TASK:
+        return "SHOW"
+    if absent and hushed_while_absent(pri, evt.payload.get("kind")):
         return "SHOW"
     speaking = voice_state == VoiceState.SPEAKING or floor_holder is not None
     if pri == Priority.SAFETY:
@@ -78,13 +96,15 @@ def waits_for_turn(evt: JarvisEvent) -> bool:
     return evt.type == Ev.STIMULUS and evt.payload.get("kind") == "greeting"
 
 
-def _why(verdict: str, state: VoiceState, floor_held: bool) -> str:
+def _why(verdict: str, state: VoiceState, floor_held: bool, hushed: bool = False) -> str:
     """The rule in `decide()` that produced this verdict, for the decision log."""
     if verdict == "SHOW":
         if state == VoiceState.LOCKDOWN:
             return "lockdown"
         if state in PRE_SESSION:
             return "pre-session"
+        if hushed:
+            return "owner-absent"
         if state in BUSY_USER:
             return "user-turn"
         return "shown"
@@ -124,6 +144,7 @@ class Orchestrator:
         self._watchdog_s = floor_watchdog_s
         self._requeue_every_s = requeue_every_s
         self._on_user = on_user
+        self._absent_fn: Optional[Callable[[], bool]] = None
         self._state = VoiceState.STANDBY
         self._floor: Optional[Floor] = None
         self._deferred: list[tuple[int, int, JarvisEvent]] = []
@@ -152,6 +173,33 @@ class Orchestrator:
                                     legacy=legacy or {})
         self._bus.publish(make_event(Ev.VOICE_STATE, Source.SYSTEM, payload,
                                      priority=Priority.USER))
+
+    # -- the absence gate ----------------------------------------------------
+    def set_absent_fn(self, fn: Optional[Callable[[], bool]]) -> None:
+        """Who answers "is he away?" (`ProactiveAgent.owner_absent`)."""
+        self._absent_fn = fn
+
+    def owner_absent(self) -> bool:
+        """He is away, or the desk is locked. Called from any thread."""
+        if self._absent_fn is None:
+            return False
+        try:
+            return bool(self._absent_fn())
+        except Exception as exc:  # noqa: BLE001 -- a broken sensor must not mute him
+            _log.error("absence check failed; taking him as present", error=repr(exc))
+            return False
+
+    def withhold(self, text: str, *, kind: str = "routine") -> bool:
+        """The same gate, for a line spoken directly instead of over the bus (the
+        routine scheduler). True: he is away, so the line has gone to the HUD and
+        the caller must not speak it. Loop thread only."""
+        if not (hushed_while_absent(Priority.PROACTIVE, kind) and self.owner_absent()):
+            return False
+        evt = make_event(Ev.STIMULUS, Source.SYSTEM, {"kind": kind, "say": text},
+                         priority=Priority.PROACTIVE)
+        self._note(evt, "SHOW", "owner-absent")
+        self._show(evt)
+        return True
 
     # -- floor ---------------------------------------------------------------
     async def request_floor(self, evt: JarvisEvent) -> bool:
@@ -221,7 +269,8 @@ class Orchestrator:
             self._note(evt, "DROP", why)
             return "DROP"
         floor_held = self._floor is not None
-        verdict = decide(evt, self._state, self._floor)
+        absent = self.owner_absent()
+        verdict = decide(evt, self._state, self._floor, absent)
         if verdict == "DEFER":
             if evt.ttl_s is None:
                 ttl = DEFER_TTL_S.get(evt.priority, DEFER_TTL_S[Priority.TASK])
@@ -241,7 +290,8 @@ class Orchestrator:
                 self._forward_user(evt)
                 return verdict
         else:
-            why = _why(verdict, self._state, floor_held)
+            why = _why(verdict, self._state, floor_held,
+                       absent and hushed_while_absent(evt.priority, evt.payload.get("kind")))
         if verdict == "SHOW":
             self._note(evt, "SHOW", why)
             self._show(evt)

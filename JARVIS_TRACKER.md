@@ -3194,6 +3194,53 @@ the working tree was clean.
     groq_no_sdk_sleep 27.
   - **UNPROVED LIVE.** With Ollama off, every conversation turn should show
     `ollama_probe_ms` 0, and `classify_intent_ms` should drop by about 600 ms.
+- **fix(proactive): single absence gate for all proactive speech.** Pre-reset
+  sprint batch 1, item c, from the 004205 run (defect 3).
+  - **What was wrong.** The desk locked at 00:59:41 (`H:729-730`). At 01:00:41
+    and again at 01:15:48 J.A.R.V.I.S. told the empty room "It's past 01 AM,
+    sir" (`H:749-751`, `H:985-987`). Kaustav came back at 01:18:42
+    (`H:1036-1039`). The Orchestrator had no idea of absence, and the routine
+    scheduler, the morning briefing and the overnight worker speak without it.
+  - **The fix.**
+    - `ProactiveAgent.owner_absent()` is the only answer. It is true while a
+      lock is up (the absence lock, the gesture soft lock, or a lock asked for
+      by voice), and as soon as the sensors agree that he has left. The lock
+      itself can come up to a minute later.
+    - `Orchestrator.decide()` makes every TASK and PROACTIVE line HUD-only while
+      that is true. Only the kinds `absence` ("stepped away") and `greeting`
+      are exempt. The log says `decision SHOW why=owner-absent`.
+    - `global_speak` in `main.py`, the voice of the routine scheduler and the
+      morning briefing, passes the same gate (`Orchestrator.withhold`).
+    - The 60 s poll no longer spends a late-night, break, briefing or weather
+      line on an empty room. One such line also held the lock back by a full
+      poll. Being away restarts the two-hour work timer.
+    - `SYSTEM_ONLINE` stays true through an absence, so a calendar reminder or
+      a finished task never took the "he is away" path it already had. Both now
+      go to his phone. Overwatch no longer asks the LLM for a line that nobody
+      will hear.
+  - **Still spoken while he is away:** the intruder alarm (SAFETY) and answers
+    to a request (USER, CONFIRM). Neither is a routine line.
+  - **Known limit.** The absence lock lifts when the camera names him. If the
+    camera dies while he is away, routine lines stay HUD-only until it is back.
+  - **Proof.** `test_absence_gate.py`, 80/80. Against HEAD it scores 32/80 and
+    replays the night: both 1 AM lines are spoken there.
+  - **Affected harnesses, all green:** orchestrator 59, proactive_return 29,
+    proactive_rules 134, presence_grace 18, return_greeting 22,
+    ambient_presence 62, owner_notify 20, review_batch1 31,
+    review_batch1_medium 114, review_batch2 60, review_batch2_medium 83,
+    review_batch3 20, ws_hub 52, ws_reader 31, lockdown_exits 84,
+    loop_hygiene 28, partner_messaging 36, partner_send_gate 26,
+    daemon_supervisor 24, router_warm 18, capture_threshold 27,
+    voice_session 69, voice_loop_owner 66, voice_lock 57, soft_lock_exit 31,
+    turn_latency_stages 45, self_cut 50, live_gate_session2 168,
+    live_gate_session4 100, single_source 27, schedule_claims 67,
+    briefing_truthfulness 48, confirm_path 81, backdoor_gate 15,
+    stream_turn 52, screen_context 59, watchdog_policy 93, desk_fixes 93,
+    ambient_camera 15, stall_monitor 20, perception_proc 91, latency_paths 60,
+    speculative 63.
+  - **UNPROVED LIVE.** Leave the desk until "stepped away" is said, and stay
+    away past a routine line (after 01:00, or 22:00). Nothing may be spoken
+    until the return greeting, which must be.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

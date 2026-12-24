@@ -30,9 +30,10 @@ DESIGN GUARANTEES
    now quotes exactly what will happen, and the authorisation covers the single
    step it paused on — the rest re-pause and re-ask.
 3. NON-BLOCKING. All SQLite access is offloaded via asyncio.to_thread.
-4. RESULT SURFACING. If the user is actively engaged (SYSTEM_ONLINE) when a task
-   finishes, J.A.R.V.I.S. announces it immediately. Otherwise the result is left
-   unreported and delivered on the next wake via report_pending().
+4. RESULT SURFACING. If the user is actively engaged (SYSTEM_ONLINE, and at the
+   desk) when a task finishes, J.A.R.V.I.S. announces it immediately. Otherwise it
+   goes to his phone; with no phone route the result is left unreported and
+   delivered on the next wake via report_pending().
 """
 
 import asyncio
@@ -82,6 +83,7 @@ class OvernightWorker:
         poll_interval: float = 8.0,
         replan_fn=None,             # async (goal, failed_step, error) -> list[action]
         max_heal_attempts: int = 3, # §1.1b: bounded LLM self-correction retries
+        owner_absent_fn=None,       # () -> bool: away from the desk, or it is locked
     ) -> None:
         self.execute_fn = execute_fn
         self.broadcast = broadcast_fn
@@ -91,6 +93,9 @@ class OvernightWorker:
         self.poll_interval = poll_interval
         self.replan_fn = replan_fn
         self.max_heal_attempts = max_heal_attempts
+        # The absence gate (Orchestrator.owner_absent). SYSTEM_ONLINE stays true
+        # while he is away from the desk, so `is_online` cannot answer this.
+        self.owner_absent = owner_absent_fn or (lambda: False)
         self.is_running = True
 
     # -----------------------------------------------------------------------
@@ -395,8 +400,9 @@ class OvernightWorker:
 
         delivered = False
         try:
-            await self.speak(msg)
-            delivered = True
+            if not self.owner_absent():
+                await self.speak(msg)
+                delivered = True
         except Exception as e:
             print(f"[WORKER] report_pending voice leg failed: {e}", flush=True)
         if not delivered:
@@ -439,7 +445,7 @@ class OvernightWorker:
         await self._notify(payload)
         delivered = False
         try:
-            if self.is_online():
+            if self.is_online() and not self.owner_absent():
                 if not desk_via_bus:
                     await self.speak(line)
                 delivered = True
