@@ -2648,6 +2648,81 @@ the working tree was clean.
     `test_live_gate_session2` 168, and 23 more that import brain.
   - **UNPROVED LIVE.** The next run should show `context_ms` on stream turns,
     and first_token should drop by the reads' former serial cost.
+- **perf(llm): one Groq and one Gemini client per key, and an opt-in fast
+  classify route.** Sprint batch 1, P4, from the 000541 diagnosis.
+  - **What was wrong.**
+    - `groq_key_manager._client` built a new Groq client (connection pool,
+      TLS handshake) on every attempt.
+    - `_run_with_gemini_rotation` called `genai.configure()` on every attempt.
+      configure is process-global and empties the SDK's client cache
+      (`google/generativeai/client.py:222`), so every Gemini call rebuilt its
+      transport.
+    - A `GenerativeModel` binds its client lazily (`generative_models.py:316`).
+      With two threads on two keys, a request could go out on the other
+      thread's key.
+    - classify_intent (1758 ms p50) ran on the same thinking models as the
+      reply.
+  - **The fix.**
+    - **Groq.** One client per key, under a lock, still `max_retries=0`. The
+      cache is keyed on the constructor as well, so a harness that swaps
+      `Groq` for a fake still gets fresh clients.
+    - **Gemini.** A key's client is built once under `_gemini_lock`.
+      configure runs only then, and only when the configured key changes.
+      Returning to a key whose client is cached does not configure at all.
+    - Each model is bound to its key's client inside the lock. Models are
+      reused per (key, model, prompt, config), bounded at 32.
+    - `_call_gemini` and the vision leg both build through `_gemini_model`.
+      The rotation hands each attempt's key over a thread-local.
+    - **Classify.** classify_intent passes `purpose="classify"`. Three flags
+      apply to classify only, and are read on every call:
+      - `JARVIS_CLASSIFY_GEMINI_MODEL`
+      - `JARVIS_CLASSIFY_GROQ_MODEL`
+      - `JARVIS_CLASSIFY_REASONING_EFFORT`, sent only to a Groq gpt-oss model
+    - **Unset, nothing changes.** No model id is written in the code, since
+      ids rot. The local leg is never overridden.
+    - A failure under an override does not open the provider's shared breaker,
+      so a bad classify-only id cannot take the provider away from the reply.
+      The boot preflight does not check the override ids yet.
+  - **Defects caught on the way.**
+    - The first draft named its configure tracker `_gemini_configured`, which
+      shadowed the existing `_gemini_configured()` function.
+      `test_llm_failover`, `test_cloud_breaker`, `test_nvidia_provider` and
+      `test_tool_call` all failed on `'NoneType' object is not callable`. It
+      is now `_gemini_configured_for`.
+    - `test_live_gate_session4`'s pin counted the literal
+      `_groq_reasoning_kwargs(GROQ_MODEL)` twice. It now checks
+      `_call_groq`'s own body for the shared `**reasoning` spread. The new
+      harness checks the kwargs actually sent, streamed and not.
+  - **Proof.** New `test_llm_client_reuse.py`, 34/34. Fakes only, and
+    settings are kept off `.env`.
+    - Groq: three calls on one key build one client, the same one as
+      `brain.client`, with max_retries 0. A rotating 429 builds two clients,
+      not four. Eight threads at once build one.
+    - Gemini: one key configures once (HEAD: 3×) and reuses its model. A new
+      key configures once, and a known key does not. A quota error rotates
+      onto key 2's client. A stream uses the bound client.
+    - Gemini: two threads on two keys send all 20 requests on their own key.
+      The model cache stays at 32. A configure-only fake still rotates.
+    - Classify: with no flags, a strict six-argument leg is reached unchanged.
+      With flags, classify gets its model and `reasoning_effort=low`, while
+      the reply, streamed and not, keeps the default model and reasoning
+      format.
+    - Classify: effort is never sent to a non-reasoning model. A bad effort is
+      ignored with one warning. The Gemini flag picks the classify model.
+      Only the reply's own failure opens the breaker.
+    - Classify: classify_intent passes `purpose="classify"` (AST).
+    - Against HEAD it scores 8/25.
+  - **Affected harnesses, all green** (53): `test_llm_failover` 70,
+    `test_groq_no_sdk_sleep` 27/27, `test_router_warm` 18/18,
+    `test_boot_preflight` 109, `test_model_ids` 8/8, `test_intent_fallback`
+    22, `test_latency_paths` 60/60, `test_tool_call` 52/52,
+    `test_cloud_breaker` 32/32, `test_nvidia_provider` 51/51,
+    `test_live_gate_session4` 100, `test_live_gate_session2` 168, and 41 more,
+    P1-P3's harnesses included.
+  - **UNPROVED LIVE.** The next run should show no `genai.configure` cost after
+    the first call on each key, and Groq calls on reused connections. The
+    classify flags stay unset until Kaustav picks ids from the LIVE catalogue
+    and the preflight is taught to check them.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

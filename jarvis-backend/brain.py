@@ -999,6 +999,7 @@ Output ONLY raw JSON. No markdown, no explanation."""
             stream=False,
             json_mode=True,
             timeout=15.0,  # Refinement: tiny call; tighter ceiling = faster Ollama fallback on a hang
+            purpose="classify",  # JARVIS_CLASSIFY_* overrides; unset = no change
         )
         if result.startswith("```json"): result = result[7:]
         if result.endswith("```"): result = result[:-3]

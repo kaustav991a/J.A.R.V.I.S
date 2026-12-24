@@ -27,6 +27,7 @@ import json
 import re
 import time
 import threading
+from collections import OrderedDict
 import requests
 from modules import brain_mode as _brain_mode
 from modules import turn_timing as _turn_timing
@@ -480,6 +481,49 @@ def _log_answer(provider: str, model_id: str, t0: float, stream: bool) -> None:
     print(f"[LLM] {provider} answered model={model_id} {ms:.0f} ms ({kind})", flush=True)
 
 
+_REASONING_EFFORTS = ("none", "default", "low", "medium", "high")
+_bad_effort_warned: set[str] = set()
+
+
+def _purpose_overrides(purpose: str | None) -> dict[str, dict]:
+    """provider -> extra kwargs for this one call; {} unless the purpose's flags are set.
+
+    "classify" (sprint batch 1, P4). classify_intent returns ~40 tokens of
+    routing JSON, and in WP-4.8 run 000541 it still took 1758 ms p50 on the
+    same thinking models as the reply. Each flag is read on every call:
+
+      JARVIS_CLASSIFY_GEMINI_MODEL      a Gemini id for classify only. F-44
+                                        measured that a non-thinking flash-lite
+                                        answers the classify shape at once.
+      JARVIS_CLASSIFY_GROQ_MODEL        a Groq id for classify only
+      JARVIS_CLASSIFY_REASONING_EFFORT  none/default/low/medium/high, sent only
+                                        to a Groq gpt-oss model
+
+    With none set, the call is exactly what it was. No id is written here:
+    model ids rot (see GEMINI_MODEL). The local leg is never overridden.
+    """
+    if purpose != "classify":
+        return {}
+    out: dict[str, dict] = {}
+    gemini_id = os.getenv("JARVIS_CLASSIFY_GEMINI_MODEL", "").strip()
+    if gemini_id:
+        out["gemini"] = {"model": gemini_id}
+    groq: dict = {}
+    groq_id = os.getenv("JARVIS_CLASSIFY_GROQ_MODEL", "").strip()
+    if groq_id:
+        groq["model"] = groq_id
+    effort = os.getenv("JARVIS_CLASSIFY_REASONING_EFFORT", "").strip().lower()
+    if effort in _REASONING_EFFORTS:
+        groq["reasoning_effort"] = effort
+    elif effort and effort not in _bad_effort_warned:
+        _bad_effort_warned.add(effort)
+        print(f"[ROUTER] JARVIS_CLASSIFY_REASONING_EFFORT={effort!r} is not one of "
+              f"{', '.join(_REASONING_EFFORTS)} — ignored.", flush=True)
+    if groq:
+        out["groq"] = groq
+    return out
+
+
 def universal_llm_call(
     messages: list,
     temperature: float = 0.6,
@@ -490,6 +534,7 @@ def universal_llm_call(
     complexity: str = "standard",
     model: str | None = None,
     trip_breaker: bool = True,
+    purpose: str | None = None,
 ):
     """
     Route an LLM call through the configured provider chain (local-first by default).
@@ -501,8 +546,14 @@ def universal_llm_call(
     An already-open breaker is still honoured. On desk-20261222-001004.log one
     16-token background urgency check timed out on Gemini and opened its breaker
     for 180 s, taking Gemini away from his turns.
+
+    purpose="classify" applies the JARVIS_CLASSIFY_* overrides
+    (_purpose_overrides). A provider answering under an override does not open
+    its shared breaker when it fails: a bad classify-only id must not take the
+    provider away from the reply.
     """
     providers = _route_order(complexity, model, messages, max_tokens)
+    overrides = _purpose_overrides(purpose)
 
     # Skip cloud providers whose breaker is open — but NEVER return an empty
     # chain. If every provider is tripped, the least-bad move is to try the first
@@ -531,11 +582,12 @@ def universal_llm_call(
                 _log_answer(name, model or LOCAL_MODEL, _t0, stream)
                 return result
             elif name == "gemini":
+                ov = overrides.get(name, {})
                 out = _reject_empty(name, _call_gemini(
                     messages, temperature, max_tokens, stream, json_mode,
-                    timeout), stream)
+                    timeout, **ov), stream)
                 _reset_cloud_breaker(name)
-                _log_answer(name, GEMINI_MODEL, _t0, stream)
+                _log_answer(name, ov.get("model", GEMINI_MODEL), _t0, stream)
                 return out
             elif name == "openrouter":
                 out = _reject_empty(name, _call_openrouter(
@@ -552,16 +604,17 @@ def universal_llm_call(
                 _log_answer(name, _answered_model.get(name, "?"), _t0, stream)
                 return out
             else:  # groq
+                ov = overrides.get(name, {})
                 out = _reject_empty(name, _call_groq(
                     messages, temperature, max_tokens, stream, json_mode,
-                    timeout), stream)
+                    timeout, **ov), stream)
                 _reset_cloud_breaker(name)
-                _log_answer(name, GROQ_MODEL, _t0, stream)
+                _log_answer(name, ov.get("model", GROQ_MODEL), _t0, stream)
                 return out
         except Exception as e:
             last_err = e
-            if not trip_breaker:
-                pass                    # a background caller's failure is its own
+            if not trip_breaker or name in overrides:
+                pass                    # a background or override call's failure is its own
             elif name == "ollama":
                 # Open the breaker so the NEXT calls skip the slow/dead local route.
                 _trip_ollama_breaker(e)
@@ -672,15 +725,21 @@ def _groq_reasoning_kwargs(model: str) -> dict:
             if model.startswith(_GROQ_REASONING_FAMILIES) else {})
 
 
-def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout):
+def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout,
+               model=None, reasoning_effort=None):
+    """`model` / `reasoning_effort` come only from a purpose override (classify)."""
+    model_id = model or GROQ_MODEL
+    reasoning = dict(_groq_reasoning_kwargs(model_id))
+    if reasoning_effort and model_id.startswith(_GROQ_REASONING_FAMILIES):
+        reasoning["reasoning_effort"] = reasoning_effort
     if not stream:
         kwargs = {
-            "model": GROQ_MODEL,
+            "model": model_id,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "timeout": timeout,
-            **_groq_reasoning_kwargs(GROQ_MODEL),
+            **reasoning,
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
@@ -688,13 +747,13 @@ def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout):
         return completion.choices[0].message.content.strip()
 
     kwargs = {
-        "model": GROQ_MODEL,
+        "model": model_id,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
         "timeout": timeout,
-        **_groq_reasoning_kwargs(GROQ_MODEL),
+        **reasoning,
     }
 
     def _gen():
@@ -779,6 +838,81 @@ def _quota_retry_seconds(err: Exception) -> float:
     return _GEMINI_COOLDOWN_DEFAULT_S
 
 
+# ── Gemini clients: one per key, built under one lock ──────────────────────
+# `genai.configure()` is process-global, and it empties the SDK's client cache
+# (google/generativeai/client.py:222). It ran on every attempt, so every Gemini
+# call rebuilt its transport. A GenerativeModel also binds its client lazily,
+# on its first generate_content (generative_models.py:316): with two threads on
+# two keys, one call could configure between the other's configure and its
+# request, and the request then went out on the wrong key.
+#
+# Now a key's client is built once, under _gemini_lock, and configure() runs
+# only then, and only when the configured key actually changes. Each model is
+# bound to its key's client inside the lock, so a later configure() for
+# another key cannot reach it. Models are reused per (key, model, prompt,
+# config), bounded at _GEMINI_MODEL_CACHE.
+_gemini_lock = threading.Lock()
+_gemini_tls = threading.local()           # .key = the key of this thread's attempt
+_gemini_configured_for: tuple | None = None   # (genai, key) configure() last ran with
+_gemini_clients: dict = {}                # (id(genai), key) -> (genai, client)
+_gemini_models: "OrderedDict[tuple, tuple]" = OrderedDict()
+_GEMINI_MODEL_CACHE = 32
+
+
+def _genai_client_module(genai):
+    """google.generativeai.client (the package does not expose it as an
+    attribute), or a fake's own `client`; None when there is neither."""
+    name = getattr(genai, "__name__", "")
+    if isinstance(name, str) and name.startswith("google.generativeai"):
+        import importlib
+        try:
+            return importlib.import_module("google.generativeai.client")
+        except Exception:  # noqa: BLE001 -- fall back to the lazy client
+            return None
+    return getattr(genai, "client", None)
+
+
+def _gemini_client_for(genai, key):
+    """`key`'s generative client, built on first use. Caller holds _gemini_lock.
+    None when this genai has no client module (a test fake)."""
+    global _gemini_configured_for
+    hit = _gemini_clients.get((id(genai), key))
+    if hit is not None:
+        return hit[1]
+    if not (_gemini_configured_for and _gemini_configured_for[0] is genai
+            and _gemini_configured_for[1] == key):
+        genai.configure(api_key=key)
+        _gemini_configured_for = (genai, key)
+    maker = getattr(_genai_client_module(genai), "get_default_generative_client", None)
+    if maker is None:
+        return None
+    client = maker()
+    _gemini_clients[(id(genai), key)] = (genai, client)
+    return client
+
+
+def _gemini_model(genai, model_name: str, **kw):
+    """A GenerativeModel for this thread's rotation key, bound to that key's client."""
+    key = getattr(_gemini_tls, "key", None)
+    if key is None:
+        return genai.GenerativeModel(model_name, **kw)
+    mk = (id(genai), key, model_name, json.dumps(kw, sort_keys=True, default=str))
+    with _gemini_lock:
+        hit = _gemini_models.get(mk)
+        if hit is not None:
+            _gemini_models.move_to_end(mk)
+            return hit[1]
+        client = _gemini_client_for(genai, key)
+        model_obj = genai.GenerativeModel(model_name, **kw)
+        if client is None:
+            return model_obj            # no client to bind: not cached either
+        model_obj._client = client      # bound now, before any other key is configured
+        _gemini_models[mk] = (genai, model_obj)
+        while len(_gemini_models) > _GEMINI_MODEL_CACHE:
+            _gemini_models.popitem(last=False)
+        return model_obj
+
+
 def _run_with_gemini_rotation(fn):
     """Run fn(genai) trying each configured Gemini key, starting from the last
     one that worked. Rotates on PROVIDER errors (quota, auth, transient);
@@ -812,10 +946,14 @@ def _run_with_gemini_rotation(fn):
     tried = 0
     # Start from the last key that worked, if it is still live.
     start = live.index(_gemini_key_idx) if _gemini_key_idx in live else 0
+    prev_key = getattr(_gemini_tls, "key", None)
     for offset in range(len(live)):
         idx = live[(start + offset) % len(live)]
         tried += 1
-        genai.configure(api_key=keys[idx])
+        # This attempt's key, for _gemini_model on this thread. configure() is
+        # process-global and is no longer called once per attempt: it runs only
+        # when a key's client is first built (_gemini_client_for).
+        _gemini_tls.key = keys[idx]
         try:
             result = fn(genai)
             _gemini_key_idx = idx  # sticky: keep using the key that worked
@@ -848,6 +986,8 @@ def _run_with_gemini_rotation(fn):
                 raise
             print(f"[ROUTER] Gemini key #{idx + 1}/{len(keys)} failed "
                   f"({type(e).__name__}) — rotating.", flush=True)
+        finally:
+            _gemini_tls.key = prev_key
 
     if quota_failures and quota_failures == tried:
         wait = _quota_retry_seconds(last_err) if last_err else _GEMINI_COOLDOWN_DEFAULT_S
@@ -895,8 +1035,11 @@ def _split_messages_for_gemini(messages):
     return system_instruction, contents
 
 
-def _call_gemini(messages, temperature, max_tokens, stream, json_mode, timeout):
+def _call_gemini(messages, temperature, max_tokens, stream, json_mode, timeout,
+                 model=None):
+    """`model` comes only from a purpose override (classify)."""
     system_instruction, contents = _split_messages_for_gemini(messages)
+    model_id = model or GEMINI_MODEL
 
     gen_cfg = {"temperature": temperature, "max_output_tokens": max_tokens}
     if json_mode:
@@ -906,16 +1049,16 @@ def _call_gemini(messages, temperature, max_tokens, stream, json_mode, timeout):
 
     if not stream:
         def _once(genai):
-            model_obj = genai.GenerativeModel(
-                GEMINI_MODEL, system_instruction=system_instruction, generation_config=gen_cfg
+            model_obj = _gemini_model(
+                genai, model_id, system_instruction=system_instruction, generation_config=gen_cfg
             )
             resp = model_obj.generate_content(contents, request_options=req_opts)
             return (resp.text or "").strip()
         return _run_with_gemini_rotation(_once)
 
     def _start(genai):
-        model_obj = genai.GenerativeModel(
-            GEMINI_MODEL, system_instruction=system_instruction, generation_config=gen_cfg
+        model_obj = _gemini_model(
+            genai, model_id, system_instruction=system_instruction, generation_config=gen_cfg
         )
         it = iter(model_obj.generate_content(contents, stream=True, request_options=req_opts))
         # Pull the first chunk INSIDE the rotation so auth/quota errors rotate keys.
@@ -1690,8 +1833,8 @@ def universal_vision_call(prompt: str, img_b64: str,
             return ""
         try:
             def _once(genai):
-                model_obj = genai.GenerativeModel(
-                    GEMINI_MODEL,
+                model_obj = _gemini_model(
+                    genai, GEMINI_MODEL,
                     generation_config={"temperature": temperature,
                                        "max_output_tokens": max_tokens},
                 )

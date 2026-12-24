@@ -202,8 +202,22 @@ def _sync_brain_module_client(key_client: Groq) -> None:
 GROQ_SDK_MAX_RETRIES = 0
 
 
+# One client per key, reused. Every call used to build a fresh Groq client, so
+# every call paid a new HTTP connection pool and a new TLS handshake. The SDK's
+# client is safe to share between threads. Keyed on the constructor too, so a
+# harness that swaps `Groq` for a fake gets fresh clients from the fake.
+_clients: dict[tuple[Any, str], Groq] = {}
+_clients_lock = threading.Lock()
+
+
 def _client(api_key: str) -> Groq:
-    return Groq(api_key=api_key, max_retries=GROQ_SDK_MAX_RETRIES)
+    ctor = Groq
+    with _clients_lock:
+        c = _clients.get((ctor, api_key))
+        if c is None:
+            c = ctor(api_key=api_key, max_retries=GROQ_SDK_MAX_RETRIES)
+            _clients[(ctor, api_key)] = c
+        return c
 
 
 def _retry_after(exc: BaseException) -> str | None:

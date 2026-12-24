@@ -358,7 +358,11 @@ def test_both_providers_are_asked_to_withhold_reasoning():
     src = (HERE / "modules" / "llm_router.py").read_text(encoding="utf-8", errors="replace")
     check('"reasoning": {"exclude": True}' in src,
           "the OpenRouter payload excludes reasoning")
-    check(src.count("_groq_reasoning_kwargs(GROQ_MODEL)") >= 2,
+    # Sprint batch 1 P4: _call_groq builds the reasoning kwargs once, for the
+    # model it was given (a classify override or GROQ_MODEL), and both payloads
+    # spread them. test_llm_client_reuse.py checks the sent kwargs themselves.
+    body = src.split("def _call_groq(", 1)[-1].split("\ndef ", 1)[0]
+    check(body.count("**reasoning,") >= 2 and "_groq_reasoning_kwargs(model_id)" in body,
           "both the streaming and non-streaming Groq calls carry it")
 
 
