@@ -77,6 +77,10 @@ function toolStatus(p) {
   return p.verified ? "verified" : "unverified";
 }
 
+function daemonState(p) {
+  return String(p.state || p.status || "UPDATE").toUpperCase();
+}
+
 /**
  * Pure reducer. `frame` is a bus frame ({ev, p, ts, corr, ...}) or a local action
  * (ev starting "hud.local."). Returns the SAME object when nothing changed.
@@ -222,10 +226,15 @@ export function reducer(state, frame, now = Date.now()) {
     case "sys.telemetry":
       return { ...state, telemetry: p };
     case "sys.daemon": {
+      // The gauges need every beat, the log only a change: a line per beat had
+      // SYSTEM_LOG retyping the same "RUNNING" every 2 s for a whole session.
       const name = p.name || p.daemon || "daemon";
+      const next = { ...state, daemons: { ...state.daemons, [name]: p } };
+      const before = state.daemons[name];
+      if (before && daemonState(before) === daemonState(p)) return next;
       const log = pushLog(state, ts, "info", "daemon",
-        `DAEMON ${String(name).toUpperCase()} ${String(p.state || p.status || "UPDATE").toUpperCase()}`);
-      return { ...state, ...log, daemons: { ...state.daemons, [name]: p } };
+        `DAEMON ${String(name).toUpperCase()} ${daemonState(p)}`);
+      return { ...next, ...log };
     }
     case "sys.alert":
     case "brain.stimulus": {

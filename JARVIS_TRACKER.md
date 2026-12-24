@@ -3241,6 +3241,27 @@ the working tree was clean.
   - **UNPROVED LIVE.** Leave the desk until "stepped away" is said, and stay
     away past a routine line (after 01:00, or 22:00). Nothing may be spoken
     until the return greeting, which must be.
+- **fix(hud): log daemon status in SYSTEM_LOG only on state change.** Pre-reset
+  sprint batch 1, item d, from the 004205 run (defect 4).
+  - **What was wrong.** Each sensor daemon beats every 2 s. `hudStore.js` made
+    a log line of every beat, and `App.jsx` retypes the panel for every new
+    line. So SYSTEM_LOG typed "DAEMON SCREEN_CONTEXT RUNNING" and "DAEMON
+    AMBIENT_VISION RUNNING" in turn for the whole session, and a line that
+    meant something was typed over within 2 s.
+  - **The fix.** The reducer compares a beat's state with that daemon's last
+    one and logs a line only when it differs. Every beat still updates
+    `daemons`, which the gauges read, so `contracts.py` and its 2 s beat are
+    unchanged. A new error or restart count in the same state is not a change.
+  - **Proof.** `test_hud_daemon_log.py`, 12/12, runs the real `hudStore.js`
+    under Node on frames from the real `DaemonHealth` contract. Against HEAD it
+    scores 7/12: a quiet minute types 60 lines there, and 2 now.
+  - **Build.** `npm run build` exit 0. `npx eslint src/hudStore.js` exit 0.
+  - **Affected harnesses, all green:** hud_source_states 67, hud_assets 22,
+    contracts 68, daemon_supervisor 24, ws_hub 52, proactive_return 29,
+    lockdown_exits 84, frontend_api_base 11, gesture_click 12, launcher 38,
+    review_batch5 72, ambient_presence 62, governor 28.
+  - **UNPROVED LIVE.** With nothing going on, SYSTEM_LOG should type one line
+    per daemon after start and then stay still.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
