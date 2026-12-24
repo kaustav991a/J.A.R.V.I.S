@@ -2973,6 +2973,149 @@ the working tree was clean.
   - **UNPROVED LIVE.** "what's on tomorrow" should answer for tomorrow. The
     log should show one `service initialised for thread` line per worker
     thread and no `WRONG_VERSION_NUMBER`.
+- **WP-4.8 live run 004205 (2026-12-25, 00:42 to 01:20, 38 min).** This was
+  the first run with both sprint batches live (P1 `8b048d5` to P9 `d1c8d2b`).
+  The log is `jarvis-backend/logs/desk-20261225-004205.log`, cited as `H:`.
+  `H:` numbers are `grep -n` lines; PowerShell's `Get-Content` counts 2 more
+  after `H:78`. Kaustav's live notes and his screen recording are included
+  and marked as his.
+  - **PROVED PASS LIVE:**
+    - **Stability, 38 min.** Ready in 10.1 s (`H:47`), start #1 only
+      (`H:6`), no traceback, clean authenticated shutdown (`H:1062-1078`).
+    - **P2 `06089da`.** first_audio - first_sentence - tts_synth is about
+      1 ms on all four stream turns. It was 151-152 ms in 000541. The record
+      now splits the voice's reply from the decode.
+    - **P3 `bd9c487`.** On three of the four stream turns, first_token -
+      (stt + classify + ttft) is 2 to 14 ms, so `context_ms` (up to 1097 ms)
+      hides behind classify. The first stream turn has 874 ms unexplained
+      (`H:233`).
+    - **P4 `2605207`.** 17 `[LLM]` lines, all groq `openai/gpt-oss-120b`.
+      Two 429s rotated to the next key inside the turn (`H:253`, `H:286`).
+    - **P5 `a50bd26`.** The onset is 0.0025 (`H:307`). No TIMEOUT peaked
+      above 0.39 of it (10 TIMEOUTs), so none of them rejected speech.
+    - **P6 `065e11e`.** One spoken greeting, sent with the unlock at
+      01:18:42.552 after 1190 s away (`H:1036-1039`). Kaustav heard it. The
+      log can't measure the 3 s target, because nothing marks the moment he
+      sat down.
+    - **P7 `6e42939` and `a03fbf3`.** The gap is 1.00 s (`H:71`). Four
+      mid-gesture holds ended with his face verified again (`H:435-437`,
+      `H:465-466`, `H:469-471`, `H:478-479`). Each release names its reason
+      (`H:303`, `H:309`, `H:516`, `H:567`).
+    - **P9 `d1c8d2b`.** "calendar for tomorrow" got "clear tomorrow"
+      (`H:276-294`). There is one Calendar service per thread (`H:63`,
+      `H:132`, `H:259`) and no SSL error. The date window itself is still
+      unproven: his calendar was empty, so a wrong window would sound the
+      same.
+    - **`9fb2c5d`.** "yeah fix this error" was forced to `read_screen`
+      (`H:651-653`, 718 ms). J.A.R.V.I.S. quoted the ZeroDivisionError and
+      gave a fix (`H:665`, `H:674`), once the terminal was restored and
+      maximized (his note).
+    - **Steps 1, 2, 6, 8 and 10 (spoken) PASS.** Step 5 passes on speed
+      only. A voice stop silenced him in 7 to 38 ms, but most of those stops
+      were his own voice (defect 1).
+  - **MEASURED.** `tools/measure_latency.py --since 2026-12-25T00:42:05`.
+    **Exit code 1.** 8 turns (`paths=delegated:2 fast_path:2 stream:4`),
+    `speculative_hits=0`, `interrupted=7` (voice 5, gesture 2).
+
+    | Stage | p50 | p95 | Target | p50 in 000541 | Verdict |
+    |---|---|---|---|---|---|
+    | `wake_ms` | 0 ms | 0 ms | 300 ms | 0 ms | OK |
+    | `stt_ms` | 695 ms | 1262 ms | 400 ms | 687 ms | **MISS** |
+    | `first_token_ms` | 3618 ms | 4284 ms | 900 ms | 4640 ms | **MISS** |
+    | `first_sentence_ms` | 3504 ms | 4273 ms | 900 ms | 4434 ms | **MISS** |
+    | `first_audio_ms` | 4673 ms | 5416 ms | 1250 ms | 5557 ms | **MISS** |
+
+    - Steps, p50: `classify_intent_ms` 1372 ms (was 1758),
+      `main_llm_ttft_ms` 570 ms (was 1379), `context_ms` 722 ms,
+      `ollama_probe_ms` 627 ms, `tts_net_ms` 1148 ms, `tts_decode_ms` 5 ms,
+      `action_ms` 2513 ms (was 4999).
+    - `first_sentence_ms` and `first_audio_ms` include one fast-path turn.
+      The four stream turns alone are 3637 ms and 4798 ms.
+    - The `[LLM] ... (first chunk)` time is not the first word. The router
+      stops the clock at Groq's first chunk, which carries no text
+      (`llm_router.py:765`). The first word came 266 to 982 ms later on the
+      four stream turns.
+  - **LIVE DEFECTS.** Causes are from a read-only diagnosis of the log and
+    the code. Nothing is fixed yet.
+    1. **J.A.R.V.I.S. interrupts himself.** There were 7 interruptions. Only
+       the open palm on the black-hole answer (`H:403-406`) was clearly
+       meant.
+       - `H:158-161`: "jarvis silence" cut the briefing at "at your service,
+         Sir".
+       - `H:371-374`: "jarvis silence" cut "Yes, sir?" at 7 characters.
+       - `H:989-992`: "hey jarvis" cut the 1 AM line at 9 characters, with
+         nobody at the desk.
+       - `H:676-681`: "jarvis" and "quiet" were paired from two results, 58
+         characters into the fix. Probably his own voice.
+       - `H:348-352`: "jarvis silence", just after "thrust, Sir." Unclear:
+         this was the Step 5 turn, so it may have been Kaustav.
+       - `H:431-433`: an open palm cut the midnight nudge after 1 character,
+         while Kaustav was steering the cursor in Step 7. The open palm is
+         also the cursor pose, and the stop is forwarded whenever
+         J.A.R.V.I.S. speaks (`gesture_daemon.py:627-639`).
+       - **Cause.** The stop spotter hears the raw microphone, so it hears
+         him. It took "Yes, sir?" for "silence" on 7 of 9 wake-ups. The echo
+         guard compares the hit with the text of his line, and the misheard
+         word is never in that text (`barge_in.py:261-274`).
+       - An offline replay of his 23 distinct lines from this run, through
+         the real spotter, gave stop words in 20 and 21 of them for two
+         voices. Those were Windows voices, so the counts are only
+         indicative.
+    2. **P1 `8b048d5` half works.** Four of the six LLM voice turns still
+       paid a probe, 601 to 900 ms each.
+       - The 60 s cache works, but turns are about a minute apart, so it had
+         run out each time (`H:335` to `H:391` is 60.0 s).
+       - Every probe was wasted. `_route_order` probes first
+         (`llm_router.py:441`) and decides after (`:442`). All 17 decisions
+         came from rules that never read the probe.
+       - The model-scoped cache key (`llm_router.py:370`) is not the cause,
+         although the first audit of this run named it. No caller passes
+         another model.
+    3. **He talks to an empty desk.** The 1 AM line was spoken at 01:00:41
+       and again at 01:15:48 (`H:749-751`, `H:985-987`). The desk had been
+       locked since 00:59:41 (`H:729-730`). Kaustav's recording shows the
+       first one.
+       - The late-night line has no presence check
+         (`background_monitor.py:598-607`), and `orchestrator.decide()`
+         returns SPEAK for any PROACTIVE line on a free floor
+         (`orchestrator.py:42-73`).
+       - The work timer, the weather line and the midnight nudge have the
+         same hole.
+    4. **The HUD's SYSTEM_LOG keeps retyping the same two lines** (his
+       recording). Each sensor daemon sends a heartbeat every 2 s even when
+       nothing changed (`contracts.py:552-560`), and the HUD turns each one
+       into a new log line (`hudStore.js:224-229`). It does this all the
+       time; while the HUD is locked, nothing else covers it.
+    5. **Step 7 FAILS on left click and scroll** (his note).
+       - The log has no click line, so which cause hit him is unproven.
+         `2eb085b` and `4334585` did not change the click dispatch.
+       - In a simulation with his calibration, a pinch never clicks if the
+         fingertips stay more than 0.30 of the hand size apart. A tap with
+         the other fingers curled becomes a drag if the hand reopens slowly
+         (`gesture_engine.py:912-917`). With the other three fingers held
+         open, every full pinch clicked.
+       - While the HUD window is in front, no gesture reaches Windows
+         (`gesture_daemon.py:605-625`, `:710-719`).
+       - Scroll follows finger travel (`gesture_engine.py:948-962`), so it
+         stops when the hand runs out of frame.
+    6. **Six captures gave no transcript** (`H:168`, `H:355`, `H:520`,
+       `H:612`, `H:635`, `H:685`), and the turn ended in silence
+       (`main.py:4244-4263`).
+       - Google heard audio and returned nothing. There is no second try, by
+         design (`stt_route.py:124-126`, F-38).
+       - Three of the six came straight after an interruption, so they
+         recorded the end of his own line. The log keeps no length or level
+         for any of them.
+    7. **A false stranger released gesture control** (`H:491-494`). Three
+       face checks in a row failed in 4.5 s during Step 7. Kaustav was alone
+       in the room. The alert was held back by the 90 s grace. The scores
+       are not logged, so whether his hand or a turned head caused it is
+       unknown.
+  - **NOT EXERCISED:** Step 9 with the TV on (`fa57725`), P8 (`d73e87c`), the
+    Mousumi bridge (`3f20099`, `5d3ce35`, `76cd2de`), and the wake
+    acknowledgement cache (0/2, because DNS was down at boot, `H:76`). Steps
+    3 and 4 have no verdict from this run.
+  - **WP-4.8 stays open** on Steps 3, 4, 5, 7 and 9.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
