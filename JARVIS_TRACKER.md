@@ -2754,6 +2754,57 @@ the working tree was clean.
   - **UNPROVED LIVE.** His quiet commands should open a capture. The
     `[EARS] TIMEOUT` line should read `onset_thr=0.0025` when the floor is
     0.0000. A rise in false captures on a silent mic needs watching.
+- **fix(proactive): he comes back and is greeted and unlocked in seconds.**
+  Sprint batch 2, P6, from Step 10 of the 000541 run.
+  - **What was wrong.**
+    - The welcome-back line came about 10 s after he sat down.
+    - Ambient vision polled an empty room every 10 s, even while
+      `user_absent` was set.
+    - The first frame of a return often cannot name him. That `arrived`
+      carries no identity, and `background_monitor` ignored the
+      `identified` that followed. Only the 60 s poll could send the
+      `unlock: True` frame and say "welcome back".
+    - Nothing in the log marked the return, so the delay could not be
+      measured.
+  - **The fix.**
+    - `ambient_vision`: while `user_absent` is set, the room is polled every
+      `away_interval` (2 s, env `JARVIS_AWAY_POLL_S`). The 10 s idle pace is
+      unchanged when nobody is away.
+    - `ambient_vision` prints `[PRESENCE] <who> returned (via
+      arrived|identified) after <n> s away at <time>` when a returning person
+      is named.
+    - `background_monitor` keeps an unnamed arrival pending for 120 s
+      (`RETURN_IDENTIFY_WINDOW_S`). A `left` cancels it. An `identified`
+      inside that window is handled as the arrival, with its `away_s`.
+    - When the absence lock is up (`was_absent`) and the arrival names a
+      known person, the event path calls the new `_welcome_back`. It clears
+      `was_absent` and `absence_notified`, sends `unlock: True`, says the
+      welcome-back line, and logs `[PRESENCE] return greeting + unlock sent`.
+    - The 60 s poll now calls the same `_welcome_back`, so whichever door
+      fires first leaves the other nothing to do.
+    - Standby still only wakes the HUD. A stranger's name still unlocks
+      nothing.
+  - **Proof.** New `test_return_greeting.py`, 22/22. Settings and the
+    `sensors` import's `load_dotenv` are kept off `.env`: 0 `Settings()`
+    builds.
+    - Away polling is 0.5 fps. An empty room with nobody away stays 0.1 fps.
+    - An unnamed arrival followed by `identified` sends one `unlock: True`,
+      says the welcome-back line once, clears `was_absent`, and logs both
+      `[PRESENCE]` lines.
+    - Repeat events, strangers, standby, a stale identification and an
+      intervening `left` greet nobody.
+    - The poll has no copy of the lines left (AST).
+    - Against HEAD it scores 8/20: 0.1 fps while away, no unlock on the
+      event path, no `[PRESENCE]` line.
+  - **Affected harnesses, all green:** `test_live_gate_session4` 100,
+    `test_proactive_return` 29/29, `test_presence_grace` 18/18,
+    `test_conversational_truthfulness` 151, `test_lockdown_exits` 84/84,
+    `test_camera_owner` 68/68, `test_proactive_rules` 134/134,
+    `test_review_batch5` 72, `test_ambient_presence` 62/62,
+    `test_partner_messaging` 36/36, `test_ambient_camera` 15.
+  - **UNPROVED LIVE.** On the next Step 10, the gap between the two
+    `[PRESENCE]` lines and the moment he sat down should be under 3 s, and
+    the HUD should leave SECURITY_LOCKED on that frame.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -18,6 +18,14 @@ OWNER_NAME = "KAUSTAV"
 GREETING_LINES = ("Welcome back, Sir.", "Good to see you again, Sir.",
                   "Welcome back, Sir. Everything is in order.")
 GREETING_TTL_S = 20.0
+#: An unnamed arrival followed by an "identified" inside this window is a return.
+RETURN_IDENTIFY_WINDOW_S = 120.0
+#: What a known person hears when they come back to the absence lock.
+_WELCOME_BACK = {
+    "KAUSTAV": "Welcome back, sir. I've been keeping the systems secure in your absence. Unlocking the interface now.",
+    "MOUSUMI": "Welcome back, Miss Mousumi. Unlocking the interface.",
+    "KINSHUK": "Welcome back, Mr. Kinshuk. Unlocking the interface.",
+}
 CRITICAL_SUSTAIN_S = 60.0
 #: A due calendar reminder is TASK-class; if it cannot be spoken inside this it is stale.
 REMINDER_TTL_S = 120.0
@@ -96,6 +104,7 @@ class ProactiveAgent:
         self._unsubs = []
         self._tracked_state = VoiceState.STANDBY
         self._last_greet_t = None
+        self._pending_arrival = None         # (clock, away_s): an arrival not yet named
         self._crit_since = None
         self._crit_fired = False
         self.is_running = False
@@ -347,6 +356,27 @@ class ProactiveAgent:
         return StimulusPayload(kind="task_done", say=f"I've completed the task you queued, Sir: {title}.",
                                cooldown_s=60.0)
 
+    async def _welcome_back(self, person: str, *, via: str) -> None:
+        """Lift the absence lock for a known person and greet them, once.
+
+        Both doors use it: the presence event (as soon as the face is named)
+        and the 60 s poll (the fallback). The flags are cleared BEFORE the
+        awaits, so the other door cannot slip in between and greet twice.
+        """
+        self.absence_notified = False
+        self.was_absent = False
+        self._last_greet_t = self._clock()
+        print(f"[PRESENCE] return greeting + unlock sent for {person} (via {via}) "
+              f"at {datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]}", flush=True)
+        # `unlock` marks THE frame that lifts the absence lock above,
+        # so the HUD can let it through its asleep gate without
+        # letting every proactive "online" revert unlock the UI.
+        await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.",
+                                       "is_proactive": True, "unlock": True})
+        await self._say(_WELCOME_BACK[person], kind="greeting", dedup_key="greeting:" + person,
+                        ttl_s=GREETING_TTL_S,
+                        cooldown_s=self._settings_fn().jarvis_greet_cooldown_s)
+
     # handlers
     async def _on_presence(self, evt):
         p = evt.payload
@@ -355,12 +385,34 @@ class ProactiveAgent:
             # F-19: a known sighting stamps the grace and resets the unknown streak.
             self._unknown_streak = 0
             self._last_known_person_t = time.time()
-        if p.get("event") != "arrived":
+        event = p.get("event")
+        if event == "left":
+            self._pending_arrival = None
+            return
+        if event == "arrived" and not ident:
+            # WP-4.8 run 000541, Step 10: he came back and the first frame
+            # could not name him. The arrival carried no identity, the
+            # "identified" that followed was ignored, and the 60 s poll was
+            # left to greet and unlock him (~10 s and more).
+            self._pending_arrival = (self._clock(), float(p.get("away_s") or 0.0))
+        elif event == "identified":
+            pend = self._pending_arrival
+            if (pend is None or not ident
+                    or (self._clock() - pend[0]) > RETURN_IDENTIFY_WINDOW_S):
+                return
+            self._pending_arrival = None
+            p = {**p, "event": "arrived", "away_s": pend[1], "via": "identified"}
+        elif event != "arrived":
             return
         if self.voice_state() == VoiceState.OFFLINE:
             # Wake the HUD only. Nothing unlocks and no auth state changes.
             self._publish(make_event(Ev.HUD_STATE, Source.SYSTEM, {"hud_phase": "attentive"},
                                      priority=Priority.AMBIENT))
+            return
+        person = str(p.get("identity") or "").upper()
+        if getattr(self, "was_absent", False) and person in _WELCOME_BACK:
+            # The absence lock is up: lift it now, not at the next 60 s poll.
+            await self._welcome_back(person, via=p.get("via", "arrived"))
             return
         stim = await self._rule_greeting(p)
         if stim is not None:
@@ -595,30 +647,15 @@ class ProactiveAgent:
                 return
             
             if not user_absent and self.was_absent:
-                # User returned! Greet and unlock
+                # User returned! Greet and unlock. The presence event usually
+                # gets here first (_on_presence); this poll is the fallback.
                 people = list(shared_optical_cache.get("people_in_view", set()))
                 if people:
                     person = people[0]
-                    if person == "KAUSTAV":
-                        message = "Welcome back, sir. I've been keeping the systems secure in your absence. Unlocking the interface now."
-                    elif person == "MOUSUMI":
-                        message = "Welcome back, Miss Mousumi. Unlocking the interface."
-                    elif person == "KINSHUK":
-                        message = "Welcome back, Mr. Kinshuk. Unlocking the interface."
-                    else:
+                    if person not in _WELCOME_BACK:
                         # If DeepFace hasn't verified them yet, just wait. Intruder protocol will handle it if they remain unknown.
                         return
-                    
-                    # `unlock` marks THE frame that lifts the absence lock above,
-                    # so the HUD can let it through its asleep gate without
-                    # letting every proactive "online" revert unlock the UI.
-                    await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.",
-                                                   "is_proactive": True, "unlock": True})
-                    await self._say(message, kind="greeting", dedup_key="greeting:" + person,
-                                    ttl_s=GREETING_TTL_S,
-                                    cooldown_s=self._settings_fn().jarvis_greet_cooldown_s)
-                    self.absence_notified = False
-                    self.was_absent = False
+                    await self._welcome_back(person, via="poll")
                     return
         
         # ==========================================

@@ -11,6 +11,7 @@ path, the cropped-photo scratch file and the emotion model are gone: nothing is
 written to disk.
 Presence changes and detections are published as events, on transitions only.
 """
+import datetime
 import threading
 import time
 import os
@@ -19,6 +20,13 @@ from modules.contracts import (
     DemandTier, Detection, Ev, Priority, SensorDaemon, Source,
     VisionDetectionsPayload, VisionPresencePayload, make_event,
 )
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "") or default)
+    except (TypeError, ValueError):
+        return default
 
 # Camera (IP Webcam) endpoints — env-overridable so the IP can change without code edits.
 # CAMERA_URL is the MJPEG video stream; CAMERA_BASE is the lightweight reachability ping.
@@ -138,6 +146,10 @@ class AmbientVisionDaemon(SensorDaemon):
         self.interval = interval
         self.base_interval = interval
         self.idle_interval = 10.0
+        # While he is away (user_absent) the empty room is watched for his
+        # return every 2 s, not every 10 s. WP-4.8 run 000541, Step 10: the
+        # return greeting came ~10 s after he sat down.
+        self.away_interval = _env_float("JARVIS_AWAY_POLL_S", 2.0)
         self.no_person_streak = 0
         self.intruder_streak = 0
         # §2.6 presence row: IDLE 15 s, WATCH 6 s (today's cadence), ACTIVE 2 s.
@@ -162,6 +174,7 @@ class AmbientVisionDaemon(SensorDaemon):
         self._present = None               # None = nothing seen yet
         self._left_t = None
         self._last_identity = None
+        self._return_away = None           # away_s of a return not yet named
         self._cam_ok = True
         self._intruder_pub = False
 
@@ -191,10 +204,13 @@ class AmbientVisionDaemon(SensorDaemon):
 
     def _target_fps(self) -> float:
         fps = super()._target_fps()
-        # An empty room is polled more slowly, as before.
-        if (fps > 0 and self._tier == DemandTier.WATCH
-                and self.no_person_streak >= 3 and self.idle_interval > self.base_interval):
-            fps = min(fps, self._throttle / self.idle_interval)
+        if fps > 0 and self._tier == DemandTier.WATCH and self.no_person_streak >= 3:
+            if shared_optical_cache.get("user_absent") and self.away_interval > 0:
+                # He is away: watch for his return every away_interval s.
+                return self._throttle / self.away_interval
+            # An empty room is polled more slowly, as before.
+            if self.idle_interval > self.base_interval:
+                fps = min(fps, self._throttle / self.idle_interval)
         return fps
 
     # ── frame + model access ───────────────────────────────────────────────
@@ -524,21 +540,36 @@ class AmbientVisionDaemon(SensorDaemon):
             identity = known[0] if known else None
             conf = max(0.0, min(1.0, score))
             if not self._present:
-                away = (now - self._left_t) if self._left_t is not None else 0.0
+                returning = self._left_t is not None
+                away = (now - self._left_t) if returning else 0.0
                 self._present, self._left_t, self._last_identity = True, None, identity
                 self._emit(Ev.VISION_PRESENCE, VisionPresencePayload(
                     event="arrived", identity=identity, people=n_persons,
                     away_s=round(max(0.0, away), 2), confidence=conf))
+                if returning and identity:
+                    self._log_return(identity, "arrived", away)
+                self._return_away = away if (returning and not identity) else None
             elif identity and identity != self._last_identity:
                 self._last_identity = identity
                 self._emit(Ev.VISION_PRESENCE, VisionPresencePayload(
                     event="identified", identity=identity, people=n_persons, confidence=conf))
+                if self._return_away is not None:
+                    self._log_return(identity, "identified", self._return_away)
+                    self._return_away = None
             if intruder and not was_intruder:
                 self._emit(Ev.VISION_PRESENCE, VisionPresencePayload(
                     event="unknown", people=n_persons), priority=Priority.SAFETY)
         elif self.no_person_streak >= 3 and self._present:
             self._present, self._left_t, self._last_identity = False, now, None
+            self._return_away = None
             self._emit(Ev.VISION_PRESENCE, VisionPresencePayload(event="left", people=0))
+
+    def _log_return(self, identity, via, away) -> None:
+        """One line per return, so return-to-greeting latency can be read off
+        the log: this line, then the monitor's `[PRESENCE] return greeting`."""
+        at = datetime.datetime.fromtimestamp(self._wall()).strftime("%H:%M:%S.%f")[:-3]
+        print(f"[PRESENCE] {identity} returned (via {via}) after {max(0.0, away):.1f} s "
+              f"away at {at}", flush=True)
 
 
 ambient_vision_daemon = AmbientVisionDaemon(interval=6.0)
