@@ -2805,6 +2805,61 @@ the working tree was clean.
   - **UNPROVED LIVE.** On the next Step 10, the gap between the two
     `[PRESENCE]` lines and the moment he sat down should be under 3 s, and
     the HUD should leave SECURITY_LOCKED on that frame.
+- **fix(gesture): the owner hold rides out a half-second dropout and says
+  why it lets go.** Sprint batch 2, P7, from Step 7 of the 000541 run.
+  - **What was wrong.**
+    - `OwnerHold` judged hand continuity by the engine's `lost_grace_s`
+      (0.25 s). That tolerance decides whether a dropout is the same
+      gesture.
+    - Borrowed for the hold, it meant a hand that blurred for half a second,
+      while his face was out of grace, lost control outright.
+    - When a hold ended the log said only "hold ended", so a gap, a
+      disengage and a confirmed stranger looked the same.
+  - **The fix.**
+    - The hold has its own gap, `HOLD_GAP_S` 1.0 s
+      (`JARVIS_GESTURE_HOLD_GAP_S`; zero, negative or junk falls back to
+      1.0). `_session` builds it with `hold_gap_s()` and prints the gap at
+      session start. The engine's 0.25 s is untouched.
+    - Every time an armed hold ends, one line is printed:
+      `[GESTURE] owner hold released: reason=gap|disengaged|stranger_confirmed`.
+      It also carries `holding=yes|no`, which says whether control rested on
+      the hold at that moment. A gap release adds the gap and the limit.
+    - The daemon's own "hold ended" line now appears only when his face is
+      verified again. A release is logged by the hold.
+    - **Guardrail kept.** A confirmed stranger still ends the hold on the
+      frame it is confirmed, whatever the gap. The 000541 diagnosis traced
+      one release to that rule. It stays as it is, and the line now names
+      it.
+  - **Proof.** New `test_gesture_hold_gap.py`, 21/21, built the way
+    `_session` builds the hold. Settings and `load_dotenv` are kept off
+    `.env`: 0 `Settings()` builds.
+    - A 0.5 s dropout with his face out of grace keeps control and logs
+      nothing.
+    - A 1.2 s dropout keeps control for the first second, then ends with
+      `reason=gap gap=1.02s limit=1.00s holding=yes`.
+    - A stranger on an unbroken hand ends control on that frame, logged as
+      `reason=stranger_confirmed`.
+    - A disengage is logged as `reason=disengaged`. A release while his face
+      is verified is marked `holding=no`. A hold that never armed logs
+      nothing.
+    - AST checks: one `OwnerHold(hold_gap_s())`, and the hold still sees the
+      confirmed stranger.
+    - Against HEAD it scores 8/18: gap 0.25, 84 denials in the 0.5 s
+      dropout, no release lines.
+    - `test_gesture_owner_hold.py`: two wiring pins moved from
+      `engine.cfg.lost_grace_s` to `hold_gap_s()`, now 20/20. Its class tests
+      still pass an explicit 0.25 s.
+  - **Affected harnesses, all green:** `test_gesture_engine` 91/91,
+    `test_gesture_dropout` 23/23, `test_gesture_os_pointer` 43/43,
+    `test_gesture_mirror` 22/22, `test_gesture_camera` 61,
+    `test_face_unmirrored` 28/28, `test_live_gate_session4` 100,
+    `test_lockdown_exits` 84/84, `test_camera_owner` 68/68,
+    `test_perception_proc` 91/91, `test_screen_context` 59/59,
+    `test_single_source` 27, `test_ambient_camera` 15, `test_shm_frame`
+    35/35.
+  - **UNPROVED LIVE.** In the next Step 7, a short blur while he looks at
+    his hand should not drop control. Every lost hold should show one
+    `owner hold released: reason=...` line.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

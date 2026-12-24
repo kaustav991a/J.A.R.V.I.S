@@ -95,6 +95,20 @@ def roi_face_box(face_box, frame_w: float, mirror: bool):
     return (x, y, w, h)
 
 
+#: How long the hand may leave the tracker before OwnerHold lets go. Its own
+#: tolerance, not the engine's lost_grace_s (0.25 s): that one decides whether
+#: a dropout is the same GESTURE, and at 0.25 s a hand that blurred for half a
+#: second lost the owner verdict as well (WP-4.8 run 000541, Step 7).
+HOLD_GAP_S = 1.0
+
+
+def hold_gap_s() -> float:
+    """`JARVIS_GESTURE_HOLD_GAP_S`, else `HOLD_GAP_S`. A non-positive value
+    would make every frame a break, so it falls back to the default."""
+    gap = _envf("JARVIS_GESTURE_HOLD_GAP_S", HOLD_GAP_S)
+    return gap if gap > 0 else HOLD_GAP_S
+
+
 class OwnerHold:
     """The owner check HOLDS mid-gesture while the hand is tracked continuously.
 
@@ -106,20 +120,26 @@ class OwnerHold:
     The hold arms only on a frame where the raw owner verdict is good, the
     hand is in view and the engine is engaged. After that, the hands keep the
     owner verdict for as long as all of these stay true:
-      * the hand stays tracked, with no gap longer than `gap_s` (the engine's
-        own `lost_grace_s`: a dropout it treats as the same gesture);
+      * the hand stays tracked, with no gap longer than `gap_s` (its own
+        tolerance, `HOLD_GAP_S`; see `hold_gap_s`);
       * the engine stays engaged;
-      * no stranger is CONFIRMED at the desk.
-    Any break disarms it, and only a fresh owner sighting re-arms it. It never
-    applies to unlocking the soft lock (the daemon passes it only to the
-    hands). `JARVIS_GESTURE_OWNER_HOLD=0` turns it off.
+      * no stranger is CONFIRMED at the desk. That one ends the hold on the
+        frame it is confirmed, whatever the gap.
+    Any break disarms it, and only a fresh owner sighting re-arms it. Each
+    time an armed hold ends, one line names why: gap, disengaged or
+    stranger_confirmed. It never applies to unlocking the soft lock (the
+    daemon passes it only to the hands). `JARVIS_GESTURE_OWNER_HOLD=0` turns
+    it off.
     """
 
-    def __init__(self, gap_s: float, enabled: bool = True):
-        self.gap_s = float(gap_s)
+    def __init__(self, gap_s: float | None = None, enabled: bool = True, emit=None):
+        self.gap_s = float(HOLD_GAP_S if gap_s is None else gap_s)
         self.enabled = bool(enabled)
         self._armed = False
         self._last_hand_t = None
+        self._carrying = False             # the last verdict rested on the hold
+        self.last_release: str | None = None
+        self._emit = emit or (lambda line: print(line, flush=True))
 
     @property
     def armed(self) -> bool:
@@ -129,14 +149,34 @@ class OwnerHold:
                stranger: bool, now: float) -> bool:
         """The owner verdict the hands use on this frame."""
         last = self._last_hand_t
-        broken = last is None or (now - last) > self.gap_s
+        gap = None if last is None else now - last
         if hand:
             self._last_hand_t = now
-        if not self.enabled or stranger or not engaged or broken:
+        if not self.enabled:
+            reason = "disabled"
+        elif stranger:
+            reason = "stranger_confirmed"
+        elif not engaged:
+            reason = "disengaged"
+        elif gap is None or gap > self.gap_s:
+            reason = "gap"
+        else:
+            reason = None
+        if reason is not None:
+            if self._armed:
+                self._release(reason, gap)
             self._armed = False
         if self.enabled and owner_ok and hand and engaged and not stranger:
             self._armed = True
+        self._carrying = self._armed and not owner_ok
         return bool(owner_ok) or self._armed
+
+    def _release(self, reason: str, gap: float | None) -> None:
+        self.last_release = reason
+        detail = (f" gap={gap:.2f}s limit={self.gap_s:.2f}s"
+                  if reason == "gap" and gap is not None else "")
+        self._emit(f"[GESTURE] owner hold released: reason={reason}{detail} "
+                   f"holding={'yes' if self._carrying else 'no'}")
 
 
 def pointer_config_line(cfg, glide: float) -> str:
@@ -990,8 +1030,11 @@ class GestureDaemon:
             roi_enabled = os.getenv("JARVIS_GESTURE_ROI", "1") == "1"  # G5.4 distance ROI
             roi = gesture_roi.RoiTracker.from_env()
             # Kaustav's call: the owner check holds while the hand is tracked.
-            hold = OwnerHold(engine.cfg.lost_grace_s,
+            hold = OwnerHold(hold_gap_s(),
                              enabled=os.getenv("JARVIS_GESTURE_OWNER_HOLD", "1") == "1")
+            print(f"[GESTURE] owner hold {'on' if hold.enabled else 'off'}: "
+                  f"gap={hold.gap_s:.2f}s (engine lost_grace={engine.cfg.lost_grace_s:.2f}s)",
+                  flush=True)
             holding = False
         except BaseException:
             # Release and re-raise: the retry shell still sees the real fault, but
@@ -1191,10 +1234,13 @@ class GestureDaemon:
                     stranger=bool(gesture_state.get("stranger")), now=now)
                 if (hands_owner_ok and not owner_ok) != holding:
                     holding = not holding
-                    print("[GESTURE] owner check "
-                          + ("HELD: face out of grace, hand tracked since the last "
-                             "owner sighting" if holding else "hold ended"),
-                          flush=True)
+                    if holding:
+                        print("[GESTURE] owner check HELD: face out of grace, hand "
+                              "tracked since the last owner sighting", flush=True)
+                    elif owner_ok:
+                        print("[GESTURE] owner check hold ended: face verified again",
+                              flush=True)
+                    # otherwise hold.update has just logged the release reason
 
                 # owner gate -> publish (WP-3.3) -> pointer; see _handle_intents
                 intents, denied = self._handle_intents(

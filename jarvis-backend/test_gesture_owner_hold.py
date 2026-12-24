@@ -15,9 +15,11 @@ the two-finger scroll stopped partway.
 
 `OwnerHold` arms on a frame where the raw owner verdict is good, the hand is
 in view and the engine is engaged. It keeps the hands' owner verdict while the
-hand stays tracked (no gap longer than the engine's own `lost_grace_s`), the
+hand stays tracked (no gap longer than the hold's own gap, `HOLD_GAP_S` 1.0 s
+since sprint batch 2 P7; the class tests below pass 0.25 s explicitly), the
 engine stays engaged and no stranger is confirmed. Any break disarms it until
 the next owner sighting. It is never used to unlock the soft lock.
+test_gesture_hold_gap.py covers the 1.0 s gap and the release-reason lines.
 
 No camera, no models.
 """
@@ -33,7 +35,7 @@ _checks = 0
 _fails: list[str] = []
 
 FRAME = 0.033
-GAP = 0.25           # GestureConfig.lost_grace_s
+GAP = 0.25           # an explicit tight gap for the class tests
 
 
 def check(cond, label):
@@ -46,6 +48,7 @@ def check(cond, label):
 
 def _hold(**kw):
     from gesture_daemon import OwnerHold
+    kw.setdefault("emit", lambda line: None)   # release lines: test_gesture_hold_gap
     return OwnerHold(GAP, **kw)
 
 
@@ -72,10 +75,12 @@ def test_holds_through_a_long_gesture_after_one_sighting():
     check(all(v), f"10 s of tracked hand after a 0.5 s sighting: control kept ({v.count(False)} denials)")
 
 
-def test_engine_config_gap_is_what_the_daemon_uses():
+def test_the_hold_gap_is_its_own_not_the_engines():
     from modules.gesture_engine import GestureConfig
-    check(GestureConfig().lost_grace_s == GAP,
-          f"the continuity tolerance is the engine's lost_grace_s ({GestureConfig().lost_grace_s})")
+    from gesture_daemon import HOLD_GAP_S
+    check(HOLD_GAP_S == 1.0 and GestureConfig().lost_grace_s == 0.25,
+          f"the hold tolerates {HOLD_GAP_S} s; the engine's lost_grace_s stays "
+          f"{GestureConfig().lost_grace_s} s")
 
 
 def test_a_short_dropout_keeps_it():
@@ -157,10 +162,10 @@ def _session_src():
     raise AssertionError("GestureDaemon._session not found")
 
 
-def test_session_builds_the_hold_from_the_engine_tolerance():
+def test_session_builds_the_hold_from_its_own_tolerance():
     seg, _ = _session_src()
-    check("hold = OwnerHold(engine.cfg.lost_grace_s" in seg,
-          "the daemon builds the hold from the engine's lost_grace_s")
+    check("hold = OwnerHold(hold_gap_s()" in seg,
+          "the daemon builds the hold from hold_gap_s()")
     check('"JARVIS_GESTURE_OWNER_HOLD", "1"' in seg, "with an env switch, on by default")
 
 
