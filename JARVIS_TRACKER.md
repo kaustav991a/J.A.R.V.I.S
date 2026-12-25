@@ -3681,6 +3681,38 @@ the working tree was clean.
   - **UNPROVED LIVE.** Click a taskbar icon with a quick tap, then rest the
     hand half open for 5 s: no menu may open. Then hold the tips together for
     2 s: one menu. Compare `at=(x, y)` with the icon.
+- **fix(health): /health answers while every worker is busy, and a miss says
+  why.** Blocker 4 of run 170819.
+  - **What was wrong.** The server answered 42 probes, missed three and was
+    killed at 17:13:14 (`R:160`). The watchdog threw the reason away. No stacks
+    came out either: the event loop was alive, and only a dead loop dumps them.
+    `/health` waited for one of AnyIO's 40 worker threads. With all 40 busy it
+    hangs; the harness shows it on the real route.
+  - **The fix.**
+    - `/health` runs on the event loop. Nothing it reads takes a lock.
+    - The watchdog logs every miss with its count and reason: no answer within
+      3 s, refused, or the HTTP error. The restart line has the last reason.
+    - Two beats with a pool full and work waiting dump every stack, once a
+      minute at most. That covers AnyIO's pool and asyncio's own, where the
+      voice loop and the brain run.
+    - Added: a dump as well when `/health` has answered nobody for 12 s while
+      the loop is alive. That is after two misses and before the kill.
+  - **Cost.** A probe no longer notices a full pool, so a server whose voice
+    threads are all stuck is not restarted for it. The dump is the sign of it.
+  - **Not covered.** That a full pool caused this kill is not proven. AnyIO's
+    pool serves only `/health`, `/` and the HUD's files, so filling it takes a
+    lot. If the kill comes back, the log will name the cause.
+  - **Proof.** `test_health_probe.py`, 30/30: the real route behind 40 busy
+    threads, the real probe against real sockets, the dumps in child
+    processes. Against HEAD it scored 10/24.
+  - **Affected harnesses, all green:** app_link 46, app_tokens 70,
+    daemon_supervisor 24, google_auth_door 27, governor 28,
+    hud_source_states 67, latency_soak 45, launcher 38, orchestrator 59,
+    reasoning_leak 8, router_warm 18, shared_memory 29, stall_monitor 20,
+    user_memory_isolation 21, watchdog_policy 93.
+  - **UNPROVED LIVE.** After a normal run, `watchdog.log` should have no
+    `/health probe failed` line past the boot. If it has one, read its reason
+    and the `[STALL` block in the desk log.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

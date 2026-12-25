@@ -17,6 +17,13 @@ Two tools close that gap:
 * `mark(phase)` - one timestamped line per slow step, so a hang is pinned to
   the step that never printed its successor.
 
+Run 170819 (2026-12-25) was the case neither covers: three missed probes and a
+kill, with the loop alive, so nothing was dumped. The heartbeat now also dumps
+
+* when a pool of worker threads is full with work waiting for two beats, and
+* when `/health`, asked regularly until then, has gone unasked or unanswered for
+  longer than two probes (`note_health`), which is before the watchdog kills.
+
 `arm_boot_guard` covers the stretch before the event loop exists (module-level
 imports), which is where Start 3 hung. The heartbeat replaces it once running.
 
@@ -41,6 +48,14 @@ HEARTBEAT_S = 2.0
 #: A normal boot reaches the event loop in about 5 s; the watchdog probes from
 #: 30 s. 25 s dumps a hung import before the kill erases it.
 BOOT_GUARD_S = 25.0
+#: The watchdog asks /health every 5 s and kills on the third miss, 15 s or more
+#: after the last answer. Dumping at 12 s leaves the stacks in the log first.
+HEALTH_SILENCE_S = 12.0
+#: This many answers in a row, none later than the limit, mean a watchdog is asking.
+#: A browser or a launcher that looks once and leaves is not one.
+HEALTH_REGULAR = 5
+#: At most one worker-pool dump a minute: the first one holds the evidence.
+POOL_DUMP_EVERY_S = 60.0
 
 
 def format_phase(name: str, elapsed_s: float, wall: str | None = None) -> str:
@@ -103,15 +118,68 @@ def arm_boot_guard(timeout: float = BOOT_GUARD_S, file=None) -> bool:
     return arm(timeout, file)
 
 
+def dump_now(why: str, file=None) -> bool:
+    """One line of why, then every thread's stack. -> False if there is no stream
+    to write to. Never raises."""
+    stream = file if file is not None else sys.stderr
+    if not _has_fd(stream):
+        return False
+    try:
+        print(f"[STALL {time.strftime('%H:%M:%S')}] {why}. Every thread follows.",
+              file=stream, flush=True)
+        faulthandler.dump_traceback(file=stream, all_threads=True)
+        return True
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return False
+
+
+def pool_load(loop) -> list[tuple[str, int, int, int]]:
+    """(name, busy, size, waiting) for the two pools blocking work runs in: AnyIO's
+    (sync routes, the HUD's files) and asyncio's own (`asyncio.to_thread`: the voice
+    loop, the brain). The second has no public counters, so a Python that renames
+    them costs this reading and nothing else."""
+    out = []
+    try:
+        import anyio.to_thread
+        s = anyio.to_thread.current_default_thread_limiter().statistics()
+        out.append(("AnyIO", int(s.borrowed_tokens), int(s.total_tokens), int(s.tasks_waiting)))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        pool = getattr(loop, "_default_executor", None)
+        if pool is not None:
+            busy = len(pool._threads) - pool._idle_semaphore._value
+            out.append(("asyncio", busy, pool._max_workers, pool._work_queue.qsize()))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+_health_t: float | None = None      # when /health last answered
+_health_streak = 0                  # answers in a row without a long gap
+
+
+def note_health() -> None:
+    """Called by the /health route on every answer."""
+    global _health_t, _health_streak
+    now = time.monotonic()
+    regular = _health_t is not None and now - _health_t < HEALTH_SILENCE_S
+    _health_streak = _health_streak + 1 if regular else 1
+    _health_t = now
+
+
 class StallMonitor:
     """Heartbeat that keeps the dump timer from expiring while the loop is alive."""
 
     def __init__(self, timeout: float = STALL_TIMEOUT_S, interval: float = HEARTBEAT_S,
-                 file=None):
+                 file=None, silence: float = HEALTH_SILENCE_S):
         self.timeout = timeout
         self.interval = interval
         self.file = file
+        self.silence = silence
         self.beats = 0
+        self._full: dict[str, int] = {}              # pool -> beats in a row it was full
+        self._pool_dump_t = float("-inf")
         self._task: asyncio.Task | None = None
 
     async def _run(self) -> None:
@@ -120,9 +188,33 @@ class StallMonitor:
                 if not arm(self.timeout, self.file):
                     return          # no usable stream: stay out of the way
                 self.beats += 1
+                self._check_pools()
+                self._check_health()
                 await asyncio.sleep(self.interval)
         finally:
             cancel()
+
+    def _check_pools(self) -> None:
+        """Full with work waiting, two beats running: say so once, with the stacks."""
+        for name, busy, size, waiting in pool_load(asyncio.get_running_loop()):
+            full = busy >= size and waiting > 0
+            self._full[name] = self._full.get(name, 0) + 1 if full else 0
+            now = time.monotonic()
+            if self._full[name] >= 2 and now - self._pool_dump_t >= POOL_DUMP_EVERY_S:
+                self._pool_dump_t = now
+                dump_now(f"worker threads exhausted: {name} {busy}/{size} busy, "
+                         f"{waiting} waiting", self.file)
+
+    def _check_health(self) -> None:
+        """The probes stopped getting answers and the loop is alive to notice."""
+        global _health_streak
+        if _health_t is None or _health_streak < HEALTH_REGULAR:
+            return
+        quiet = time.monotonic() - _health_t
+        if quiet >= self.silence:
+            _health_streak = 0                       # once, until it is asked regularly again
+            dump_now(f"/health has not answered anyone for {quiet:.0f} s, "
+                     f"and the event loop is alive", self.file)
 
     def start(self) -> None:
         """Start beating on the running loop. Call from inside it."""

@@ -377,20 +377,30 @@ class HealthDecider:
 
 
 def probe_health(url: str, timeout: float = 3.0):
-    """Blocking GET of the server /health -> (ok, loop_lag_ms|None). Never raises."""
+    """Blocking GET of the server /health -> (ok, loop_lag_ms|None, reason).
+    `reason` is "" for a good answer and says what went wrong for a miss: run 170819
+    ended in three misses and nothing could say whether the server was gone, slow or
+    answering with an error. Never raises."""
+    import urllib.error
     import urllib.request
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             if r.status != 200:
-                return False, None
+                return False, None, f"HTTP {r.status}"
             try:
                 data = json.loads(r.read().decode("utf-8", "replace"))
             except Exception:
-                return True, None
+                return True, None, ""
             lag = data.get("loop_lag_ms") if isinstance(data, dict) else None
-            return True, lag
-    except Exception:
-        return False, None
+            return True, lag, ""
+    except urllib.error.HTTPError as e:
+        return False, None, f"HTTP {e.code} {e.reason}"
+    except Exception as e:  # noqa: BLE001
+        cause = getattr(e, "reason", None) or e      # URLError wraps a failed connect
+        if isinstance(cause, TimeoutError) and getattr(cause, "winerror", None) is None:
+            what = "connection not accepted, " if cause is not e else ""
+            return False, None, f"{what}no answer within {timeout:.1f} s"
+        return False, None, f"{type(cause).__name__}: {cause}"
 
 
 def run_ensure_ollama(runner=None, script_path: str | None = None,
@@ -578,9 +588,15 @@ def main(argv=None) -> None:
             ret = proc.poll()
             if ret is None and time.time() >= next_probe and decider.due(time.time() - child_start):
                 next_probe = time.time() + PROBE_INTERVAL_S
-                ok, lag = probe_health(health_url)
-                if decider.observe(ok, lag, uptime=time.time() - child_start) == "restart":
-                    log(f"🩺 Server unhealthy ({decider.reason}) — terminating for respawn.")
+                ok, lag, why = probe_health(health_url)
+                verdict = decider.observe(ok, lag, uptime=time.time() - child_start)
+                if not ok:
+                    count = (f"miss {decider.failures}/{decider.max_failures}" if decider.ready
+                             else "still booting, not counted")
+                    log(f"🩺 /health probe failed ({count}, up {time.time() - child_start:.0f}s): {why}")
+                if verdict == "restart":
+                    last = f"; the last one: {why}" if why else ""
+                    log(f"🩺 Server unhealthy ({decider.reason}{last}) — terminating for respawn.")
                     _notify_owner_restart(decider.reason)
                     _terminate_child(proc)
                     ret = proc.poll()

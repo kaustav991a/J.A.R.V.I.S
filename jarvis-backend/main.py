@@ -1810,7 +1810,7 @@ threading.Thread(target=_resolve_commit_once, name="commit-resolve", daemon=True
 
 
 @app.get("/health")
-def health():
+async def health():
     """Readiness, for anything that has to wait for this process to come up.
 
     The Electron shell and the launcher both poll this before opening a window:
@@ -1820,7 +1820,12 @@ def health():
     Deliberately cheap and deliberately dull — it reports that the process is
     answering and whether a HUD build is mounted, and touches no subsystem. A
     readiness probe that can itself be slow or throw is not a readiness probe.
+
+    Async on purpose: a plain `def` route waits for one of 40 worker threads, so a
+    busy pool made a live server miss its probes and be restarted. It runs on the
+    event loop now, so nothing in here may ever block.
     """
+    stall_monitor.note_health()
     out = {"status": "ok", "hud": _HUD_DIST.is_dir()}
     # WP-1.7 / WP-4.5: cheap in-memory reads only - no subsystem is touched,
     # and every new field degrades to None / {} rather than raising.
