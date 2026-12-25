@@ -47,6 +47,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -247,7 +248,18 @@ def parse_counts(output: str) -> tuple[int, int]:
     return passed, max(failed, 0)
 
 
+def _live_logs() -> dict[str, int]:
+    return {p.name: p.stat().st_size for p in (HERE / "logs").glob("jarvis-*.jsonl")}
+
+
 def main() -> int:
+    # modules/jlog.py appends to logs/jarvis-<day>.jsonl from ANY process that logs a
+    # line, and that file is the desk's evidence: a suite run on 2026-12-25 put 48 test
+    # rows in it. Every harness gets a throwaway log dir instead.
+    log_dir = tempfile.TemporaryDirectory(prefix="jarvis-suite-logs-", ignore_cleanup_errors=True)
+    _CHILD_ENV["JARVIS_LOG_DIR"] = log_dir.name
+    live_before = _live_logs()
+
     missing = [h for h in HARNESSES if not (HERE / h).exists()]
     if missing:
         print(f"[HARNESS] MISSING FILES: {', '.join(missing)}")
@@ -316,6 +328,12 @@ def main() -> int:
             print(f"\n----- {name} FAILED -----\n{tail}\n{(proc.stderr or '')[-1500:]}\n")
         mark = "OK  " if ok else "FAIL"
         print(f"[{mark}] {name:<32} {passed:>4} checks  {dt:5.1f}s")
+
+    # Not a failure: a desk that is running writes there too.
+    grew = [n for n, size in _live_logs().items() if size != live_before.get(n)]
+    if grew:
+        print(f"[HARNESS] LIVE LOG CHANGED during the run: {', '.join(grew)} "
+              f"- a harness escaped JARVIS_LOG_DIR, or the desk is up")
 
     elapsed = time.monotonic() - started
     print("-" * 62)
