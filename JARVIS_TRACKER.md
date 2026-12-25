@@ -3917,6 +3917,36 @@ the working tree was clean.
       the first sentence about the Desktop files (`V:1012-1013`).
     - The second "Welcome back" was dropped by the greeting cooldown
       (`V:3323`), as designed.
+- **fix(barge): "hey jarvis" alone no longer stops him.** Blocker 1 of run
+  222558.
+  - **What was wrong.** While he speaks, "hey jarvis" counted as a whole stop.
+    The spotter heard it in his own voice, 1.4 s and 1.7 s after his first sound
+    (`V:644-649`, `V:1292-1295`). His sentence had neither word, and the map of
+    his own clip had not heard them either. From 19 to 25 December it was
+    reported 23 times while he spoke, and 20 of those cut him off.
+  - **The fix.**
+    - A spoken stop needs a stop word: "Jarvis, stop". "Hey Jarvis" and then
+      "stop" within 2.5 s works as well.
+    - "hey jarvis" no longer resets the recogniser while he speaks, so "Hey
+      Jarvis, stop" arrives whole.
+    - Palm and HUD stops are untouched and work from the first moment.
+  - **Cost.** "Hey Jarvis" no longer silences him.
+  - **Not covered.** A misheard "hey jarvis" and a misheard stop word of his
+    own within 2.5 s still cut him off. In an offline replay a real call over
+    his voice paired like that in 10 of 32 mixes. Without the pairing it was 8,
+    and "Hey Jarvis ... stop" worked 11 times instead of 24, so it stays.
+  - **Proof.** `test_barge_in.py`, 108/108, 99 on the code before.
+    `test_self_cut.py` replays both calls over three of his lines through the
+    real recogniser: 53/53, 51 before. `test_wake_kws.py` 44/44, 43 before.
+  - **Affected harnesses, all green:** absence_gate 80, absence_lock 89,
+    capture_threshold 27, config_log 39, empty_capture 57, latency_paths 60,
+    latency_soak 45, live_gate_session2 168, live_gate_session4 100,
+    orchestrator 59, proactive_return 29, return_greeting 22, self_cut 53,
+    speaker_errors 5, speculative 63, speech_engine 124, stream_turn 52,
+    tts_prepad_overlap 21, tts_streaming 32, turn_latency_stages 45,
+    voice_session 69, wake_kws 44, wake_tail_anchor 34.
+  - **UNPROVED LIVE.** Ask an open question. Say "hey jarvis" three seconds in:
+    he must go on. Say "Jarvis, stop": he must go quiet. Then the open palm.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

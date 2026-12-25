@@ -255,12 +255,12 @@ class KeywordSpotter:
             if self._rms and max(self._rms) < max(self._floor(), 1e-5) * (10 ** (GATE_DB / 20)):
                 continue                                    # not louder than the room
             now = self._clock()
-            bare_stop = mode == "stop" and addressed is None and not phrase.startswith("hey ")
+            bare_stop = mode == "stop" and addressed is None
             if bare_stop:
-                # A bare stop word interrupts nothing (D4), so it must not cost him
-                # the utterance either: resetting the recogniser here is what threw
-                # away the "jarvis" he had just said. Report it once per new text
-                # and keep listening to the SAME utterance.
+                # A bare stop word interrupts nothing (D4), nor does "hey jarvis" (D9),
+                # so it must not cost him the utterance either: resetting the
+                # recogniser here is what threw away the "jarvis" he had just said.
+                # Report it once per new text and keep listening to the SAME utterance.
                 if text == self._last_bare_text or now - self._last_hit_t < self._refractory:
                     continue
                 self._last_bare_text = text

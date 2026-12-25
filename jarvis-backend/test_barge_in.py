@@ -231,7 +231,7 @@ async def test_reference_rule():
     check("...and each one is counted as ignored", r.bi.ignored == 5, str(r.bi.ignored))
     await r.close()
 
-    for phrase in ("jarvis stop", "jarvis cancel", "jarvis enough", "jarvis quiet", "hey jarvis"):
+    for phrase in ("jarvis stop", "jarvis cancel", "jarvis enough", "jarvis quiet"):
         r = Rig(has_ref=True)
         await r.speak("The forecast is clear.")
         r.clock.t += 2.0                      # well into the utterance
@@ -279,6 +279,47 @@ async def test_reference_rule():
                                           "jarvis quiet", "hey jarvis")), str(stop_grammar))
     check("...and keeps the bare words as somewhere for a near-miss to land",
           all(p in stop_grammar for p in ("stop", "enough", "cancel", "quiet")))
+
+
+async def test_calling_him_is_not_a_stop():
+    """D9. WP-4.8 run 222558: "hey jarvis" out of his own voice cut him off 1.4 s and
+    1.7 s after his first sound (:644, :1292). His sentence had neither word, and the
+    own-voice map had not heard them either. Only a stop word stops him."""
+    for at in (0.0, 0.5, 3.0, 20.0):                     # after the 2 s that speak() lets pass
+        r = Rig(has_ref=True)
+        await r.speak("The Aurora Borealis is a natural light display.")
+        r.clock.t += at
+        for _ in range(3):
+            await r.pub(Ev.VOICE_WAKE, {"phrase": "hey jarvis", "mode": "stop"})
+        check(f"'hey jarvis' {2 + at:.1f} s into a line leaves him speaking",
+              r.stops == [] and r.interrupted == [] and r.states == [] and not r.flag.is_set()
+              and r.registered == [], f"{r.stops} {r.states}")
+        check("...the stop grammar stays on and each one is counted",
+              r.spotter.modes == ["stop"] and r.bi.ignored == 3, f"{r.spotter.modes} {r.bi.ignored}")
+        await r.pub(Ev.VOICE_WAKE, {"phrase": "jarvis stop", "mode": "stop"})
+        check("...and 'jarvis stop' right after it cuts him, once",
+              r.stops == ["voice"] and len(r.interrupted) == 1, str(r.stops))
+        await r.close()
+
+    for ev, payload, reason in ((Ev.GESTURE_INTENT, {"intent": "stop"}, "gesture"),
+                                (Ev.HUD_COMMAND, {"cmd": "stop"}, "hud")):
+        r = Rig(has_ref=True)
+        await r.speak("The Aurora Borealis is a natural light display.", tail=0.0)
+        await r.pub(Ev.VOICE_WAKE, {"phrase": "hey jarvis", "mode": "stop"})
+        await r.pub(ev, payload)
+        check(f"the {reason} stop still works at once, from the first moment",
+              r.stops == [reason] and len(r.interrupted) == 1, str(r.stops))
+        await r.close()
+
+    # "Hey Jarvis" ... "stop": two results, the way he may well say it.
+    r = Rig(has_ref=True)
+    await r.speak("The forecast is clear.")
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "hey jarvis", "mode": "stop"})
+    check("'hey jarvis' on its own waits for the stop word", r.stops == [], str(r.stops))
+    r.clock.t += 1.0
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
+    check("...and 'stop' a second later completes it", r.stops == ["voice"], str(r.stops))
+    await r.close()
 
 
 async def test_token_cooccurrence():
@@ -510,7 +551,7 @@ def test_deafen_guards():
 
 if __name__ == "__main__":
     for g in (test_sources, test_noop_without_speech, test_self_echo, test_reference_rule,
-              test_token_cooccurrence, test_grammar_swap, test_preroll, test_deafen_guards):
+              test_calling_him_is_not_a_stop, test_token_cooccurrence, test_grammar_swap, test_preroll, test_deafen_guards):
         group(g)
     print(f"{passed}/{total} passed.")
     sys.exit(0 if passed == total else 1)

@@ -203,16 +203,20 @@ async def t_only_the_stop_word_decides():
     await r.say("It's past one, sir. Even the most determined minds require rest.", 5.0,
                 scan=[(0.5, "hey"), (0.6, "jarvis")])
     await r.hear("hey jarvis", 0.8)
-    check(r.stops == [], f"a 'hey jarvis' made of his own opening words is his echo ({r.stops})")
-    await r.hear("hey jarvis", 3.0)
-    check(r.stops == ["voice"], f"...and a real 'hey jarvis' later in the line cuts him ({r.stops})")
+    await r.hear("stop", 1.6)
+    check(r.stops == [], f"a 'hey jarvis' made of his own opening words does not pair ({r.stops})")
+    await r.hear("hey jarvis", 4.2)
+    check(r.stops == [], f"...a real 'hey jarvis' later in the line is no stop (barge_in D9) ({r.stops})")
+    await r.hear("stop", 4.9)
+    check(r.stops == ["voice"], f"...until the stop word follows it ({r.stops})")
     await r.close()
 
     r = Rig()
     await r.say("The service is running again.", 2.4, scan=[(0.7, "jarvis")])
     await r.hear("hey jarvis", 0.9)
+    await r.hear("stop", 1.7)
     check(r.stops == ["voice"],
-          f"'hey jarvis' over his 'service' cuts him: his clip has no 'hey' there ({r.stops})")
+          f"'hey jarvis' over his 'service' is not his: with 'stop' after it he is cut ({r.stops})")
     await r.close()
 
 
@@ -613,6 +617,20 @@ def t_replay_through_the_real_model():
             p = stop.astype(np.float32)[:len(mix) - 16000]
             mix[16000:16000 + len(p)] += p               # 1 s in
             real.append(_first_stop(fac, mix, text, clip))
+    said = {}
+    with quiet:
+        for words in ("Hey Jarvis.", "Hey Jarvis, stop."):
+            call, said[words] = _sapi_pcm(words).astype(np.float32), []
+            for text, clip in zip(LINES, clips):
+                mix = _room(clip, gain=0.3)
+                p = call[:len(mix) - 16000]
+                mix[16000:16000 + len(p)] += p
+                said[words].append(_first_stop(fac, mix, text, clip))
+    # a call and a misheard word of his own after it may still pair (D5), so not `not any`
+    check(all(r is None or r[1] != "hey jarvis" for r in said["Hey Jarvis."]),
+          f"'Hey Jarvis.' said over each line is never the stop itself ({said})")
+    check(all(r is not None and 1.0 <= r[0] <= 3.9 for r in said["Hey Jarvis, stop."]),
+          f"'Hey Jarvis, stop.' cuts each of them ({said})")
     check(all(bare), f"without the map all three lines cut themselves off, so this is a real test ({bare})")
     check(not any(mapped), f"with it, none of them does ({mapped})")
     check(all(r is not None and 1.0 <= r[0] <= 3.6 for r in real),

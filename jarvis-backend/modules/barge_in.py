@@ -15,8 +15,8 @@ D2  Only a spoken stop word can be his own echo. Gesture and HUD triggers skip t
 D3  Self-echo guard: a stop phrase that appears in a recent sentence is ignored while
     the clock is within +/-ECHO_WINDOW_S of that sentence's playback window.
 D4  While he is speaking, a SPOKEN stop must name him: "jarvis stop", "jarvis cancel",
-    "jarvis enough", "jarvis quiet", or "hey jarvis". A bare "stop" / "enough" is
-    ignored. This used to depend on whether an AEC reference was configured, and
+    "jarvis enough" or "jarvis quiet". A bare "stop" / "enough" is ignored. This
+    used to depend on whether an AEC reference was configured, and
     `jarvis_aec` being on was taken as proof that echo was being cancelled. On the
     desk (2026-11-15) it was not: he plays through a Bluetooth speaker into an open
     headset microphone, and the spotter matched "stop" 9.6 s into a briefing and
@@ -65,6 +65,16 @@ D8  The wake tail (WAKE_TAIL_S) runs from his first SOUND, not from SPEECH_START
     SPEECH_START as before. Until the sound comes he is silent, so a whole "jarvis
     stop" cannot be his echo and still cancels the line. The cost: a real spoken
     stop in the first 1.2 s of his voice is ignored. Palm and HUD stops are not.
+D9  Calling him is not a stop: "hey jarvis" needs a stop word like any other name.
+    WP-4.8 run 222558: it came out of his own voice 1.4 s and 1.7 s after his first
+    sound, past the wake tail, and cut him off. D3 and D7 could not see it, because
+    neither his text nor the map of his clip had both words. From 19 to 25 December
+    the spotter reported it 23 times while he spoke, and 20 of those cut him off. It
+    still pairs with a stop word that follows it (D5). Offline, with a real
+    recogniser and 32 mixes of his voice and a call: without the pairing, "Hey
+    Jarvis ... stop" cut him 11 times instead of 24, and a plain "Hey Jarvis"
+    followed by a misheard word of his own 8 times instead of 10. The cost: "Hey
+    Jarvis" no longer silences him. "Jarvis, stop", the palm and the HUD do.
 """
 from __future__ import annotations
 
@@ -157,8 +167,8 @@ def addressed_stop(words: "list[str]", *, name_first: bool = False) -> Optional[
 
 
 def _is_addressed(words: list) -> bool:
-    """True for a stop that names him: name + stop word co-occurring, or "hey jarvis"."""
-    return addressed_stop(words) is not None or words[:2] == ["hey", "jarvis"]
+    """True for a stop that names him: a name and a stop word, co-occurring (D5, D9)."""
+    return addressed_stop(words) is not None
 
 
 #: D7: clip scans run here, one at a time (the thread starts with the first scan)
@@ -430,7 +440,7 @@ class BargeIn:
             if paired is None:
                 # D4: a bare stop word never interrupts him, AEC reference or not.
                 self.ignored += 1
-                _log.info("bare stop word ignored while he is speaking; say 'jarvis stop'",
+                _log.info("not a stop while he is speaking; say 'jarvis stop'",
                           phrase=phrase)
                 return False
             _log.info("stop paired across results", phrase=phrase, heard=" ".join(rolling))

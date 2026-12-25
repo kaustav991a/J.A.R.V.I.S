@@ -201,6 +201,19 @@ def test_stop_mode_cooccurrence():
     sp.process([LOUD] * 6)
     check("an unchanged bare partial is reported once, not once per frame", got == ["enough"], str(got))
 
+    # barge_in D9: "hey jarvis" stops nothing while he speaks, so it must not reset the
+    # recogniser either. "Hey Jarvis, stop" has to arrive whole, inside the refractory time.
+    sp, hub, recs, ev = make({"stop": [("p", "hey jarvis")] * 2 + [("p", "hey jarvis stop")] * 2},
+                             stop_phrases=stop, refractory_s=1.5)
+    got = []
+    sp.add_listener(lambda p, m, ms: got.append(p))
+    sp.set_mode("stop")
+    sp.process([LOUD] * 2)
+    check("stop mode: 'hey jarvis' is reported without a reset",
+          got == ["hey jarvis"] and recs["stop"].resets == 0, f"{got} {recs['stop'].resets}")
+    sp.process([LOUD] * 2)
+    check("...so 'hey jarvis stop' becomes an addressed stop", got[1:] == ["jarvis stop"], str(got))
+
     sp, hub, recs, ev = make({"wake": [("f", "hey stop")]}, refractory_s=0.0)
     got = []
     sp.add_listener(lambda p, m, ms: got.append(p))
