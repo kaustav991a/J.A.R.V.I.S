@@ -124,14 +124,16 @@ class Rig:
             await asyncio.sleep(0.005)
 
     async def say(self, text, duration, scan=None):
-        """He speaks one line. The synthesis takes 1.3 s, so the wake-phrase tail is
-        already over at his first syllable, as it was on the desk. scan=None: the clip
+        """He has been talking for 1.3 s and goes on with one line, so the wake-phrase
+        tail is over (test_wake_tail_anchor.py has the first 1.2 s). scan=None: the clip
         could not be decoded, so only its text is known."""
         await self.pub(Ev.SPEECH_START, {"utterance_id": "u1"})
+        own = getattr(self.bi, "own_voice", None)
+        if own is not None:
+            own.clip_started(Clip(1.3), self.clock.t)
         self.clock.t += 1.3
         self.scan_result = scan or []
         clip = Clip(duration, None if scan is None else silent(duration))
-        own = getattr(self.bi, "own_voice", None)
         if own is not None:
             own.clip_ready(clip, text)
         await self.pub(Ev.SPEECH_SENTENCE, {"utterance_id": "u1", "text": text, "index": 0})

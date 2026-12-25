@@ -3576,6 +3576,42 @@ the working tree was clean.
     - **Unconfirmed:** the HUD's INTERRUPTED label in Step 6, and whether
       SECURITY_LOCKED cleared on his return.
     - **Skipped:** Step 9 (TV) and the Mousumi bridge.
+- **fix(barge): the wake-tail guard starts at his first sound.** Blocker 1 of
+  run 170819.
+  - **What was wrong.** For the first 1.2 s of a line nothing spoken is a stop,
+    because the words that summoned him are still in the recogniser. That time
+    ran from SPEECH_START, which comes before the audio is asked for. The
+    audio takes about a second, so the guard was over when he became audible.
+    "hey jarvis" cut him 6, 9 and 15 characters in (`R:770`, `R:928`,
+    `R:1029`). And a "jarvis" from about his first sound paired with a "shut
+    up" 2.4 s later while nobody was at the desk (`R:2045-2054`).
+  - **The fix.**
+    - The 1.2 s run from the first sound the speaker reports.
+    - A word heard before that sound, or inside the 1.2 s, never pairs with a
+      word heard later.
+    - While he is still silent, a whole "jarvis stop" cancels the line, as
+      before. The first 1.2 s after SPEECH_START stay guarded there.
+    - Palm and HUD stops work from the first moment.
+    - A line that starts within 1 s of the last one gets no new guard, unless
+      he was called in between. A search answer is one line per sentence;
+      without this, every sentence would begin with 1.2 s of no voice stop.
+    - The log line has `after_sound_ms`.
+  - **Cost.** A real spoken stop in the first 1.2 s of his voice is ignored.
+    So "Yes, sir?" can no longer be stopped by voice.
+  - **Not covered.** `R:1450`: "hey jarvis" about 5 s into a line. Still
+    unexplained.
+  - **Proof.** `test_wake_tail_anchor.py`, 34/34, the last group through the
+    real speaker engine with a slow download. Against HEAD it scored 20/34.
+    `test_self_cut.py` now lets him talk for 1.3 s before the line it tests.
+  - **Affected harnesses, all green:** absence_gate 80, barge_in 93,
+    capture_threshold 27, empty_capture 57, latency_paths 60, latency_soak 45,
+    live_gate_session2 168, live_gate_session4 100, orchestrator 59,
+    proactive_return 29, return_greeting 22, self_cut 50, speaker_errors 5,
+    speculative 63, speech_engine 124, stream_turn 52, tts_prepad_overlap 21,
+    tts_streaming 32, turn_latency_stages 45, voice_session 69, wake_kws 42.
+  - **UNPROVED LIVE.** Ask an open question. Say "hey jarvis" as he starts: he
+    must go on. Say "Jarvis, stop" two seconds in: he must go quiet. Then step
+    away and let him say the whole "stepped away" line to an empty room.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -55,6 +55,16 @@ D7  Own-voice map (`OwnVoice`). WP-4.8 run 004205: the spotter hears him through
     Windows voices and three simulated rooms: 19 of 480 lines still cut themselves
     off, 75 before. The cost: of 672 real stops spoken over him, 584 cut him at the
     first try, 626 before.
+D8  The wake tail (WAKE_TAIL_S) runs from his first SOUND, not from SPEECH_START.
+    WP-4.8 run 170819: the speaker publishes SPEECH_START before it asks the cloud
+    for the audio, and the audio takes about a second, so the guard was over when
+    he became audible. "hey jarvis" cut him off three times 6 to 15 characters in,
+    and a "jarvis" from before his first sound paired with a "shut up" from after
+    it while nobody was at the desk. The speaker reports the sound
+    (`OwnVoice.clip_started`); without that report the guard runs from
+    SPEECH_START as before. Until the sound comes he is silent, so a whole "jarvis
+    stop" cannot be his echo and still cancels the line. The cost: a real spoken
+    stop in the first 1.2 s of his voice is ignored. Palm and HUD stops are not.
 """
 from __future__ import annotations
 
@@ -91,8 +101,11 @@ MAX_BLEED_WORDS = 2
 ROLLING_TOKENS = 8
 #: a name and a stop word split across two recogniser results still pair up
 ROLLING_WINDOW_S = 2.5
-#: a bare "hey jarvis" this soon after he starts speaking is the wake phrase's tail
+#: a spoken stop this soon after his first sound is the wake phrase's tail (D8)
 WAKE_TAIL_S = 1.2
+#: a line that starts this soon after the last one ended is the same answer going on
+#: (a search answer is one utterance per sentence), so it gets no new wake tail
+FOLLOW_ON_S = 1.0
 #: D7: a live hit may come this much later than the same word in the clean clip
 #: (speaker, room, microphone and recogniser delay) ...
 OWN_LATE_S = 0.6
@@ -188,6 +201,8 @@ class OwnVoice:
         self._submit = submit
         #: (monotonic start, [(seconds into the clip, word)]); the list may still be filling
         self._played: deque[tuple[float, list]] = deque(maxlen=8)
+        #: D8: when the first clip of this utterance began to sound; None until then
+        self.sound_t: Optional[float] = None
 
     def clip_ready(self, clip: Any, text: str) -> None:
         if getattr(clip, "own_words", None) is not None:
@@ -217,6 +232,8 @@ class OwnVoice:
         said[:] = fresh + found
 
     def clip_started(self, clip: Any, t: float) -> None:
+        if self.sound_t is None:
+            self.sound_t = t
         self._played.append((t, getattr(clip, "own_words", None) or []))
 
     def lag(self, words: "list[str]", now: float) -> Optional[float]:
@@ -283,6 +300,8 @@ class BargeIn:
         self._sentences: deque[list] = deque(maxlen=4)      # [norm_text, t_start, t_end|None]
         self._heard: deque[tuple] = deque(maxlen=12)        # (t, [words]) unaddressed hits, D5
         self._start_t = -1e9
+        self._end_t = -1e9                                  # when he last finished a line
+        self._run_t: Optional[float] = None                 # D8: the tail of the line it follows on
         self._trigger_t = 0.0
         self.triggers = 0
         self.ignored = 0
@@ -320,11 +339,21 @@ class BargeIn:
         except Exception as exc:  # noqa: BLE001
             _log.warn("spotter mode switch failed", mode=mode, error=str(exc))
 
+    def _tail_from(self) -> float:
+        """D8: the moment the wake tail is counted from."""
+        if self._run_t is not None:
+            return self._run_t
+        sound = self.own_voice.sound_t
+        return self._start_t if sound is None else sound
+
     def _on_start(self, evt: Any) -> None:
+        now = self._clock()
+        self._run_t = self._tail_from() if now - self._end_t < FOLLOW_ON_S else None
         self._active = True
         self._interrupted = False
         self._utt = (evt.payload or {}).get("utterance_id")
-        self._start_t = self._clock()
+        self._start_t = now
+        self.own_voice.sound_t = None
         self._sentences.clear()
         self._heard.clear()
         self._mode("stop")
@@ -339,6 +368,7 @@ class BargeIn:
         now = self._clock()
         if self._sentences and self._sentences[-1][2] is None:
             self._sentences[-1][2] = now
+        self._end_t = now if evt.type == Ev.SPEECH_END else -1e9
         self._active = False
         self._mode("wake")
 
@@ -346,6 +376,7 @@ class BargeIn:
     async def _on_wake(self, evt: Any) -> None:
         p = evt.payload or {}
         if p.get("mode") != "stop":
+            self._end_t = -1e9               # he was summoned: the next line answers that
             return
         if not self._accept_voice(str(p.get("phrase", ""))):
             return
@@ -364,7 +395,8 @@ class BargeIn:
             return True                      # trigger() will no-op it
         words = _norm(phrase).split()
         now = self._clock()
-        if now - self._start_t < WAKE_TAIL_S:
+        sound = self.own_voice.sound_t
+        if now - self._tail_from() < WAKE_TAIL_S:
             # The words that summoned him are still in the recogniser when he
             # begins to answer, so in this first moment a NAME word proves
             # nothing: it is the summons. Desk 2026-11-15: "hey jarvis" cut his
@@ -374,7 +406,8 @@ class BargeIn:
             # passed, and nothing heard in it is kept for pairing. The gesture and
             # the HUD stop are not voice and are unaffected.
             self.ignored += 1
-            _log.info("stop ignored: inside the wake-phrase tail", phrase=phrase)
+            _log.info("stop ignored: inside the wake-phrase tail", phrase=phrase,
+                      after_sound_ms="none yet" if sound is None else round((now - sound) * 1000))
             return False
         lag = self.own_voice.lag(words, now)
         if lag is not None:
@@ -386,8 +419,10 @@ class BargeIn:
             return False
         if not _is_addressed(words):
             # D5: pair it with what was heard in the last ROLLING_WINDOW_S. His
-            # "jarvis" and his "stop" may arrive as two results.
-            while self._heard and now - self._heard[0][0] > ROLLING_WINDOW_S:
+            # "jarvis" and his "stop" may arrive as two results. Never across his
+            # first sound (D8): the two sides of it have nothing to do with each other.
+            while self._heard and (now - self._heard[0][0] > ROLLING_WINDOW_S
+                                   or (sound is not None and self._heard[0][0] < sound)):
                 self._heard.popleft()
             rolling = [w for _t, ws in self._heard for w in ws] + words
             self._heard.append((now, words))

@@ -996,7 +996,8 @@ _own_voice = None
 
 def set_own_voice(listener) -> None:
     """`listener` gets clip_ready(clip, text) and clip_started(clip, monotonic_t), and
-    clip_grew(clip, text, done) for a clip that plays while it arrives. None detaches it."""
+    clip_grew(clip, text, done) for a clip that plays while it arrives. None detaches it.
+    The first clip_started of an utterance is also what the wake tail counts from (D8)."""
     global _own_voice
     _own_voice = listener
 
@@ -1524,6 +1525,7 @@ def _play_audio(audio_file):
     try:
         pygame.mixer.music.load(audio_file)
         pygame.mixer.music.play()
+        _tell_own_voice("clip_started", None, time.monotonic())   # barge_in D8: he is audible
         
         while pygame.mixer.music.get_busy():
             if stop_speaking_flag.is_set():
