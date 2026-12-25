@@ -42,6 +42,10 @@
     border-color: rgba(255, 190, 60, 0.55);
     .mic-indicator__icon { animation: mic-spin 1s linear infinite; }
   }
+  &.is-interrupted {
+    color: #ff9d8a;
+    border-color: rgba(255, 110, 90, 0.65);
+  }
   &.is-speaking {
     color: #8fb8ff;
     border-color: rgba(90, 150, 255, 0.6);

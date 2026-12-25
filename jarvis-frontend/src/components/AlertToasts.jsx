@@ -1,13 +1,14 @@
 import React, { useEffect, useRef } from "react";
 import { useHudStore, dispatchEvent } from "../hudStore";
+import { syncToastTimers } from "../toastTimers";
 import "./AlertToasts.scss";
 
 // WP-4.4. Renders sys.alert + stimulus HUD payloads (both land in `s.alerts`).
 // At most MAX_VISIBLE toasts show, newest on top; older ones wait in the queue and
-// their auto-dismiss clock only starts once they are visible. `critical` persists
+// their auto-dismiss clock only starts once they are visible, so not while the absence
+// lock covers the desk (run 222558: they were gone when he came back). `critical` persists
 // until dismissed (click, palm `dismiss` intent, or the DOM dismiss event).
 export const MAX_VISIBLE = 3;
-export const DEFAULT_DISMISS_S = 8;
 const DOM_DEDUP_MS = 400;
 
 const dismiss = (id) => dispatchEvent({ ev: "hud.local.dismiss_alert", p: { id } });
@@ -15,6 +16,7 @@ const dismiss = (id) => dispatchEvent({ ev: "hud.local.dismiss_alert", p: { id }
 export default function AlertToasts() {
   const alerts = useHudStore((s) => s.alerts);
   const intent = useHudStore((s) => s.intent);
+  const locked = useHudStore((s) => s.absenceLock);
 
   // newest first, capped; the rest stay queued in the store
   const visible = alerts.slice(-MAX_VISIBLE).reverse();
@@ -32,26 +34,13 @@ export default function AlertToasts() {
     dismiss(topRef.current);
   };
 
-  // Auto-dismiss timers: one per visible non-critical toast, started when it appears.
+  // Auto-dismiss timers: one per visible non-critical toast (see toastTimers.js).
   const timers = useRef(new Map());
   const visibleKey = visible.map((a) => `${a.id}:${a.level}:${a.dismissAfterS}`).join("|");
   useEffect(() => {
-    const live = new Set();
-    for (const a of visible) {
-      if (a.level === "critical") continue;
-      live.add(a.id);
-      if (timers.current.has(a.id)) continue;
-      const s = a.dismissAfterS > 0 ? a.dismissAfterS : DEFAULT_DISMISS_S;
-      timers.current.set(a.id, setTimeout(() => {
-        timers.current.delete(a.id);
-        dismiss(a.id);
-      }, s * 1000));
-    }
-    for (const [id, t] of Array.from(timers.current)) {
-      if (!live.has(id)) { clearTimeout(t); timers.current.delete(id); }
-    }
+    syncToastTimers(timers.current, visible, locked, dismiss);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleKey]);
+  }, [visibleKey, locked]);
   useEffect(() => () => {
     timers.current.forEach((t) => clearTimeout(t));
     timers.current.clear();

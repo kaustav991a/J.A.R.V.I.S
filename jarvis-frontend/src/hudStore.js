@@ -17,6 +17,10 @@ export const MAX_ALERTS = 50;
 export const MAX_TOOLS = 50;
 export const MAX_SYSLOG = 50;
 export const MAX_AGENT_STEPS = 40;
+/** A stop is shown this long. The backend goes on to LISTENING at once (run 222558). */
+export const INTERRUPTED_MS = 1500;
+/** After an unlock SYSTEM_LOG stays up this long, with what was logged meanwhile. */
+export const AFTER_UNLOCK_MS = 10000;
 
 /** Frames that update a ref slice and never enter the reducer snapshot. */
 const HIGH_RATE = new Set(["gesture.cursor", "voice.level", "speech.level"]);
@@ -33,6 +37,7 @@ export function initialState() {
     voice: {
       state: "OFFLINE", prev: null, user: null, reason: "", status: null,
       partial: "", final: "", latency: null,
+      interrupted: false,   // he was just cut off; the pill says so for INTERRUPTED_MS
     },
     speech: { speaking: false, utteranceId: null, text: "", interrupted: false },
     gesture: null,          // last gesture.state payload (+ legacy shape) or null
@@ -49,6 +54,8 @@ export function initialState() {
     syslog: [],             // bounded, real sys.* / tool.* lines only
     agent: { steps: [], confirm: null },
     absenceLock: false,     // the backend's lock while he is away (modules/absence_lock.py)
+    lockSeq: 0,             // `seq` when it came up
+    awayLog: null,          // just unlocked: his spoken lines and alerts of the absence
   };
 }
 
@@ -82,6 +89,15 @@ function alertText(a) {
   return { title, message };
 }
 
+/** The absence lock comes up or goes down. Going down collects what it covered. */
+function withLock(state, locked) {
+  if (state.absenceLock === locked) return state;
+  if (locked) return { ...state, absenceLock: true, lockSeq: state.seq, awayLog: null };
+  const lines = state.syslog.filter((l) => l.source === "alert" && l.id > state.lockSeq);
+  // the first is why it locked, the last ones are the news
+  return { ...state, absenceLock: false, awayLog: lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines };
+}
+
 function toolKey(frame, p) {
   return p.call_id || p.id || p.trace_id || frame.corr || null;
 }
@@ -113,12 +129,11 @@ export function reducer(state, frame, now = Date.now()) {
 
   switch (ev) {
     case "sys.hello": {
+      // A HUD that opens or reconnects while he is away starts locked, and one that
+      // comes back to a restarted backend does not stay behind a lock that is gone.
       let next = {
-        ...state,
+        ...withLock(state, p.absence_lock === true),
         link: { hello: true, schema: frame.v ?? null },
-        // A HUD that opens or reconnects while he is away starts locked, and one that
-        // comes back to a restarted backend does not stay behind a lock that is gone.
-        absenceLock: p.absence_lock === true,
       };
       const snap = (p.snapshot && typeof p.snapshot === "object") ? p.snapshot : {};
       for (const key of HELLO_STATE_EVS) {
@@ -140,6 +155,7 @@ export function reducer(state, frame, now = Date.now()) {
           status: (p.legacy && p.legacy.status) || frame.status || null,
           // a fresh turn starts with a clean partial transcript
           partial: p.state === "LISTENING" ? "" : state.voice.partial,
+          interrupted: p.state === "INTERRUPTED" || state.voice.interrupted,
         },
       };
     case "voice.partial":
@@ -154,6 +170,7 @@ export function reducer(state, frame, now = Date.now()) {
     case "speech.start":
       return {
         ...state,
+        voice: state.voice.interrupted ? { ...state.voice, interrupted: false } : state.voice,
         speech: { speaking: true, utteranceId: p.utterance_id ?? null, text: p.text || "", interrupted: false },
       };
     case "speech.sentence":
@@ -301,14 +318,19 @@ export function reducer(state, frame, now = Date.now()) {
     // The lock and unlock frames carry no `ev`; App.jsx translates them. Losing the
     // backend does not open the desk: only an unlock or the next hello does.
     case "hud.local.absence_lock":
-      return state.absenceLock === (p.locked === true)
-        ? state : { ...state, absenceLock: p.locked === true };
+      return withLock(state, p.locked === true);
+    // dispatchEvent sends these two itself, INTERRUPTED_MS and AFTER_UNLOCK_MS later
+    case "hud.local.interrupted_over":
+      return state.voice.interrupted
+        ? { ...state, voice: { ...state.voice, interrupted: false } } : state;
+    case "hud.local.away_log_over":
+      return state.awayLog ? { ...state, awayLog: null } : state;
     case "hud.local.disconnected":
       return {
         ...state,
         link: { hello: false, schema: null },
         gesture: null,
-        voice: { ...state.voice, state: "OFFLINE", status: "offline" },
+        voice: { ...state.voice, state: "OFFLINE", status: "offline", interrupted: false },
         speech: { ...state.speech, speaking: false },
       };
     default:
@@ -363,6 +385,14 @@ export const getCursor = () => cursor;
 export const subscribeLevels = levelsChannel.subscribe;
 export const getLevels = () => levels;
 
+// Two things stay on screen for a while after the frame that brought them. The store
+// notifies once per animation frame, so a state that is replaced at once is never drawn.
+const holds = {};
+function hold(ev, ms) {
+  clearTimeout(holds[ev]);
+  holds[ev] = setTimeout(() => dispatchEvent({ ev }), ms);
+}
+
 /** Feed one bus frame (or a local `hud.local.*` action) into the store. */
 export function dispatchEvent(frame, now = Date.now()) {
   if (!frame || typeof frame.ev !== "string") return;
@@ -384,7 +414,12 @@ export function dispatchEvent(frame, now = Date.now()) {
   }
   const next = reducer(snapshot, frame, now);
   if (next !== snapshot) {
+    const before = snapshot;
     snapshot = next;
+    if (next.voice.interrupted && (!before.voice.interrupted || next.voice.state === "INTERRUPTED")) {
+      hold("hud.local.interrupted_over", INTERRUPTED_MS);
+    }
+    if (next.awayLog && next.awayLog !== before.awayLog) hold("hud.local.away_log_over", AFTER_UNLOCK_MS);
     snapshotChannel.notify();
   }
 }
@@ -399,6 +434,7 @@ export function resetHudStore() {
   snapshot = initialState();
   cursor = null;
   levels = { voice: null, speech: null };
+  Object.values(holds).forEach(clearTimeout);
   snapshotChannel.notify();
   cursorChannel.notify();
   levelsChannel.notify();

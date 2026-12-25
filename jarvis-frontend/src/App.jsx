@@ -251,6 +251,7 @@ function App() {
   const agentConfirm = useHudStore((s) => s.agent.confirm);
   const voiceState = useHudStore((s) => s.voice.state);
   const absenceLocked = useHudStore((s) => s.absenceLock);
+  const awayLog = useHudStore((s) => s.awayLog);     // set for 10 s after an unlock
   const [taskRefresh, setTaskRefresh] = useState(0);
 
   const socket = useRef(null);
@@ -806,9 +807,11 @@ function App() {
     return "standby";
   }, [isImmersiveLayout, hasModularSurface]);
 
-  /** Phase 8.3 strict standby: only terminal bottom-left + optional bridge / security / full-screen search. */
+  /** Phase 8.3 strict standby: only terminal bottom-left + optional bridge / security / full-screen search.
+   *  And for a moment after an unlock: the lock covered it while there was something to read. */
   const showSystemLog =
     uiBridgeLogPinned ||
+    awayLog !== null ||
     status.startsWith("security_") ||
     hudPhase === "immersive";
 
@@ -1196,6 +1199,14 @@ function App() {
             ></span>
             SYSTEM_LOG // STATUS: {status.toUpperCase()}
           </div>
+          {(awayLog || []).map((l) => (
+            <div className="log-text" key={l.id} style={{ opacity: 0.75, marginBottom: 6 }}>
+              <span className="speaker-tag">
+                {new Date(l.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}
+              </span>{" "}
+              {l.text}
+            </div>
+          ))}
           <div className="log-text">
             <span className="speaker-tag">&gt; {logSpeaker} &gt;</span>{" "}
             <TypewriterText text={logTextRaw} speed={logSpeaker === "SYSTEM" ? 15 : 35} />

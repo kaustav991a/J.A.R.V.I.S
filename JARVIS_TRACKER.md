@@ -3905,10 +3905,12 @@ the working tree was clean.
        (895, 1063), where Kaustav saw nothing open (`V:1314`), one right click
        after 5.76 s at (579, 1072) (`V:1239`), and six cancelled holds of 3.6
        to 22.5 s.
-    5. **5 `38a0f2a` NOT PROVED, and the HUD label FAILS.** From Kaustav's
-       screen recording: at the palm stop (22:59:21, `V:3167`) the status pill
-       went blank and never said INTERRUPTED. SYSTEM_LOG was not on the screen
-       at all, so the "stepped away" entry could not be checked.
+    5. **5 `38a0f2a` NOT PROVED, and the HUD label FAILS.** As reported, the
+       status pill never said INTERRUPTED at the palm stop (22:59:21,
+       `V:3167`). SYSTEM_LOG was not on the screen at all, so the "stepped
+       away" entry could not be checked. (Corrected 2026-12-26: this said that
+       the recording shows a blank pill. The recording ends at 22:40:01, 19
+       minutes before that stop, and its pill always has a word.)
     6. **7 `94bee36`, the refusal is spoken.** Off camera, "hey jarvis" at the
        locked desk was refused (`V:2460`, `V:2474`), but he said "The desk is
        locked, Sir" aloud (`V:2461`, `V:2475`). It must be silent.
@@ -4067,6 +4069,39 @@ the working tree was clean.
     voice_session 69, wake_tail_anchor 34, ws_hub 52.
   - **UNPROVED LIVE.** Click five taskbar icons with the hand relaxed, then hold
     one tight for 2 s. Read `gap=`, `typical=` and `release=` on each line.
+- **fix(hud): INTERRUPTED for 1.5 s, and SYSTEM_LOG and toasts after an
+  unlock.** Blocker 5 of run 222558.
+  - **What was wrong.**
+    - The pill had no INTERRUPTED label. The backend also goes on to LISTENING
+      at once, and the page draws once per frame, so nothing was drawn.
+    - SYSTEM_LOG shows while the status is `security_*`. The absence lock covers
+      it for just that time.
+    - A toast's 8 s ran out behind the lock.
+  - **The fix.**
+    - The pill says INTERRUPTED for 1.5 s after a voice, palm or HUD stop, or
+      until he speaks again. An unknown status says READY, so there is always a
+      word.
+    - SYSTEM_LOG stays 10 s after an unlock. It keeps one line, so "stepped
+      away" would be typed over by "Welcome back". The spoken lines and alerts
+      of the absence now stand above it with their time: the first and the last
+      three.
+    - A toast's clock starts at the unlock.
+    - The hold is in the HUD, not in `barge_in.py`: there it would keep the
+      microphone waiting for 1.5 s. `App.scss` is untouched.
+  - **Not covered.** The small notch window has no INTERRUPTED label.
+  - **Proof.** `test_hud_interrupted.py`, 36/36. The built page in headless
+    Chrome against a scripted backend, on HEAD: SPEAKING, LISTENING, and after
+    an unlock no log and no old toast. Now: SPEAKING, INTERRUPTED for 1518 ms,
+    LISTENING, and after an unlock both lines and both toasts. `npm run build`
+    passes. ESLint finds the same 6 errors in `App.jsx` as before.
+  - **Affected harnesses, all green:** absence_gate 80, absence_lock 89,
+    barge_in 108, empty_capture 57, frontend_api_base 11, gesture_click 12,
+    hud_assets 22, hud_daemon_log 27, hud_source_states 67, launcher 38,
+    lockdown_exits 84, orchestrator 59, proactive_return 29,
+    return_greeting 22, review_batch5 72, self_cut 53, tts_streaming 32,
+    voice_session 69, wake_kws 44, wake_tail_anchor 34.
+  - **UNPROVED LIVE.** Stop him by palm and by voice and read the pill. Leave
+    until the desk locks, come back, and read SYSTEM_LOG within 10 s.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
