@@ -61,8 +61,14 @@ def check(cond, label):
         print(f"PASS  {label}")
 
 
+_TMP = tempfile.TemporaryDirectory(prefix="jarvis-prepad-", ignore_cleanup_errors=True)
+
+
 class _Settings:
-    """Settings without the .env: the field defaults, prepad pinned."""
+    """Settings without the .env: the field defaults, prepad pinned. Not the default log
+    folder, which is the desk's: the speaker writes a line for each tone since 2f99d8b."""
+    jarvis_log_dir = _TMP.name
+    jarvis_log_jsonl = False
 
     def __init__(self, prepad_ms):
         self.jarvis_tts_prepad_ms = prepad_ms
