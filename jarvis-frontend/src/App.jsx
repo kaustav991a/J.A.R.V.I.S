@@ -22,6 +22,7 @@ import FaceScanOverlay from "./components/FaceScanOverlay";
 import FaceAuthOverlay from "./components/FaceAuthOverlay";
 import UplinkOverlay from "./components/UplinkOverlay";
 import LockdownOverlay from "./components/LockdownOverlay";
+import AbsenceLock, { LockVeil } from "./components/AbsenceLock";
 import ScreenScanOverlay from "./components/ScreenScanOverlay";
 import DataOverlay from "./components/DataOverlay";
 import ChatPanel from "./components/ChatPanel";
@@ -249,6 +250,7 @@ function App() {
   const agentSteps = useHudStore((s) => s.agent.steps);
   const agentConfirm = useHudStore((s) => s.agent.confirm);
   const voiceState = useHudStore((s) => s.voice.state);
+  const absenceLocked = useHudStore((s) => s.absenceLock);
   const [taskRefresh, setTaskRefresh] = useState(0);
 
   const socket = useRef(null);
@@ -311,6 +313,17 @@ function App() {
       } catch (err) {
         console.warn("[WS] dropped non-JSON frame", err);
         return;
+      }
+
+      // --- The absence lock: the backend raises it and the backend lifts it. Read before
+      // every gate below, because it must also hold on a HUD that was asleep when he left.
+      if (data.absence_lock === true) {
+        dispatchEvent({ ev: "hud.local.absence_lock", p: { locked: true } });
+      } else if (data.unlock === true) {
+        // "The desk is locked, Sir" is a session frame, and session frames supersede a
+        // proactive lock (below). The unlock must still wake the HUD after one.
+        if (getSnapshot().absenceLock) proactiveLockRef.current = true;
+        dispatchEvent({ ev: "hud.local.absence_lock", p: { locked: false } });
       }
 
       // --- Structured data overlay (files / processes) — bypass chat + system log ---
@@ -801,6 +814,7 @@ function App() {
 
   return (
     <>
+      <LockVeil locked={absenceLocked}>
       <AnimatePresence>
         {overlayData ? (
           <DataOverlay
@@ -810,6 +824,7 @@ function App() {
           />
         ) : null}
       </AnimatePresence>
+      </LockVeil>
       <div
         className={`dashboard-container hud-phase-${hudPhase} ${status === "offline" ? "power-down" : ""
           }`}
@@ -845,6 +860,12 @@ function App() {
           <LockdownOverlay isActive={isLockdown} />
           <IntroductionCeremony isActive={isCeremonyActive} onComplete={() => setIsCeremonyActive(false)} />
 
+          <AbsenceLock
+            active={absenceLocked}
+            onNotLocked={() => dispatchEvent({ ev: "hud.local.absence_lock", p: { locked: false } })}
+          />
+
+          <LockVeil locked={absenceLocked}>
           {/* ===== TWO-TAB SLIDER: Tab 0 = circle, Tab 1 = full-screen activity ===== */}
           <div
             className="hud-tab-track"
@@ -1097,10 +1118,12 @@ function App() {
               />
             </div>
           )}
+          </LockVeil>
 
         </div>
       </div>
 
+      <LockVeil locked={absenceLocked}>
       <ChatPanel
         open={isChatOpen}
         messages={chatMessages}
@@ -1145,6 +1168,7 @@ function App() {
       <TelemetryGauges />
       <ToolActivity />
       <AlertToasts />
+      </LockVeil>
 
       {backendUnreachable && (
         <div className="backend-offline-banner" role="status">
@@ -1156,6 +1180,7 @@ function App() {
           <span className="backend-offline-banner__note"> Then reload this page.</span>
         </div>
       )}
+      <LockVeil locked={absenceLocked}>
       <div className="hud-bottom-cluster">
         <div
           className={`system-log-horizontal ${showSystemLog ? "slide-up" : "hidden-start"} ${hudPhase === "immersive" ? "hud-immersive-log" : ""
@@ -1254,6 +1279,7 @@ function App() {
           </div>
         </div>
       </div>
+      </LockVeil>
     </>
   );
 }

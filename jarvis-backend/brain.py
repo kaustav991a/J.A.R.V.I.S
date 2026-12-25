@@ -1369,7 +1369,13 @@ def _security_locked_for(active_user: str) -> bool:
 
     Working memory is per user since 2026-12-22, but a lockdown is desk-wide: a
     lock in the OWNER's buffer still locks every caller, as it did when there was
-    one shared buffer. The caller's own buffer can lock them too."""
+    one shared buffer. The caller's own buffer can lock them too.
+
+    Since 2026-12-25 there is a lock that something arms: the absence lock. It is up
+    for every turn at the desk, and never for one from his phone."""
+    from modules import absence_lock
+    if absence_lock.refuses():
+        return True
     if _security_locked(memory.get_working_memory(active_user)):
         return True
     return _security_locked(memory.get_working_memory(user="KAUSTAV"))  # the owner's buffer
@@ -1377,6 +1383,12 @@ def _security_locked_for(active_user: str) -> bool:
 
 # Notice the new 'active_user' parameter here
 def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
+    # The doors ask the absence lock first. This is for the one nobody thought of, and
+    # it comes before the guest phrases below, which would talk their way past a lock.
+    from modules import absence_lock
+    if absence_lock.refuses():
+        print("[LOCK] brain: command refused, the desk is locked.", flush=True)
+        return absence_lock.SPOKEN
     # 2026-12-22: only the owner's words go to the console. main.py:2372 already
     # withholds a partner's text (review finding C4); this line printed it anyway,
     # right underneath (desk-20261222-001004.log:171-172).
@@ -2380,6 +2392,15 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         text = _done()
         if text and persist:
             memory.add_to_working_memory("assistant", text, user=active_user)
+
+    # ── 0. nobody is at the desk: no lane at all, "unlock" included ──────────
+    from modules import absence_lock
+    if absence_lock.refuses():
+        if persist:
+            print("[LOCK] brain: command refused, the desk is locked.", flush=True)
+            yield ("sentence", absence_lock.SPOKEN)
+        yield ("final", absence_lock.SPOKEN if persist else "")
+        return
 
     # ── 1. deterministic lane first ─────────────────────────────────────────
     _fp = fast_path.match(user_text)

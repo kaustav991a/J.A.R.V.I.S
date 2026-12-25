@@ -54,6 +54,7 @@ finally:
         sys.modules["dotenv"] = _real_dotenv
     else:
         sys.modules.pop("dotenv", None)
+from modules import absence_lock  # noqa: E402
 from modules.contracts import DemandTier, Ev, Source, VoiceState, make_event  # noqa: E402
 
 _checks = 0
@@ -189,9 +190,11 @@ def mk(state=VoiceState.STANDBY, locked=True):
         pass
 
     agent = bm.ProactiveAgent(broadcast, speak, None, clock=clock, settings_fn=lambda: SETTINGS,
-                              queue_results_fn=lambda: [], top_process_fn=lambda kind: None)
+                              queue_results_fn=lambda: [], top_process_fn=lambda kind: None,
+                              lock=absence_lock.AbsenceLock(code_fn=lambda: "a code", never_fn=lambda: False))
     agent.attach(bus, orch)
     if locked:
+        agent._lock.arm()
         agent.was_absent = agent.absence_notified = True
     return agent, bus, orch, clock, sent
 

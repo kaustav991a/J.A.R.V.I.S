@@ -6,6 +6,7 @@ import datetime
 import random
 import sensors
 from ambient_vision import shared_optical_cache
+from modules import absence_lock
 from modules.config import get_settings
 from modules.contracts import (AlertPayload, Ev, Priority, Source, StimulusPayload,
                                VoiceState, make_event)
@@ -26,6 +27,13 @@ _WELCOME_BACK = {
     "KAUSTAV": "Welcome back, sir. I've been keeping the systems secure in your absence. Unlocking the interface now.",
     "MOUSUMI": "Welcome back, Miss Mousumi. Unlocking the interface.",
     "KINSHUK": "Welcome back, Mr. Kinshuk. Unlocking the interface.",
+}
+#: The same greeting when the absence lock could not be armed: nothing was secured, so
+#: he does not say it was.
+_WELCOME_BACK_OPEN = {
+    "KAUSTAV": "Welcome back, sir.",
+    "MOUSUMI": "Welcome back, Miss Mousumi.",
+    "KINSHUK": "Welcome back, Mr. Kinshuk.",
 }
 CRITICAL_SUSTAIN_S = 60.0
 #: A due calendar reminder is TASK-class; if it cannot be spoken inside this it is stale.
@@ -99,12 +107,13 @@ class ProactiveAgent:
     def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None,
                  *, owner=OWNER_NAME, clock=time.monotonic, settings_fn=None,
                  queue_results_fn=None, top_process_fn=None, rng=None,
-                 owner_at_desk_fn=None, desk_locked_fn=None):
+                 owner_at_desk_fn=None, desk_locked_fn=None, lock=None):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
         self.is_system_online_callback = is_system_online_callback
         self.owner = str(owner).upper()
         self._clock = clock
+        self._lock = lock if lock is not None else absence_lock.LOCK
         self._settings_fn = settings_fn or get_settings
         self._queue_results_fn = queue_results_fn or (lambda: _default_queue_results(self.owner))
         self._top_process_fn = top_process_fn or _default_top_process
@@ -422,6 +431,7 @@ class ProactiveAgent:
         """
         self.absence_notified = False
         self.was_absent = False
+        locked = self._lock.disarm("face")
         self._last_greet_t = self._clock()
         print(f"[PRESENCE] return greeting + unlock sent for {person} (via {via}) "
               f"at {datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]}", flush=True)
@@ -430,9 +440,27 @@ class ProactiveAgent:
         # letting every proactive "online" revert unlock the UI.
         await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.",
                                        "is_proactive": True, "unlock": True})
-        await self._say(_WELCOME_BACK[person], kind="greeting", dedup_key="greeting:" + person,
+        line = (_WELCOME_BACK if locked else _WELCOME_BACK_OPEN)[person]
+        await self._say(line, kind="greeting", dedup_key="greeting:" + person,
                         ttl_s=GREETING_TTL_S,
                         cooldown_s=self._settings_fn().jarvis_greet_cooldown_s)
+
+    async def lift_lock(self, via: str, *, status: bool = True) -> None:
+        """Lift the absence lock for someone the presence rule did not greet: the code
+        was typed, or the wake-up face scan named them.
+
+        The camera may still see nobody (that is what the code is for), and locking the
+        desk again a minute later would make the code useless. So this absence stays
+        spent until the camera has seen someone. `status=False` leaves the HUD's status
+        to the login that is under way.
+        """
+        self.was_absent = False
+        self.absence_notified = True
+        self._lock.disarm(via)
+        frame = {"is_proactive": True, "unlock": True}
+        if status and (self.is_system_online_callback is None or self.is_system_online_callback()):
+            frame.update(status="online", message="DESK UNLOCKED.")
+        await self.broadcast_callback(frame)
 
     # handlers
     async def _on_presence(self, evt):
@@ -692,11 +720,16 @@ class ProactiveAgent:
         if shared_optical_cache.get("camera_active"):
             user_absent = self._sensed_absent(now)
             last_known = shared_optical_cache.get("last_known_user")
+            if (self.absence_notified and not self.was_absent
+                    and not shared_optical_cache.get("user_absent")):
+                self.absence_notified = False    # lifted by code, and someone was seen since
 
             if user_absent and last_known and not self.absence_notified:
-                # User left the frame — lock the UI temporarily
-                message = f"I notice you've stepped away, sir. Securing the interface until your return."
-                await self.broadcast_callback({"status": "security_locked", "message": "USER ABSENT. UI LOCKED.", "is_proactive": True})
+                # He left: the desk takes no commands until he is seen, or types the code.
+                message = "I notice you've stepped away, sir."
+                if self._lock.arm():
+                    message += " Securing the interface until your return."
+                    await self.broadcast_callback(dict(absence_lock.LOCK_FRAME))
                 await self._say(message, kind="absence", dedup_key="absence", ttl_s=30.0)
                 self.absence_notified = True
                 self.was_absent = True

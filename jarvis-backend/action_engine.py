@@ -1609,7 +1609,20 @@ class ActionEngine:
         `target` of "keep" (or "temporary") clears the lock but leaves auto-lock
         armed; anything else disarms it too, which is what "turn it off" means
         when he is not there to be seen by the camera.
+
+        The absence lock (modules/absence_lock.py) is not lifted here. It refuses
+        commands at the desk only, so whoever reached this action is not held by it,
+        and he must not be told that the desk is open.
         """
+        from modules import absence_lock
+        if absence_lock.LOCK.up:
+            self._clear_soft_lock(target)
+            return ("The lock screen is cleared, Sir. The desk still takes no commands "
+                    "until I see you there or your code is typed. Your phone works as before.")
+        return self._clear_soft_lock(target)
+
+    def _clear_soft_lock(self, target: str = "") -> str:
+        """The overlay locks: his own, and the gesture daemon's."""
         # A lock he asked for by voice (modules/soft_lock.py) is not the gesture
         # daemon's, and must clear even when that daemon is off.
         from modules import soft_lock

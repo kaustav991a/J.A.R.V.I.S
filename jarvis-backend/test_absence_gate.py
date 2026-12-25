@@ -58,6 +58,7 @@ _config.Settings.model_config["env_file"] = None
 _config.get_settings.cache_clear()
 
 import background_monitor as bm  # noqa: E402
+from modules import absence_lock  # noqa: E402
 from modules import event_bus as eb  # noqa: E402
 from modules import overwatch_agent, owner_notify, routines, soft_lock, worker_loop  # noqa: E402
 from modules.contracts import Ev, Priority, Source, VoiceState, make_event  # noqa: E402
@@ -190,7 +191,8 @@ class Room:
             self._broadcast, self.main["global_speak"], lambda: True,
             clock=lambda: room.now.timestamp(), settings_fn=lambda: SETTINGS,
             queue_results_fn=lambda: [], top_process_fn=lambda kind: None,
-            owner_at_desk_fn=lambda: room.at_desk)
+            owner_at_desk_fn=lambda: room.at_desk,
+            lock=absence_lock.AbsenceLock(code_fn=lambda: "a code", never_fn=lambda: False))
         self.agent._alert_phone = self._send_to_phone
         self.agent.last_ambient_time = self.now.timestamp()      # no small talk unless asked
         self.agent.attach(self, self.orch)
@@ -231,6 +233,8 @@ class Room:
         """He left earlier: the lock is up and announced."""
         self.leaves()
         self.agent.was_absent = self.agent.absence_notified = True
+        with contextlib.redirect_stdout(self.log):
+            self.agent._lock.arm()
 
     async def pump(self):
         with contextlib.redirect_stdout(self.log):

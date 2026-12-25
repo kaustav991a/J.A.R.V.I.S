@@ -446,10 +446,11 @@ def _names(code):
 LOOP = _turn_loop()
 
 
-async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False):
+async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False, **over):
     """Run the real loop from the boot. `script` is one entry per capture, (what the
     microphone gets, transcript), or "wake" for his name. Returns what J.A.R.V.I.S. said
-    after the boot. tail=True: each of his lines is still ringing when a capture opens."""
+    after the boot. tail=True: each of his lines is still ringing when a capture opens.
+    `over` replaces names the loop looks up."""
     said, todo = [], list(script)
 
     async def speak_text(text, **kw):
@@ -491,6 +492,7 @@ async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False)
         _smart_briefing=lambda *a: "Good evening, Sir.", overnight_worker=None,
         interrupt_flag=asyncio.Event(), _DESK_PENDING={"cid": pending},
         _CHAT_HIDE_PHRASES=("hide the chat",), _CHAT_SHOW_PHRASES=())
+    ns.update(over)
     exec(LOOP, ns)
     ns["memory"].seed_from_last_digest = lambda u: ns.update(active_user=user)
     turn = ns["_voice_turn_loop"](lambda: True, lambda: asyncio.sleep(0, "admin override"), nothing,

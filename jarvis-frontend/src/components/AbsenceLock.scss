@@ -1,0 +1,68 @@
+// The absence lock screen. Opaque: his mail, notes and transcript are behind it.
+@use "./loginTokens" as *;
+
+.absence-lock {
+  position: fixed;
+  inset: 0;
+  z-index: 8900; // above the HUD, below FaceAuthOverlay (9000): a login scan stays visible
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  background: #02090b;
+  color: $login-cyan;
+  font-family: $login-mono;
+}
+
+.absence-lock__title {
+  margin: 0;
+  font-size: 2rem;
+  font-weight: 400;
+  letter-spacing: 10px;
+  text-indent: 10px; // the last letter's spacing would push it off centre
+}
+
+.absence-lock__hint {
+  margin: 0;
+  color: $login-dim;
+}
+
+.absence-lock__form {
+  display: grid;
+  grid-template-columns: 220px auto;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.absence-lock__input,
+.absence-lock__go {
+  padding: 10px 14px;
+  border: 1px solid rgba(0, 255, 204, 0.35);
+  background: rgba(0, 255, 204, 0.04);
+  color: inherit;
+  font: inherit;
+
+  &:focus-visible {
+    outline: 1px solid $login-cyan;
+    outline-offset: 2px;
+  }
+}
+
+.absence-lock__go {
+  cursor: pointer;
+  letter-spacing: 2px;
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+}
+
+.absence-lock__note {
+  grid-column: 1 / -1;
+  min-height: 1.4em; // the form does not jump when a note appears
+  margin: 0;
+  text-align: center;
+  color: $login-red;
+}

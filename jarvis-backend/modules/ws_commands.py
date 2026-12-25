@@ -11,6 +11,7 @@ import json
 import time
 from typing import Any, Callable, Optional
 
+from modules import absence_lock
 from modules.contracts import Ev, HudCommandPayload, Priority, Source, make_event
 from modules.jlog import get_logger
 
@@ -69,8 +70,12 @@ def build_hello(bus_getter: Callable[[], Any]) -> dict[str, Any]:
         server_seq = bus.last_seq()
     except Exception:  # noqa: BLE001
         snapshot, server_seq = {}, 0
-    return {"ev": "sys.hello",
-            "p": {"snapshot": snapshot, "server_seq": server_seq, "schema": SCHEMA}}
+    p: dict[str, Any] = {"snapshot": snapshot, "server_seq": server_seq, "schema": SCHEMA}
+    # A HUD that opens or reconnects while he is away starts locked. One that comes back
+    # to a restarted server is not left behind a lock nobody holds any more.
+    if absence_lock.LOCK.up:
+        p["absence_lock"] = True
+    return {"ev": "sys.hello", "p": p}
 
 
 class Deps:

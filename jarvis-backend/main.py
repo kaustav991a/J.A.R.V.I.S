@@ -1608,6 +1608,12 @@ async def lifespan(app: FastAPI):
             def _fd_on_final(text):
                 if not text or not text.strip():
                     return
+                # This microphone is at the desk, though it uses the remote pipeline.
+                from modules import absence_lock
+                if absence_lock.LOCK.up:
+                    print("[LOCK] full-duplex command refused: the desk is locked.", flush=True)
+                    asyncio.run_coroutine_threadsafe(_voice_reply(absence_lock.SPOKEN), _fd_loop)
+                    return
                 asyncio.run_coroutine_threadsafe(
                     run_remote_command(text.strip(), _voice_channel), _fd_loop)
 
@@ -1933,6 +1939,46 @@ async def vision_state():
         return {"camera_active": False, "stream_available": False,
                 "stream_path": "/api/camera/stream", "detections": [], "error": str(e)}
 
+def _refused_while_locked(what: str):
+    """The answer of a desk door while the absence lock is up, or None. The command
+    itself is not logged: it may be a mistyped code."""
+    from modules import absence_lock
+    if not absence_lock.LOCK.up:
+        return None
+    print(f"[LOCK] {what} refused: the desk is locked.", flush=True)
+    return JSONResponse(status_code=423, content={
+        "status": "refused", "ok": False, "success": False, "reason": "absence_locked",
+        "message": absence_lock.SHOWN})
+
+
+class UnlockRequest(BaseModel):
+    code: str = ""
+
+
+@app.post("/api/unlock")
+async def unlock_with_code(req: UnlockRequest, request: Request):
+    """The HUD's lock screen: his JARVIS_UNLOCK_CODE lifts the absence lock.
+
+    The way back in when the camera cannot name him. The code is compared here and
+    goes nowhere else: not to a model, not to a log.
+    """
+    from modules import absence_lock, local_origin
+
+    if _problem := local_origin.cross_site_problem(request):
+        print(f"[API] /api/unlock refused: {_problem}", flush=True)
+        return JSONResponse(status_code=403, content={"ok": False, "reason": "cross_site"})
+    lock = absence_lock.LOCK
+    if not lock.up:
+        return {"ok": True, "reason": "not_locked"}
+    if lock.check_code(req.code):
+        await proactive_agent.lift_lock("code")
+        return {"ok": True}
+    wait = lock.wait_s()
+    print(f"[LOCK] wrong unlock code{f', next try in {wait} s' if wait else ''}.", flush=True)
+    return JSONResponse(status_code=429 if wait else 403, content={
+        "ok": False, "reason": "too_many" if wait else "wrong_code", "retry_s": wait})
+
+
 @app.post("/api/agent/confirm")
 async def agent_confirm_endpoint(payload: dict):
     """Answer a pending agent confirmation: {"confirmation_id": …, "approved": bool}.
@@ -1951,6 +1997,8 @@ async def agent_confirm_endpoint(payload: dict):
     approved = bool(payload.get("approved"))
     if not cid:
         return {"ok": False, "reason": "confirmation_id required"}
+    if approved and (_locked := _refused_while_locked("agent approval")):
+        return _locked                           # a denial is always taken
     ok = confirms.resolve(cid, approved)
     print(f"[AGENT] confirmation {cid} → {'approved' if approved else 'denied'}"
           f"{'' if ok else ' (unknown or already answered)'}", flush=True)
@@ -2125,6 +2173,8 @@ class TaskRequest(BaseModel):
 @app.post("/api/tasks")
 async def create_task(req: TaskRequest):
     """Queue a goal for the Overnight Worker Loop to pursue autonomously."""
+    if _locked := _refused_while_locked("new task"):
+        return _locked
     tid = await asyncio.to_thread(task_queue.enqueue, req.title, req.actions, req.user)
     return {"success": True, "task_id": tid}
 
@@ -2167,6 +2217,8 @@ async def start_autopilot(req: AutopilotRequest):
     # governance.json. This route was its ungoverned twin: no gate, no engine,
     # no governance call. Confined to the workspace roots, which is the same
     # confinement `workspace_write` already applies.
+    if _locked := _refused_while_locked("autopilot"):
+        return _locked
     from modules.workspace_agent import WorkspaceAgent
 
     _resolved = WorkspaceAgent._resolve_within_roots(req.out_dir)
@@ -2421,6 +2473,10 @@ async def run_remote_command(command_text: str, channel) -> None:
     """Execute a text command for a non-HUD channel and reply on that channel only."""
     user = (getattr(channel, "user", None) or "KAUSTAV")
     kind = getattr(channel, "kind", "remote")
+    # The absence lock holds the desk, not his phone. "voice" is the desk's own
+    # full-duplex microphone, which borrows this pipeline.
+    from modules import absence_lock
+    absence_lock.mark_phone_turn(kind != "voice")
     # Phase 4.5: permission tier rides on the channel (admin desk/HUD + Telegram
     # admin → ADMIN_TIER; Telegram VIP guests → vip_guest). It gates every path
     # below that can drive the ActionEngine. ADMIN_TIER is the safe default so
@@ -2858,6 +2914,8 @@ async def remote_queue_goal(goal_text: str, user: str = "KAUSTAV") -> tuple:
 
     Returns (task_id, n_actions); (None, 0) if no plan could be formed.
     """
+    from modules import absence_lock
+    absence_lock.mark_phone_turn()
     try:
         llm_response = await asyncio.to_thread(process_command, goal_text, user)
     except Exception as e:
@@ -2892,6 +2950,15 @@ async def remote_status() -> str:
 async def backdoor_command(req: BackdoorRequest):
     global active_user, _last_command_time
     command_text = req.command
+
+    # Nobody is at the desk. Before everything else, the log line included: what is
+    # typed here may be his code, which an older HUD page has nowhere else to put.
+    from modules import absence_lock
+    if absence_lock.LOCK.up:
+        if absence_lock.LOCK.check_code(command_text):
+            await proactive_agent.lift_lock("code")
+            return {"status": "success", "unlocked": True}
+        return _refused_while_locked("typed command")
 
     # ── AUTH GATE (Task 3) ──────────────────────────────────────────────────
     # This endpoint used to dispatch with no face scan at all — "wake up" typed
@@ -3913,6 +3980,11 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
             # Turn on the IP stream for up to 10 seconds to look for a face
             detected_face = await asyncio.to_thread(
                 vision.scan_for_faces, 10, _face_phase)
+            # A face the login scan names lifts the absence lock, as the presence rule
+            # does. The spoken ways in below do not: that session opens, and stays locked.
+            from modules import absence_lock
+            if absence_lock.LOCK.up and detected_face in ("KAUSTAV", "KINSHUK", "MOUSUMI"):
+                await proactive_agent.lift_lock("face scan", status=False)
             
             # --- BIOMETRIC SUCCESS BRANCHES ---
             if detected_face == "KAUSTAV":
@@ -4225,6 +4297,17 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
             else:
                 jarvis_called = await asyncio.to_thread(wait_for_jarvis)
                 
+            from modules import absence_lock
+            if jarvis_called and absence_lock.LOCK.up:
+                # Nobody is at the desk, so whoever calls is not asked what they want.
+                # Nothing is recorded or transcribed; words already caught are dropped.
+                pop_pending_utterance()
+                first_run = False
+                print("[LOCK] voice refused: the desk is locked.", flush=True)
+                await safe_send({"status": "speaking", "message": absence_lock.SPOKEN})
+                await speaker.speak_text(absence_lock.SPOKEN)
+                continue
+
             if jarvis_called:
                 # §1.3 Full-duplex: if the user talked OVER J.A.R.V.I.S., that captured
                 # utterance IS the command — use it directly and skip the "Yes sir?".
@@ -4351,6 +4434,13 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                 speaker.stop_audio()
                                 await safe_send({"status": "online", "user": active_user})
                                 continue
+
+                        # The lock came up while this turn was being heard.
+                        if absence_lock.LOCK.up:
+                            print("[LOCK] voice command refused: the desk is locked.", flush=True)
+                            await safe_send({"status": "speaking", "message": absence_lock.SPOKEN})
+                            await speaker.speak_text(absence_lock.SPOKEN)
+                            break
 
                         # ── Phase 6: GOVERNANCE CONFIRMATION INTERCEPT (voice / WS path) ──
                         # Armed on the desk's own pinned id, never on

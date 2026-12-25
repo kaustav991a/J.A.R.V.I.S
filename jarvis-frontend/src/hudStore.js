@@ -48,6 +48,7 @@ export function initialState() {
     tools: [],              // bounded tool activity, newest last
     syslog: [],             // bounded, real sys.* / tool.* lines only
     agent: { steps: [], confirm: null },
+    absenceLock: false,     // the backend's lock while he is away (modules/absence_lock.py)
   };
 }
 
@@ -112,7 +113,13 @@ export function reducer(state, frame, now = Date.now()) {
 
   switch (ev) {
     case "sys.hello": {
-      let next = { ...state, link: { hello: true, schema: frame.v ?? null } };
+      let next = {
+        ...state,
+        link: { hello: true, schema: frame.v ?? null },
+        // A HUD that opens or reconnects while he is away starts locked, and one that
+        // comes back to a restarted backend does not stay behind a lock that is gone.
+        absenceLock: p.absence_lock === true,
+      };
       const snap = (p.snapshot && typeof p.snapshot === "object") ? p.snapshot : {};
       for (const key of HELLO_STATE_EVS) {
         const f = snap[key];
@@ -291,6 +298,11 @@ export function reducer(state, frame, now = Date.now()) {
       return state.gesture ? { ...state, gesture: null } : state;
     case "hud.local.clear_agent_confirm":
       return state.agent.confirm ? { ...state, agent: { ...state.agent, confirm: null } } : state;
+    // The lock and unlock frames carry no `ev`; App.jsx translates them. Losing the
+    // backend does not open the desk: only an unlock or the next hello does.
+    case "hud.local.absence_lock":
+      return state.absenceLock === (p.locked === true)
+        ? state : { ...state, absenceLock: p.locked === true };
     case "hud.local.disconnected":
       return {
         ...state,

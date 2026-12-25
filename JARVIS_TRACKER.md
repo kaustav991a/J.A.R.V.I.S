@@ -3755,6 +3755,62 @@ the working tree was clean.
     user_memory_isolation 21, voice_lock 57.
   - **UNPROVED LIVE.** Put a traceback on the screen and say "Fix the error".
     He must quote it on the first try.
+- **feat(lock): while he is away, the desk takes no commands.** From run 170819.
+  - **What was wrong.** "Securing the interface until your return" (`R:2045`)
+    secured nothing. The monitor sent a frame, the HUD changed a label, and
+    every spoken and typed command still ran. "Hey Jarvis" at the locked desk
+    was answered "Yes, sir?" 22 s before the unlock (`R:2507`).
+  - **The fix.** `modules/absence_lock.py` holds one lock for the process. The
+    monitor arms it when it says he has stepped away. While it is up, the voice
+    loop, the full-duplex microphone, `/api/backdoor`, `/api/tasks`,
+    `/api/autopilot`, an agent approval and the brain itself refuse. A refused
+    call is not recorded or transcribed, and refused text is not logged.
+  - **What lifts it.** A known face (the presence rule or the login scan), or
+    `JARVIS_UNLOCK_CODE` typed on the HUD (`/api/unlock`; five wrong codes in a
+    minute start a wait). Both clear the backend and the HUD together. After a
+    code the desk does not lock again until the camera has seen somebody.
+    A spoken code is not taken: it would go to a transcriber and into the log.
+  - **The HUD.** `AbsenceLock.jsx` covers everything except the login overlays.
+    What is behind it stays as he left it, and cannot be clicked or tabbed to.
+    A reload while locked starts locked.
+  - **It does not arm** when `JARVIS_NEVER_LOCK` is set, or when there is no
+    unlock code, because a camera fault would then leave no way in. The log says
+    `[LOCK] absence lock NOT armed`, and he no longer claims to have locked.
+  - **Not affected.** His phone (Telegram, the app), and stopping his speech.
+  - **Cost.** Commands wait until the camera names him, or he types the code. If
+    he sits out of the camera's view and says nothing for 30 s, it can lock on
+    him.
+  - **Not covered.** The small Sidecar and Notch windows show no lock screen, so
+    the calendar and task list stay readable there. Windows is not locked. A
+    restart drops the lock, and the login scan takes its place.
+  - **Proof.** `test_absence_lock.py`, 89/89, on the real monitor, routes, voice
+    loop and brain doors, and on App.jsx's own frame handler under Node. On HEAD
+    it scored 21/87. The lock screen was also looked at in Chrome against a
+    stand-in backend: wrong code, reload, right code. `npm run build` exits 0,
+    and eslint has the same 6 errors as before.
+  - **Affected harnesses, all green:** absence_gate 80, admin_override 34,
+    agent_subagents 14, agent_trigger 52, agent_wave3 22, agent_wave6 24,
+    answer_provenance 50, backdoor_gate 15, briefing_truthfulness 48,
+    capture_threshold 27, claims_guard 103, clock_sanity 20, code_writer 39,
+    confirm_path 81, conversational_truthfulness 151, daemon_supervisor 24,
+    desk_fixes 93, empty_capture 57, fact_governance 33, fast_path_ack 50,
+    folder_listing 49, gate_row_43 29, health_probe 30, hud_daemon_log 27,
+    hud_source_states 67, identity_challenge 61, intent_fallback 22,
+    latency_paths 60, live_gate_session2 168, live_gate_session4 100,
+    lockdown_exits 84, log_encoding 11, loop_hygiene 28, orchestrator 59,
+    owner_notify 20, partner_contact 47, partner_log_privacy 3,
+    partner_messaging 36, partner_send_gate 26, perception_proc 91,
+    presence_grace 18, proactive_return 29, proactive_rules 134,
+    reply_effort 37, return_greeting 22, review_batch1 31,
+    review_batch1_medium 114, review_batch2_medium 83, review_batch3 20,
+    review_batch5 72, romanise_nudge 15, router_warm 18, schedule_claims 67,
+    screen_error_intent 92, self_cut 50, single_source 27, soft_lock_exit 31,
+    speculative 63, stall_monitor 20, stream_turn 52, turn_latency_stages 45,
+    user_memory_isolation 21, voice_lock 57, voice_loop_owner 66,
+    voice_session 69, watchdog_policy 93, ws_reader 31.
+  - **UNPROVED LIVE.** Leave the desk for a minute. The HUD must show DESK
+    LOCKED, "Hey Jarvis" must be refused, and coming back must open both. Then
+    leave again, cover the camera, and type the code.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
