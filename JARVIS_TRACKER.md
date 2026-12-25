@@ -3448,6 +3448,63 @@ the working tree was clean.
     log must show `same-position grace: miss n/5 held`, and no `owner hold
     released: reason=stranger_confirmed`. Then have a second person lean in
     during a miss: it must say `grace over: second face`.
+- **perf(tts): stream edge-tts audio playback as chunks arrive.** Pre-reset
+  sprint batch 2, item i, from the 004205 run.
+  - **What was wrong.** First audio waited until the whole MP3 of the first
+    clause had arrived: `tts_net_ms` was 1148 ms at p50.
+  - **The fix.**
+    - Playback starts once about 0.4 s of speech has arrived. The rest is
+      decoded while he speaks, and SDL pulls it as one endless WAV, so there is
+      no gap between the pieces. No new package.
+    - `tts_net_ms` and `tts_decode_ms` now time the first playable piece. So
+      `tts_synth_ms` ends there too.
+    - SDL takes 93 ms at a time on this desk. Each block goes into the AEC
+      reference whole before SDL gets it, with the moment it can sound.
+      `pull_reference_pcm` leaves out what has not sounded yet, so the echo
+      canceller is never late and still in step. After a stop the unheard rest
+      is taken out again.
+    - The own-voice map of `03ca554` is filled while the clip grows, and
+      `quiet_for()` of `e703c8f` marks his last audible sample.
+    - A barge-in stops the sound and cancels the download.
+    - A slow network makes him pause. The own-voice map moves with the pause.
+    - A download that breaks off is asked for again and goes on where it
+      stopped. If that breaks too, the offline voice says the whole line.
+  - **Not streamed.** The cached wake answers, the offline voice, and a
+    prefetched sentence that is already complete. They play as before.
+  - **Cost.** On a network slower than speech, he can pause inside a sentence.
+    Before, he started later instead. The log line is `speech paused`, with
+    `network_ms`, and `stall_ms` for holes because Python was too busy to hand
+    SDL the next block. The old path had such holes too, but never logged them.
+  - **Known limit.** The own-voice scan runs again each time the clip has
+    doubled. When a line downloads slower than twice the speed of speech, a word
+    can sound before it is scanned; then only the estimate from the text covers
+    it.
+  - **Not proved.** How much time it saves. That depends on how fast edge-tts
+    sends the first 0.4 s, and no log has that number yet. Also not proved: that
+    edge-tts returns the same audio when a broken line is asked for again.
+  - **Proof.** `test_tts_streaming.py`, 32/32, on the real engine, pygame and
+    SDL with real MP3 data and SDL writing to a file. With the last piece 0.6 s
+    after the first, he starts more than 0.3 s before it comes. Against HEAD it
+    scores 13/32. A first version pushed the reference from the play thread.
+    With that thread stalled, 13 of 27 blocks were late, so it was replaced. The
+    real edge-tts client was also run against a server on this machine: a stop
+    gave the turn back in 3 to 6 ms, also when the server never closed the line.
+  - **Full suite after batch 2** (`run_harnesses.py`, six at a time):
+    `193/193 harnesses green | 7474 checks passed, 0 failed | 193.6s`.
+  - **Affected harnesses, all green:** absence_gate 80, agent_wave3 22,
+    answer_provenance 50, barge_in 93, capture_threshold 27, claims_guard 103,
+    conversational_truthfulness 151, empty_capture 57, latency_paths 60,
+    latency_soak 45, live_gate_session2 168, live_gate_session4 100,
+    orchestrator 59, presence_grace 18, proactive_return 29,
+    proactive_rules 134, return_greeting 22, romanise_nudge 15, self_cut 50,
+    single_source 27, speaker_errors 5, speculative 63, speech_engine 124,
+    stall_monitor 20, stream_turn 52, tts_prepad_overlap 21,
+    turn_latency_stages 45, voice_session 69, wake_kws 42.
+  - **UNPROVED LIVE.** Ask three open questions and compare `tts_net_ms` with
+    this run's 1148 ms and `first_audio_ms` with 4673 ms. Listen for a click or
+    a pause inside a sentence, and look for `speech paused` in the log. Then say
+    "Jarvis, stop" early in a long line: he must go quiet and stay quiet, and
+    never cut himself off.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

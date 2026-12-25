@@ -196,6 +196,26 @@ class OwnVoice:
         if self._scan is not None and clip.pcm is not None:
             self._submit(self._fill, clip.pcm, words)
 
+    def clip_grew(self, clip: Any, text: str, done: bool) -> None:
+        """More of a clip that plays while it still arrives. Until it is `done` its
+        length is an estimate. Each scan covers the clip from its start and replaces
+        the one before; what is known already counts until then."""
+        start, end = _speech_extent(clip)
+        said = getattr(clip, "own_words", None)
+        if said is None:
+            said = clip.own_words = []
+        fresh = self._from_text(text, start, end if done else float(clip.duration))
+        if self._scan is None or clip.pcm is None:
+            said[:] = fresh
+            return
+        said.extend(fresh)
+        self._submit(self._refill, clip.pcm, said, fresh)
+
+    def _refill(self, pcm: Any, said: list, fresh: list) -> None:
+        found: list = []
+        self._fill(pcm, found)
+        said[:] = fresh + found
+
     def clip_started(self, clip: Any, t: float) -> None:
         self._played.append((t, getattr(clip, "own_words", None) or []))
 

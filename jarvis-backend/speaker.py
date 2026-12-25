@@ -1,7 +1,9 @@
 import edge_tts
 import pygame
 import asyncio
+import contextvars
 import os
+import struct
 import threading
 from collections import deque
 import re
@@ -13,6 +15,7 @@ import wave
 import dataclasses
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from typing import AsyncIterator, Optional
 
 from modules import reasoning_guard, speech_sanitizer
@@ -84,26 +87,43 @@ from collections import deque as _deque
 _REF_SR = 16000
 _ref_buffer = _deque(maxlen=_REF_SR * 5)   # ~5 s of int16 reference samples
 _ref_lock = threading.Lock()
+_ref_end_t = 0.0        # time.monotonic() when the newest sample is over, if pushed early
 
 
-def push_reference_pcm(samples) -> None:
-    """Playback feeds the int16 mono @16k PCM it is sending to the speakers."""
+def push_reference_pcm(samples, sounds_t=None) -> None:
+    """Playback feeds the int16 mono @16k PCM it is sending to the speakers. `sounds_t`:
+    the moment the first of it can sound, for PCM that is pushed ahead of that."""
+    global _ref_end_t
     try:
         with _ref_lock:
             _ref_buffer.extend(int(s) for s in samples)
+            _ref_end_t = 0.0 if sounds_t is None else sounds_t + len(samples) / _REF_SR
     except Exception:
         pass
 
 
+def _ref_ahead() -> int:
+    """How many of the newest samples have not sounded yet. Call it under _ref_lock."""
+    return max(0, int((_ref_end_t - time.monotonic()) * _REF_SR))
+
+
 def pull_reference_pcm(n: int):
-    """AEC pulls the n most-recent reference samples (int16 list), newest last."""
+    """AEC pulls the n reference samples up to now (int16 list), newest last. What was
+    pushed ahead of its sound is left out until it sounds."""
     with _ref_lock:
-        if not _ref_buffer:
-            return [0] * n
-        buf = list(_ref_buffer)
-    if len(buf) >= n:
-        return buf[-n:]
+        ahead = _ref_ahead()
+        buf = list(islice(reversed(_ref_buffer), ahead, ahead + n))
+    buf.reverse()
     return [0] * (n - len(buf)) + buf
+
+
+def _cut_reference() -> None:
+    """He was stopped: what has not sounded yet never will."""
+    global _ref_end_t
+    with _ref_lock:
+        for _ in range(min(_ref_ahead(), len(_ref_buffer))):
+            _ref_buffer.pop()
+        _ref_end_t = 0.0
 
 # Global Kill Switch for Barge-In
 stop_speaking_flag = threading.Event()
@@ -322,6 +342,13 @@ class _PygameOutput:
     def start(self, clip: _Clip) -> None:
         self._prepad()
         pygame.mixer.music.load(io.BytesIO(clip.mp3), getattr(clip, "fmt", "mp3"))
+        pygame.mixer.music.play()
+        self._last_audio = time.monotonic()
+
+    def start_live(self, live: "_LiveAudio") -> None:
+        """Play a clip that is still arriving. SDL pulls the samples (_LiveWav)."""
+        self._prepad()
+        pygame.mixer.music.load(_LiveWav(live), "wav")
         pygame.mixer.music.play()
         self._last_audio = time.monotonic()
 
@@ -595,13 +622,21 @@ def _split_first_clause(sentence: str) -> list[str]:
     return [sentence]
 
 
+#: The _LiveAudio the running synthesis also reports its bytes to, or None.
+_live_sink: contextvars.ContextVar = contextvars.ContextVar("tts_live_sink", default=None)
+
+
 async def _synth_mp3(text: str, pitch: str, rate: str) -> bytes:
     """edge_tts → MP3 bytes, entirely in memory."""
+    live = _live_sink.get()
+
     async def _once(**kw) -> bytes:
         buf = bytearray()
         async for ch in edge_tts.Communicate(text, VOICE, **kw).stream():
             if ch.get("type") == "audio":
                 buf.extend(ch["data"])
+                if live is not None:
+                    live.received(buf)
         if not buf:
             raise RuntimeError("edge_tts returned no audio")
         return bytes(buf)
@@ -609,8 +644,247 @@ async def _synth_mp3(text: str, pitch: str, rate: str) -> bytes:
     try:
         return await _once(rate=rate, pitch=pitch)
     except Exception as e:
+        if live is not None and live.mp3:
+            # Its start may be playing already: ask for the same audio again and
+            # go on where it broke off (_LiveAudio.received).
+            print(f"[SPEAKER WARNING] TTS stream broke off mid-segment, asking again: {e}")
+            return await _once(rate=rate, pitch=pitch)
         print(f"[SPEAKER WARNING] TTS synthesis failed for segment, retrying with defaults: {e}")
         return await _once()
+
+
+# ── A clip that plays while it arrives ──────────────────────────────────────
+# WP-4.8 run 004205: first audio waited for the whole MP3 (tts_net_ms 1148 ms at
+# p50). edge_tts sends it in small pieces, so playback starts on the first
+# playable one. Every decode is of the MP3 from its beginning, which costs about
+# 1 ms per second of speech and gives the same samples as decoding it whole. SDL
+# pulls the samples through _LiveWav, 93 ms at a time (measured on this desk; a
+# smaller block loses more sound when Python is busy). The whole block goes into the
+# AEC reference before SDL gets it, with the moment it can sound, so the canceller
+# is never late and pull_reference_pcm still gives it only what is sounding.
+_LIVE_START_S = 0.4           # decoded speech that must be there before he starts
+_LIVE_STEP_S = 0.25           # new speech that is worth another decode
+_LIVE_REFILL_S = 0.2          # after running dry, wait for this much
+_LIVE_TAIL_S = 0.01           # the end of a partial decode is not final yet
+_LIVE_STALL_S = 0.03          # SDL asked this much too late: a hole in the sound
+_CHARS_PER_S = 14.0           # rough length of a clip that is not complete
+
+
+def _decode_native(audio: bytes):
+    """MP3/WAV bytes → int16 frames (n, channels) in the mixer's own format."""
+    import pygame.sndarray
+    arr = pygame.sndarray.array(pygame.mixer.Sound(file=io.BytesIO(audio)))
+    return arr.reshape(-1, 1) if arr.ndim == 1 else arr
+
+
+class _LiveAudio:
+    """Speech that is still downloading. The event loop feeds it, SDL's audio
+    thread takes from it, the tts-play thread watches it."""
+
+    def __init__(self) -> None:
+        import numpy as np
+        self.freq, _size, self.channels = pygame.mixer.get_init()
+        self.mp3 = bytearray()
+        self.more = asyncio.Event()       # new bytes, or the download ended
+        self.ready = asyncio.Event()      # `clip` can start playing
+        self.clip: Optional[_Clip] = None
+        self.task: Optional[asyncio.Task] = None
+        self.net_ms = self.dec_ms = 0.0
+        self.native = np.zeros((0, self.channels), dtype=np.int16)
+        self.ref = np.zeros(0, dtype=np.int16)      # the same speech, mono @16 kHz
+        self.done = False                 # nothing more will arrive
+        self.closed = False               # nobody listens any more
+        self.taken = 0                    # frames of speech SDL has taken
+        self.dry = 0                      # frames of silence it got while waiting
+        self.sounds_t = 0.0               # when the next block can sound
+        self.stall = 0.0                  # seconds of holes: Python was too busy for SDL
+        self._starved = False
+
+    def received(self, buf: bytearray) -> None:
+        """The segment's MP3 so far. A second attempt starts again from zero, and
+        only what goes past the first one is new."""
+        if len(buf) > len(self.mp3):
+            self.mp3 += buf[len(self.mp3):]
+            self.more.set()
+
+    def grow(self, native) -> None:
+        import numpy as np
+        have = len(self.ref)
+        want = int(len(native) * 16000 / self.freq)
+        if want > have:
+            lo = max(0, int(have * self.freq / 16000) - 1)
+            mono = native[lo:].astype(np.float32).mean(axis=1)
+            at = np.arange(have, want) * self.freq / 16000.0 - lo
+            new = np.interp(at, np.arange(len(mono)), mono)
+            self.ref = np.concatenate([self.ref, np.clip(new, -32768, 32767).astype(np.int16)])
+        self.native = native              # last: take() reads up to its length
+
+    def ref_at(self, frames: int) -> int:
+        return min(len(self.ref), int(frames * 16000 / self.freq))
+
+    def _before_sdl(self, ref, frames: int) -> None:
+        """SDL gets these frames next. `ref` is the same sound for the AEC: all of it is in
+        the reference before any of it can be heard. Also marks when he is last audible."""
+        global _voiced_t
+        import numpy as np
+        now = time.monotonic()
+        if self.sounds_t and now - self.sounds_t > _LIVE_STALL_S:
+            self.stall += now - self.sounds_t
+        t = max(now, self.sounds_t)       # SDL asks when the block before is used up
+        push_reference_pcm(ref, t)
+        self.sounds_t = t + frames / self.freq
+        loud = np.flatnonzero(ref > _QUIET_PCM)
+        if len(loud):
+            _voiced_t = t + int(loud[-1]) / _REF_SR
+
+    def take(self, frames: int) -> bytes:
+        """The next block for the speaker; b"" = the end. Runs on SDL's thread."""
+        import numpy as np
+        if self.closed:
+            return b""
+        done, native = self.done, self.native          # in this order: done is set last
+        left = len(native) - self.taken
+        if left <= 0 and done:
+            return b""
+        if not done and (left <= 0 or (self._starved and left < _LIVE_REFILL_S * self.freq)):
+            self._starved = True
+            self.dry += frames
+            self._before_sdl(np.zeros(int(frames * 16000 / self.freq), dtype=np.int16), frames)
+            return bytes(frames * self.channels * 2)
+        self._starved = False
+        block = native[self.taken:self.taken + frames]
+        a = self.taken
+        self._before_sdl(self.ref[self.ref_at(a):self.ref_at(a + len(block))], len(block))
+        self.taken = a + len(block)
+        return np.ascontiguousarray(block).tobytes()
+
+
+class _LiveWav:
+    """A _LiveAudio as the endless WAV file SDL_mixer streams from."""
+    _HEAD = 44
+    _DATA = 0x7FFFFF00
+
+    def __init__(self, live: _LiveAudio) -> None:
+        self._live, self._pos = live, 0
+        self._frame = live.channels * 2
+        self._head = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", self._DATA + 36, b"WAVE", b"fmt ", 16, 1,
+                                 live.channels, live.freq, live.freq * self._frame, self._frame, 16,
+                                 b"data", self._DATA)
+
+    def read(self, n: int = -1) -> bytes:
+        try:
+            if self._pos < self._HEAD:
+                out = self._head[self._pos:self._pos + n] if n >= 0 else self._head[self._pos:]
+            elif n < self._frame or self._pos >= self._HEAD + self._DATA:
+                return b""                # SDL looks for another chunk after the data
+            else:
+                out = self._live.take(n // self._frame)
+        except Exception as e:  # noqa: BLE001 -- SDL's thread: end the clip, never raise
+            _slog.warn("live clip read failed", err=f"{type(e).__name__}: {e}")
+            return b""
+        self._pos += len(out)
+        return out
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        base = (0, self._pos, self._HEAD + self._DATA)[whence]
+        self._pos = max(0, base + offset)
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def close(self) -> None:
+        pass
+
+
+def _new_live(text: str) -> Optional[_LiveAudio]:
+    """A live clip for `text`, or None where it must be synthesised whole: a line
+    that is cached, an output that cannot stream, a mixer that is not signed 16-bit."""
+    if text in CACHED_PHRASES or not hasattr(_get_output(), "start_live"):
+        return None
+    init = pygame.mixer.get_init()
+    return _LiveAudio() if init and init[1] == -16 else None
+
+
+async def _pump_live(live: _LiveAudio, fetch: "asyncio.Task", text: str) -> None:
+    """Decode what has arrived until the download ends. Owns `fetch`."""
+    net_ms = _turn_timing.stopwatch()
+    seen, scanned = 0, 0.0
+    try:
+        while True:
+            live.more.clear()
+            ended, n = fetch.done(), len(live.mp3)
+            step = _LIVE_STEP_S if live.clip is not None else _LIVE_START_S
+            if not ended and n - seen < step * _MP3_BYTES_PER_S:
+                await live.more.wait()
+                continue
+            if ended and live.clip is None:
+                return                    # it all came at once: the caller plays it whole
+            if live.clip is None:
+                live.net_ms = net_ms()
+            seen, dec_ms = n, _turn_timing.stopwatch()
+            try:
+                native = await asyncio.to_thread(_decode_native, bytes(live.mp3))
+            except Exception as e:  # noqa: BLE001 -- too little of it yet, or damaged
+                _slog.warn("partial decode failed", bytes=n, err=f"{type(e).__name__}: {e}")
+                native = live.native
+            if not ended:
+                native = native[:max(0, len(native) - int(_LIVE_TAIL_S * live.freq))]
+            if len(native) > len(live.native):
+                live.grow(native)
+            if ended:
+                await _finish_live(live, fetch, text)
+                return
+            have = len(live.native) / live.freq
+            if live.clip is None and have < _LIVE_REFILL_S:
+                continue                  # too short to start on: a header, the decoder's delay
+            length = max(have, len(text) / _CHARS_PER_S)
+            if live.clip is None:
+                live.dec_ms = dec_ms()
+                live.clip = _Clip(b"", live.ref, length)
+                live.clip.live = live
+            else:
+                live.clip.pcm, live.clip.duration = live.ref, length
+            if have >= 2 * scanned:       # each scan starts over, so not on every piece
+                scanned = have
+                _tell_own_voice("clip_grew", live.clip, text, False)
+            live.ready.set()
+    except Exception as e:  # noqa: BLE001 -- he ends where the audio ends; never silently
+        _slog.warn("live clip failed", text=text[:40], err=f"{type(e).__name__}: {e}")
+        raise
+    finally:
+        fetch.cancel()
+        live.done = True
+
+
+async def _finish_live(live: _LiveAudio, fetch: "asyncio.Task", text: str) -> None:
+    """The download ended: complete the clip, or say the line with the offline voice."""
+    import numpy as np
+    clip = live.clip
+    try:
+        clip.mp3 = fetch.result()
+        _note_cloud_voice_ok()
+    except Exception as e:  # noqa: BLE001 -- both attempts broke off after he had begun
+        _note_offline_voice(e)
+        try:
+            wav = await asyncio.to_thread(_offline_wav, text)
+            rest = await asyncio.to_thread(_decode_native, wav)
+            live.grow(np.concatenate([live.native, rest]))
+        except Exception as e2:  # noqa: BLE001
+            print(f"[SPEAKER WARNING] Segment cut short: '{text[:40]}' ({type(e2).__name__})")
+    clip.pcm, clip.duration = live.ref, max(len(live.native) / live.freq, 0.001)
+    _tell_own_voice("clip_grew", clip, text, True)
+
+
+def _drop_live(clip) -> Optional["asyncio.Task"]:
+    """Nobody will play this clip any further: end its download. Returns the task."""
+    live = getattr(clip, "live", None)
+    if live is None:
+        return None
+    live.closed = True
+    if live.task is not None and not live.task.done():
+        live.task.cancel()
+    return live.task
 
 
 def _decode_pcm16k(mp3: bytes):
@@ -721,8 +995,8 @@ _own_voice = None
 
 
 def set_own_voice(listener) -> None:
-    """`listener` gets clip_ready(clip, text) and clip_started(clip, monotonic_t).
-    None detaches it."""
+    """`listener` gets clip_ready(clip, text) and clip_started(clip, monotonic_t), and
+    clip_grew(clip, text, done) for a clip that plays while it arrives. None detaches it."""
     global _own_voice
     _own_voice = listener
 
@@ -748,7 +1022,7 @@ _voiced_t = float("-inf")         # time.monotonic() when his voice last played
 
 def quiet_for() -> float:
     """Seconds since his voice was last playing; inf before his first word."""
-    return time.monotonic() - _voiced_t
+    return max(0.0, time.monotonic() - _voiced_t)
 
 
 # ── Wake acknowledgement, from memory ──────────────────────────────────────
@@ -791,6 +1065,8 @@ async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> 
             _tell_own_voice("clip_ready", hit, text)
             return hit
     clip = await _synth_clip_uncached(text, pitch, rate, timed)
+    if getattr(clip, "live", None) is not None:
+        return clip                       # _pump_live reports it as it grows
     if text in CACHED_PHRASES and clip.fmt == "mp3":
         _PHRASE_CACHE[text] = clip
     _tell_own_voice("clip_ready", clip, text)
@@ -801,7 +1077,12 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
     fmt = "mp3"
     _net_ms = _turn_timing.stopwatch()
     try:
-        audio = await _synth_mp3(text, pitch, rate)
+        live, audio = await _fetch(text, pitch, rate)
+        if live is not None:
+            if timed:
+                _turn_timing.note_step("tts_net_ms", live.net_ms, first_only=True)
+                _turn_timing.note_step("tts_decode_ms", live.dec_ms, first_only=True)
+            return live.clip
         _note_cloud_voice_ok()
     except asyncio.CancelledError:
         raise
@@ -829,6 +1110,35 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
     return _Clip(audio, pcm, max(dur, 0.001), fmt)
 
 
+async def _fetch(text: str, pitch: str, rate: str):
+    """(live, None) once the first piece can play, or (None, mp3) if it came whole."""
+    live = _new_live(text)
+    if live is None:
+        return None, await _synth_mp3(text, pitch, rate)
+
+    async def _reporting():
+        _live_sink.set(live)              # this task's own context
+        return await _synth_mp3(text, pitch, rate)
+
+    fetch = asyncio.ensure_future(_reporting())
+    fetch.add_done_callback(lambda _t: live.more.set())
+    live.task = asyncio.ensure_future(_pump_live(live, fetch, text))
+    ready = asyncio.ensure_future(live.ready.wait())
+    try:
+        await asyncio.wait({ready, live.task}, return_when=asyncio.FIRST_COMPLETED)
+        if live.clip is not None:
+            return live, None
+        await live.task
+        return None, await fetch
+    except asyncio.CancelledError:
+        live.task.cancel()
+        fetch.cancel()
+        await asyncio.gather(live.task, fetch, return_exceptions=True)
+        raise
+    finally:
+        ready.cancel()
+
+
 def _mark_first_audio(u: "_Utterance", t: float) -> None:
     """Stamp the first moment audio plays and fire the caller's callback exactly once.
     A callback fault never reaches playback."""
@@ -850,7 +1160,10 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
     out = _get_output()
     if u.stopped():
         return False
-    out.start(clip)
+    live = getattr(clip, "live", None)
+    if live is not None and not (live.done and clip.mp3):     # no mp3: it broke off
+        return _play_live_blocking(clip, live, u, out)
+    out.start(clip)                       # complete: a clip that arrived in time plays whole
     t0 = time.monotonic()
     _tell_own_voice("clip_started", clip, t0)
     _mark_first_audio(u, t0)
@@ -884,6 +1197,48 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
         time.sleep(_POLL_S)
     if n and pushed < n:
         push_reference_pcm(clip.pcm[pushed:n])
+    u.cur_frac = 1.0
+    return True
+
+
+def _play_live_blocking(clip: _Clip, live: _LiveAudio, u: "_Utterance", out) -> bool:
+    """_play_clip_blocking for a clip that is still arriving. The AEC reference is not fed
+    here but by _LiveAudio.take, so a stall of this thread cannot make it late."""
+    global _voiced_t
+    out.start_live(live)
+    t0 = time.monotonic()
+    _tell_own_voice("clip_started", clip, t0)
+    _mark_first_audio(u, t0)
+    dry = seen = 0
+    last_level = 0.0
+    while True:
+        if u.stopped():
+            live.closed = True
+            try:
+                out.stop()                # SDL asks for nothing more once this returns
+            except Exception:
+                pass
+            _cut_reference()
+            _voiced_t = min(_voiced_t, time.monotonic())
+            return False
+        taken = live.taken
+        u.cur_frac = min(1.0, taken / live.freq / clip.duration)
+        if taken > seen and live.dry > dry:
+            # he paused for the network and goes on: his next words play that much
+            # later. Told once per pause, because the map keeps only a few clips.
+            dry = live.dry
+            _tell_own_voice("clip_started", clip, t0 + dry / live.freq)
+        seen = taken
+        now = time.monotonic()
+        if now - last_level >= _LEVEL_EVERY_S:
+            last_level = now
+            _publish_level(u, pull_reference_pcm(int(_LEVEL_EVERY_S * _REF_SR)))
+        if not out.busy():
+            break
+        time.sleep(_POLL_S)
+    if live.dry or live.stall:
+        _slog.info("speech paused", network_ms=round(live.dry * 1000 / live.freq),
+                   stall_ms=round(live.stall * 1000))
     u.cur_frac = 1.0
     return True
 
@@ -1016,10 +1371,14 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
         pass
     finally:
         prod.cancel()
+        downloads = []
         for t in synth_tasks:
             if not t.done():
                 t.cancel()
-        await asyncio.gather(prod, *synth_tasks, return_exceptions=True)
+            elif not t.cancelled() and t.exception() is None:
+                downloads.append(_drop_live(t.result()))
+        await asyncio.gather(prod, *synth_tasks, *(d for d in downloads if d is not None),
+                             return_exceptions=True)
 
 
 async def _speak_cloud(text):
