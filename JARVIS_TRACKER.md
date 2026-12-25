@@ -3734,6 +3734,27 @@ the working tree was clean.
     proactive_return 29, review_batch5 72, ws_hub 52.
   - **UNPROVED LIVE.** Leave the desk and come back. SYSTEM_LOG must show the
     greeting once.
+- **fix(fast-path): "fix the error" reads the screen.** From run 170819.
+  - **What was wrong.** With a ZeroDivisionError on his screen he said "fix the
+    error" (`R:1630`) and "yeah fix the error" (`R:1673`), and the model got
+    both. The screen rule takes "this error" or "the error on my screen". "The
+    error" alone points at nothing, so it was left out on purpose.
+  - **The fix.** "Fix the error" counts when it is the whole request. In front
+    it may have "yeah", "okay", "please", "hey Jarvis" or "can you", and
+    "please" or "now" behind. Any other word sends it to the model as before:
+    "how do I fix the error in my recipe" is not a screen read.
+  - **Cost.** Said about an error that is in the talk and not on the screen, he
+    reads the screen first.
+  - **Proof.** `test_screen_error_intent.py`, 92/92, on both brain paths with no
+    model asked. With the new checks it scored 80/92 on HEAD.
+  - **Affected harnesses, all green:** agent_runner 50, agent_schema 27,
+    agent_search 32, agent_subagents 14, agent_tools 50, desk_fixes 93,
+    face_gate 21, failure_detection 17, fast_path_ack 50, latency_paths 60,
+    partner_log_privacy 3, perception_proc 91, soft_lock_exit 31,
+    speculative 63, stream_turn 52, tool_call 52, turn_latency_stages 45,
+    user_memory_isolation 21, voice_lock 57.
+  - **UNPROVED LIVE.** Put a traceback on the screen and say "Fix the error".
+    He must quote it on the first try.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

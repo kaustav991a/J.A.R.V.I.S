@@ -207,6 +207,8 @@ def look_intent(user_text: str) -> bool:
 # a look it is not a `match()` rule, because the OCR text must reach synthesis.
 # Only DEICTIC wording counts ("this error", "on my screen"): "how do I fix a
 # KeyError in Python" is a coding question and stays with the model.
+# "the error" points at nothing by itself, so "fix the error" counts only as the whole
+# request (_FIX_THE_ERR_RE; said twice in run 170819, and the model got both).
 _SCREEN_ERR_NOUN = (r"(?:errors?|exceptions?|tracebacks?|stack ?traces?|warnings?|"
                     r"crash(?:es)?|bugs?|error messages?)")
 _SCREEN_ERR_RE = re.compile(
@@ -225,6 +227,10 @@ _SCREEN_ERR_RE = re.compile(
 _SCREEN_ERR_NEGATE_RE = re.compile(
     r"\b(?:don'?t|do not|never|ignore|stop|without|forget)\b")
 _SCREEN_ERR_MAX_CHARS = 100
+_FIX_THE_ERR_RE = re.compile(
+    r"(?:(?:hey|jarvis|yeah|yes|yep|ok|okay|alright|so|now|just|please) ){0,3}"
+    r"(?:(?:can|could|will|would) you (?:please )?)?"
+    r"(?:fix )?fix the errors?(?: (?:please|now|jarvis|sir))?")
 
 
 def screen_error_intent(user_text: str) -> bool:
@@ -233,6 +239,8 @@ def screen_error_intent(user_text: str) -> bool:
     text = re.sub(r"\s+", " ", text).strip()
     if not text or len(text) > _SCREEN_ERR_MAX_CHARS:
         return False
+    if _FIX_THE_ERR_RE.fullmatch(text):
+        return True
     return bool(_SCREEN_ERR_RE.search(text)) and not _SCREEN_ERR_NEGATE_RE.search(text)
 
 

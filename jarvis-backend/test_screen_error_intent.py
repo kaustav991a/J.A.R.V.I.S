@@ -89,6 +89,44 @@ NEGATIVE = [
 ]
 
 
+# Run 170819, 2026-12-25: "fix the error" and "yeah fix the error" pointed at the
+# traceback on his screen and went to the model instead (R:1630, R:1673). "the error"
+# points at nothing by itself, so it counts only when it is the whole request.
+WHOLE = [
+    "fix the error",                                       # R:1630, verbatim
+    "yeah fix the error",                                  # R:1673, verbatim
+    "Please fix the error.",
+    "okay, fix the error",
+    "Hey Jarvis, fix the error",
+    "can you fix the error please",
+    "fix the errors",
+    "yeah fix fix the error",
+]
+NOT_WHOLE = [
+    "how do I fix the error in my recipe",
+    "explain how to fix the error later",
+    "fix the error in my recipe",
+    "fix the error handling in the login code",
+    "remind me to fix the error",
+    "how do you fix the error",
+    "can you tell me how to fix the error",
+    "did you fix the error",
+    "don't fix the error",
+    "yeah I will fix the error tomorrow",
+    "fix the error rate",
+    "the error",
+    "fix the tap",
+]
+
+
+def test_fix_the_error_counts_only_as_the_whole_request():
+    for t in WHOLE:
+        check(_intent(t), f"reads the screen: {t!r}")
+        check(not fast_path.look_intent(t), f"...and is no camera look: {t!r}")
+    for t in NOT_WHOLE:
+        check(not _intent(t), f"does NOT force read_screen: {t!r}")
+
+
 def test_deictic_screen_and_error_phrases_are_screen_reads():
     for t in POSITIVE:
         check(_intent(t), f"reads the screen: {t!r}")
@@ -191,6 +229,18 @@ def test_the_stream_reads_the_screen_with_zero_model_calls():
     check([m["role"] for m in rig.mem.buf] == ["user", "assistant"]
           and "read_screen" in rig.mem.buf[-1]["content"],
           f"working memory records the turn and the read ({rig.mem.buf})")
+
+
+def test_fix_the_error_reads_the_screen_on_both_paths():
+    for said in ("fix the error", "yeah fix the error"):
+        with _Rig() as rig:
+            evs = list(brain.process_command_stream(said, "KAUSTAV", cancel=threading.Event()))
+            streamed = rig.llm_calls
+            raw = brain.process_command(said, "KAUSTAV")
+        check([_actions(e[1]) for e in evs if e[0] == "action"] == [["read_screen"]],
+              f"{said!r} on the stream is one read_screen ({evs})")
+        check(_actions(raw) == ["read_screen"] and rig.llm_calls == 0 and streamed == 0,
+              f"{said!r} on the one-shot path too, with no model asked ({raw!r:.80}, {rig.llm_calls})")
 
 
 def test_a_speculative_pre_think_does_not_read_the_screen():
