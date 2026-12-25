@@ -55,6 +55,38 @@ def t_prose_is_untouched():
     check("empty stays empty", ss.sanitize_spoken("") == "")
 
 
+def t_a_list_with_semicolons_is_prose():
+    """WP-4.8 run 222558: he was asked for the files on the Desktop, and said that he
+    had generated the code (desk-20261225-222558.log:1013)."""
+    for s in ("You have twelve items on your Desktop, Sir: a.lnk; b.lnk; c.lnk; d.lnk; e.lnk.",
+              "On your Desktop, Sir: Chrome.lnk; Report (1).docx; photo(2).png; notes - copy.txt; "
+              "My Folder; budget_2026.xlsx; and desktop.ini.",
+              "New folder(1); New folder(2); New folder(3); New folder(4); New folder(5).",
+              "Your files, Sir:\na.lnk;\nb.lnk;\nc.lnk;\nd.lnk;\ne.lnk.",
+              "Mousumi at nine; the bank at eleven; lunch at one; the dentist at four; and the gym at six.",
+              "The sky was clear; the sea was calm; the wind had dropped; the crew slept; nobody spoke."):
+        check(f"whole line: {s[:44]!r}", ss.sanitize_spoken(s) == s, ss.sanitize_spoken(s))
+        check(f"streamed:   {s[:44]!r}", ss.StreamSanitizer().feed(s) == s, ss.StreamSanitizer().feed(s))
+        check(f"not code:   {s[:44]!r}", not ss.looks_like_code(s))
+
+
+def t_code_without_a_fence_is_still_code():
+    for name, code in (
+            ("javascript", "const a = 1; let b = 2; run(a); run(b); console.log(a + b);"),
+            ("statements", "x = 1; y = 2; z = x + y; total = z; done = 1;"),
+            ("calls", "init(); load(); draw(); run(); stop();"),
+            ("prints", 'print("a"); print("b"); print("c"); print("d");'),
+            ("css rules", "body { margin: 0; color: red; }\nh1 { color: blue; font-size: 2em; }"),
+            ("css lines", "margin: 0;\npadding: 4px;\ncolor: red;\nborder: none;\n"),
+            ("sql", "SELECT a FROM b; DELETE FROM c; DROP TABLE d; COMMIT;"),
+            ("java", "public void run() {\n  int a = 1;\n  int b = 2;\n  go(a, b);\n}\n")):
+        said = ss.sanitize_spoken(code)
+        check(f"{name}: only the confirmation is spoken", said == C, said)
+        check(f"{name}: streamed too", ss.StreamSanitizer().feed(code) == C, ss.StreamSanitizer().feed(code))
+    said = ss.sanitize_spoken("Here is the loop, Sir.\nfor (let i = 0; i < 3; i++) {\n  go(i);\n  stop();\n}")
+    check("prose before bare code survives", said == f"Here is the loop, Sir. {C}", said)
+
+
 def t_fenced_block():
     # verbatim shape of the 03:50 turn
     said = ss.sanitize_spoken(
@@ -126,7 +158,8 @@ def t_stream():
 
 if __name__ == "__main__":
     print("speech sanitizer harness")
-    for fn in (t_prose_is_untouched, t_fenced_block, t_raw_html, t_action_payload,
+    for fn in (t_prose_is_untouched, t_a_list_with_semicolons_is_prose,
+               t_code_without_a_fence_is_still_code, t_fenced_block, t_raw_html, t_action_payload,
                t_code_braces, t_stream):
         fn()
     print("-" * 60)

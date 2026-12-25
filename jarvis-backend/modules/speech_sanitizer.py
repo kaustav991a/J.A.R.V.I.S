@@ -19,7 +19,8 @@ What is removed
     blocks                   <style>, <script>, <div>, <svg>, <table>, <head>, <body>...
     action payloads          {"actions": [...]}, anything carrying "action_type"
     code-shaped text         more than MAX_TAGS tags, or more than MAX_CODE_MARKS
-                             braces / semicolons
+                             braces / semicolons with a real sign of code among
+                             them: semicolons alone are a list of files
 
 What is said instead: the prose around it, plus ONE short confirmation. A reply
 that was nothing but code becomes just the confirmation, so the room is never
@@ -50,6 +51,15 @@ _TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?/?>")
 _ACTION_JSON = re.compile(r"\{\s*\"actions\"\s*:|\"action_type\"\s*:", re.IGNORECASE)
 _CODE_MARK = re.compile(r"[{};]|=>|\)\s*:\s*$|^\s*(?:def|class|function|const|let|var|import|from)\s",
                         re.MULTILINE)
+#: What prose with semicolons does not have. WP-4.8 run 222558: asked for the files on
+#: the Desktop he spoke the confirmation instead, as "a.lnk; b.lnk; c.lnk; d.lnk; e.lnk" does.
+_CODE_SIGN = re.compile(
+    r"[{}]|=>|\)\s*:\s*$|^\s*(?:def|class|function|const|let|var|import|from)\s"
+    r"|\w\s*=\s*\S"                                    # x = 1
+    r"|\w\(\s*\)\s*;|\w\.\w+\([^()]*\)\s*;"            # run();  console.log(x);
+    r"|\w\([^()]*[\"'][^()]*\)\s*;"                      # print("x");  not photo(1);
+    r"|(?:^\s*[\w-]+\s*:[^;\n]+;\s*$\n?){2}"             # two lines of CSS
+    r"|\b(?:SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE TABLE|DROP TABLE)\b", re.MULTILINE)
 #: a line that only made sense as the lead-in to the block that was removed
 _LEFTOVER = re.compile(
     r"\b(?:here(?:'s| is| are| you go| you are)|below is)\b[^.!?\n:：]*[:：]\s*(?=```|<[!a-zA-Z])",
@@ -65,6 +75,10 @@ def _code_marks(text: str) -> int:
     return len(_CODE_MARK.findall(text))
 
 
+def _code_shaped(text: str) -> bool:
+    return _code_marks(text) > MAX_CODE_MARKS and bool(_CODE_SIGN.search(text))
+
+
 def looks_like_code(text: str) -> bool:
     """True when `text` is code or markup rather than a sentence."""
     if not text:
@@ -73,7 +87,7 @@ def looks_like_code(text: str) -> bool:
         return True
     if len(_TAG.findall(text)) > MAX_TAGS:
         return True
-    return _code_marks(text) > MAX_CODE_MARKS
+    return _code_shaped(text)
 
 
 def _tidy(text: str) -> str:
@@ -97,7 +111,7 @@ def strip_code(text: str) -> "tuple[str, bool]":
     for pattern in (_LEFTOVER, _FENCE, _FENCE_OPEN, _COMMENT, _DOCTYPE, _HTML_DOC, _BLOCK):
         text = pattern.sub(" ", text)
     removed = text.strip() != original.strip()
-    if len(_TAG.findall(text)) > MAX_TAGS or _code_marks(text) > MAX_CODE_MARKS:
+    if len(_TAG.findall(text)) > MAX_TAGS or _code_shaped(text):
         # still code-shaped after the blocks came out: keep only the lines that
         # read as prose
         kept = [ln for ln in text.splitlines()

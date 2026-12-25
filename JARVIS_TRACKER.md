@@ -4134,6 +4134,29 @@ the working tree was clean.
     wake_kws 44.
   - **UNPROVED LIVE.** Lock the desk, say "hey jarvis" from off camera twice:
     no sound, two `[LOCK] voice refused` lines, the notice on the screen.
+- **fix(speech): a list with semicolons is not code.** From "Smaller" of run
+  222558.
+  - **What was wrong.** Asked for the files on the Desktop, he said "I have
+    generated the code for you, Sir." Four semicolons were enough to call a
+    sentence code. The log does not hold the reply he had, but a list such as
+    "a.lnk; b.lnk; c.lnk; d.lnk; e.lnk" gives exactly that line.
+  - **The fix.** `speech_sanitizer.py` also wants a real sign of code: a brace,
+    `=>`, an assignment, a call that ends in a semicolon, a keyword that starts
+    a line, two lines of CSS or an SQL verb. Fences, markup and action payloads
+    are removed as before.
+  - **Cost.** Bare code of semicolons only, such as `int x; float y;` four
+    times without a fence, is now read aloud.
+  - **Seen on the way.** The suite runner reported 16 new rows in the live log
+    folder, `jarvis-20261226.jsonl`. They came from `test_tts_prepad_overlap.py`
+    and the log line that `2f99d8b` added. `206278e` gives that harness a temp
+    folder, and the file, which held nothing else, is removed.
+  - **Proof.** `test_speech_sanitizer.py`, 61/61, with six lists and eight
+    kinds of bare code. Against HEAD 18 of its checks fail. Full suite after
+    `206278e`: 202/202 harnesses, 8080 checks, 118 s, live log untouched.
+  - **Affected harnesses, all green:** code_writer 39, desk_fixes 93,
+    speech_engine 124, stream_turn 53, tts_prepad_overlap 21.
+  - **UNPROVED LIVE.** Say "list the files in my Desktop folder": he reads out
+    names.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
