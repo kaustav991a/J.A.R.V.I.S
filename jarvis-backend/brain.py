@@ -94,7 +94,9 @@ VOICE RULES — These override everything else:
    forbidden. Speech-to-text mishears constantly here — his name, file names,
    whole clauses — so a guess is not a helpful shortcut, it is you acting on an
    instruction he never gave. If something is missing, ask one short question
-   that names what is missing: which file, which line, which day. Ask him to say
+   that names what is missing: which day, which folder. Never ask him for a file
+   or script name to correct an error from his screen: say what the screen showed,
+   and if that was the error text without the line of code, say so. Ask him to say
    it again only when not one word makes sense, and never ask the same thing
    twice running. Clear words are not unclear input: thanks, a greeting or a
    remark gets a short, natural reply. "The error", "that one", "the corrected
@@ -1452,12 +1454,13 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
             return _look_reply
         # --- SCREEN: "fix this error" reads the screen, never asks him to paste it ---
         # (see fast_path.screen_error_intent: desk run 2026-12-22, desk:536-544.)
-        if _fast_path.screen_error_intent(user_text):
+        _screen = _screen_target(user_text, active_user)
+        if _screen:
             print("[BRAIN] screen intent: forcing `read_screen` (no model asked).", flush=True)
             memory.add_to_working_memory("user", user_text, user=active_user)
             memory.add_to_working_memory("assistant", "[Executed: read_screen. Done.]",
                                          user=active_user)
-            return json.dumps({"actions": [{"action_type": "read_screen", "target": "screen"}]})
+            return json.dumps({"actions": [{"action_type": "read_screen", "target": _screen}]})
 
     # --- LOCKDOWN CONFIGURATION ---
     security_state = "LOCKED. CHALLENGE MODE. REJECT ALL CONVERSATION." if is_locked else "CLEARED. Normal operations."
@@ -2415,14 +2418,11 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
     _fp = fast_path.match(user_text)
     if _fp is not None and _fp.get("ack"):
         # A bare "okay" right after JARVIS asked him something is his answer,
-        # not an acknowledgement: the model hears it.
+        # not an acknowledgement: the model hears it. So is a thanks after an offer.
         try:
-            _last = next((str(m.get("content") or "") for m in reversed(
-                memory.get_working_memory(active_user)) if m.get("role") == "assistant"), "")
+            _fp = fast_path.settle_ack(_fp, memory.get_working_memory(active_user))
         except Exception:  # noqa: BLE001
-            _last = ""
-        if _last.rstrip().endswith("?"):
-            _fp = None
+            pass
     if _fp is not None and not persist:
         yield ("final", "")
         return
@@ -2459,7 +2459,8 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
     # ── 1c. so is "fix this error": the screen is read, the model is not asked ──
     # (fast_path.screen_error_intent; desk run 2026-12-22, desk:536-544.) Not on a
     # locked desk: that turn is process_command's lockdown to answer.
-    if fast_path.screen_error_intent(user_text) and not _security_locked_for(active_user):
+    _screen = _screen_target(user_text, active_user)
+    if _screen and not _security_locked_for(active_user):
         if not persist:
             yield ("final", "")
             return
@@ -2469,7 +2470,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         memory.add_to_working_memory("assistant", "[Executed: read_screen. Done.]",
                                      user=active_user)
         yield ("action", json.dumps({"actions": [{"action_type": "read_screen",
-                                                  "target": "screen"}]}))
+                                                  "target": _screen}]}))
         yield ("final", "")
         return
 
@@ -2691,9 +2692,51 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
 # Strip HTML, collapse whitespace, and hard-cap total characters so the
 # synthesis LLM gets a lean, clean payload instead of a raw API dump.
 # =============================================================================
+def _screen_target(user_text: str, active_user: str) -> str:
+    """What to read on the screen for these words, or "" when they do not ask for it.
+
+    "Show me the corrected line" counts only right after a screen read: one of his last
+    two replies. Then the screen is read again and asked for that line (run 011449)."""
+    from modules import fast_path
+    if fast_path.screen_error_intent(user_text):
+        return "screen"
+    if fast_path.corrected_line_intent(user_text):
+        try:
+            said = [str(m.get("content") or "") for m in memory.get_working_memory(active_user)
+                    if m.get("role") == "assistant"][-2:]
+        except Exception:  # noqa: BLE001 -- no history: the model answers
+            said = []
+        if any(re.match(r"\[Executed:[^\]]*\bread_screen\b", line) for line in said):
+            return fast_path.LINE_TARGET
+    return ""
+
+
+def _no_line_to_correct(original_query: str, raw_data: str, active_user: str) -> str:
+    """The whole answer when he wants the corrected line and none is on the screen. Said
+    here and not by a model, which might guess one, or ask for the script file again."""
+    from modules import fast_path
+    if "[read_screen]:" not in raw_data or not fast_path.no_line_on_screen(raw_data):
+        return ""
+    title = "Madam" if active_user == "MOUSUMI" else "Sir"
+    return (f"The screen shows no line of code that caused the error, {title}, so there is "
+            "nothing I can correct yet. Bring that line up and ask me again.")
+
+
+_SYNTHESIS_LINE_RULE = """
+       CORRECTED LINE: he wants the faulty line of code, corrected. This is the one case where you
+       may say something that is not in the raw data, and only this: the line after "FAULTY LINE:",
+       changed as little as the error requires. Say the corrected line itself, then in a few words
+       what changed. If the raw data has no line of code that caused the error, say plainly that
+       the screen shows the error but not that line. Never make a line up, and never ask for a
+       file or script name."""
+
+
 def _preprocess_raw_data(raw_data: str, max_total: int = 1200) -> str:
-    """Strip HTML tags/entities, collapse whitespace, and cap at max_total chars."""
-    clean = re.sub(r'<[^>]+>', ' ', raw_data)
+    """Strip HTML tags/entities, collapse whitespace, and cap at max_total chars.
+    What stands on his screen is not HTML: "<module>" and "a < b" stay."""
+    clean = raw_data
+    if "[read_screen]:" not in raw_data or "[web_search]:" in raw_data:
+        clean = re.sub(r'<[^>]+>', ' ', raw_data)
     clean = html.unescape(clean)
     clean = re.sub(r'\s+', ' ', clean).strip()
     if len(clean) > max_total:
@@ -2721,8 +2764,11 @@ _SYNTHESIS_TOOL_TAGS = (
 )
 
 
-def _synthesis_delivery_rule_three(raw_data: str) -> str:
+def _synthesis_delivery_rule_three(raw_data: str, original_query: str = "") -> str:
     """Rule #3 for synthesize_info(_gen): prevents calendar/vitals → weather hallucinations."""
+    from modules import fast_path
+    if "[read_screen]:" in raw_data and fast_path.corrected_line_intent(original_query):
+        return _SYNTHESIS_RULE3_STRICT_TOOLS + _SYNTHESIS_LINE_RULE
     if "[web_search]:" in raw_data:
         return _SYNTHESIS_RULE3_STANDARD
     if any(tag in raw_data for tag in _SYNTHESIS_TOOL_TAGS):
@@ -2741,9 +2787,13 @@ def synthesize_info_gen(original_query: str, raw_data: str, active_user: str = "
     Yields one sentence at a time as tokens arrive from the LLM stream.
     The caller should await speaker playback per sentence (see main._stream_synthesize_speak).
     """
+    fixed = _no_line_to_correct(original_query, raw_data, active_user)
+    if fixed:
+        yield from re.split(r"(?<=\.) ", fixed)
+        return
     processed_data = _preprocess_raw_data(raw_data)
     persona_instructions = get_persona_instructions(active_user)
-    rule_three = _synthesis_delivery_rule_three(raw_data)
+    rule_three = _synthesis_delivery_rule_three(raw_data, original_query)
     is_inbox_batch = "[gmail_read_unread]" in raw_data or "[gmail_read]" in raw_data
 
     if is_inbox_batch:
@@ -3052,11 +3102,14 @@ def synthesize_deep_memory_gen(payload: str, active_user: str = "KAUSTAV"):
 # --- FIX: Ensure active_user is passed so he doesn't say "Sir or Madam" ---
 def synthesize_info(original_query: str, raw_data: str, active_user: str = "KAUSTAV") -> str:
     """Pass 2: Converts raw retrieved data into a witty J.A.R.V.I.S. response (non-streaming)."""
+    fixed = _no_line_to_correct(original_query, raw_data, active_user)
+    if fixed:
+        return fixed
     print(f"Synthesizing research for: {original_query}")
     
     processed_data = _preprocess_raw_data(raw_data)
     persona_instructions = get_persona_instructions(active_user)
-    rule_three = _synthesis_delivery_rule_three(raw_data)
+    rule_three = _synthesis_delivery_rule_three(raw_data, original_query)
 
     synthesis_prompt = f"""You are J.A.R.V.I.S.
     You are currently speaking to: {active_user}

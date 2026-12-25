@@ -208,7 +208,9 @@ def look_intent(user_text: str) -> bool:
 # Only DEICTIC wording counts ("this error", "on my screen"): "how do I fix a
 # KeyError in Python" is a coding question and stays with the model.
 # "the error" points at nothing by itself, so "fix the error" counts only as the whole
-# request (_FIX_THE_ERR_RE; said twice in run 170819, and the model got both).
+# request (_FIX_THE_ERR_RE; said twice in run 170819, and the model got both). Run
+# 011449: "I said fix the error" is that request too. Only his own order counts: "he
+# said", "I said don't" and "I said I will" do not.
 _SCREEN_ERR_NOUN = (r"(?:errors?|exceptions?|tracebacks?|stack ?traces?|warnings?|"
                     r"crash(?:es)?|bugs?|error messages?)")
 _SCREEN_ERR_RE = re.compile(
@@ -228,7 +230,8 @@ _SCREEN_ERR_NEGATE_RE = re.compile(
     r"\b(?:don'?t|do not|never|ignore|stop|without|forget)\b")
 _SCREEN_ERR_MAX_CHARS = 100
 _FIX_THE_ERR_RE = re.compile(
-    r"(?:(?:hey|jarvis|yeah|yes|yep|ok|okay|alright|so|now|just|please) ){0,3}"
+    r"(?:(?:hey|jarvis|yeah|yes|yep|ok|okay|alright|so|now|just|please|no) ){0,3}"
+    r"(?:i (?:just )?(?:said|meant)(?: to)? |i (?:told|asked) you to )?(?:please )?"
     r"(?:(?:can|could|will|would) you (?:please )?)?"
     r"(?:fix )?fix the errors?(?: (?:please|now|jarvis|sir))?")
 
@@ -244,6 +247,39 @@ def screen_error_intent(user_text: str) -> bool:
     return bool(_SCREEN_ERR_RE.search(text)) and not _SCREEN_ERR_NEGATE_RE.search(text)
 
 
+# "Show me the corrected line", right after he read the screen (brain.py checks that
+# part). Run 011449: the model answered "Which script file contains the line you wish to
+# correct, Sir?". The screen is read again, and this time it is asked for that line. He
+# said it as "show me the corrected you know line", so fillers are taken out first.
+LINE_TARGET = "faulty line"                           # read_screen's target for this
+_LINE_MARK_RE = re.compile(r"^\W*FAULTY LINE\W+none visible\b", re.I | re.M)
+_SPOKEN_FILLER_RE = re.compile(r"\b(?:you know|i mean|um+|uh+|er|please|jarvis|sir|just)\b")
+_CORRECTED = r"(?:corrected|correct|fixed|right)"
+_LINE_NOUN = r"(?:line|code|version|command|statement)(?: of code)?"
+_CORRECTED_LINE_RE = re.compile(
+    r"(?:(?:ok|okay|yeah|yes|yep|so|and|now|then|well|alright|hey) ){0,3}"
+    r"(?:(?:can|could|will|would) you )?"
+    r"(?:(?:(?:show|give|tell|read|say|write|let) (?:me )?(?:see )?|"
+    r"what(?:'?s| is| was| would be| should be) |i (?:want|need) (?:to see )?)?"
+    r"(?:(?:the|that|a) )?" + _CORRECTED + r"(?: version of (?:the|that))? " + _LINE_NOUN + r"|"
+    r"(?:show|give|tell) me (?:the|that) " + _LINE_NOUN + r" (?:corrected|fixed)|"
+    r"(?:correct|fix) (?:the|that|this) (?:line|code)(?: of code)?|"
+    r"(?:what|how) should (?:the|that|this) (?:line|code)(?: of code)? (?:be|say|look|look like))"
+    r"(?: (?:now|again|then|for me|on (?:the|my) screen))*")
+
+
+def corrected_line_intent(user_text: str) -> bool:
+    """True when the whole utterance asks for the corrected line of code."""
+    text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
+    text = " ".join(_SPOKEN_FILLER_RE.sub(" ", text).split())
+    return bool(text) and bool(_CORRECTED_LINE_RE.fullmatch(text))
+
+
+def no_line_on_screen(raw: str) -> bool:
+    """The screen was asked for the faulty line, and there was none to read."""
+    return bool(_LINE_MARK_RE.search(raw or ""))
+
+
 # A bare acknowledgement asks for nothing, so it is answered here: no model, no
 # action. WP-4.8 run 000541: after a read_screen turn he said "ok", the model
 # saw "[Executed: read_screen. Done.]" as the last thing it had done, and ran
@@ -251,11 +287,14 @@ def screen_error_intent(user_text: str) -> bool:
 # open chrome" and "ok mute the tv" are commands, and never match. Yes/no words
 # are left out on purpose: those answer questions. Run 222558: "yeah, thank you"
 # went to the model three times. A filler may come first now. After "yeah" the word
-# must be a thanks or a verdict: "yeah, okay" is how he accepts an offer.
+# must be a thanks or a verdict: "yeah, okay" is how he accepts an offer. Run 011449:
+# "yeah ok thanks" went to the model as well. Before a thanks, fillers may be chained.
 _ACK_THANKS = (r"(?:got it|thanks(?: (?:a lot|so much))?|thank you(?: (?:so|very) much)?|cool|"
                r"great|perfect|noted|understood|nice)")
 _ACK_WORD = r"(?:ok(?:ay)?|okey|alright|all right|fine|" + _ACK_THANKS + ")"
-_ACK_FILLER = r"(?:(?:oh|ah|um|uh|well|right|so|and) ){0,2}(?:(?:yeah|yep) (?=" + _ACK_THANKS + r"\b))?"
+_ACK_FILLER = (r"(?:(?:oh|ah|um|uh|well|right|so|and) ){0,2}"
+               r"(?:(?:(?:yeah|yep|ok|okay|alright|all right|fine|good|great|oh|well) ){1,4}(?=thank(?:s| you)\b)|"
+               r"(?:yeah|yep) (?=" + _ACK_THANKS + r"\b))?")
 _BARE_ACK_RE = re.compile(
     r"(?:(?:hey )?jarvis )?" + _ACK_FILLER + _ACK_WORD + r"(?: " + _ACK_WORD + r")?(?: (?:jarvis|sir))?")
 ACK_REPLY = "Very good, Sir."
@@ -266,6 +305,40 @@ def bare_ack(user_text: str) -> bool:
     text = re.sub(r"[^\w\s']", " ", (user_text or "").lower())
     text = re.sub(r"\s+", " ", text).strip()
     return bool(text) and bool(_BARE_ACK_RE.fullmatch(text))
+
+
+# After an offer, "yeah, thank you" is a yes, and he must not lose it. After "Which
+# script file is it, Sir?" it is only a thanks. A question that is not known to be one of
+# the second kind counts as an offer.
+_OFFER_RE = re.compile(
+    r"\b(?:shall|should|may|can|could|might) (?:i|we)\b|\bwould you (?:like|prefer|want|care|mind)\b|"
+    r"\b(?:do|did) you (?:want|wish|need|prefer)\b|\b(?:want|need|like|wish) me\b|\bme to\b|"
+    r"\b(?:proceed|confirm|go ahead|are you sure|ready|approve|authori[sz]e|permission)\b")
+_PLAIN_QUESTION_RE = re.compile(
+    r"(?:(?:and|but|so|then|well|sir|madam) )*(?:which|what|who|whom|whose|where|when|why|how|is|are|was|"
+    r"were|do|does|did|has|have|had|will that|anything|something|what's|who's|where's|isn't|aren't|wasn't|"
+    r"didn't|doesn't|don't)\b")
+
+
+def offered(reply: str) -> bool:
+    """True when his last reply asked for a yes ("Shall I send it?")."""
+    for q in re.findall(r"[^.?!\n]*\?", (reply or "").lower().replace("\u2019", "'")):
+        q = " ".join(re.sub(r"[^\w\s']", " ", q).split())
+        if q and (_OFFER_RE.search(q) or not _PLAIN_QUESTION_RE.match(q)):
+            return True
+    return False
+
+
+def settle_ack(fp, messages):
+    """`fp` from match(), or None when his words answer JARVIS' last reply and the model
+    must hear them. An "okay" answers any question, a thanks only an offer."""
+    if not fp or not fp.get("ack"):
+        return fp
+    last = next((str(m.get("content") or "") for m in reversed(messages or [])
+                 if m.get("role") == "assistant"), "")
+    if offered(last) or (last.rstrip().endswith("?") and not fp.get("thanks")):
+        return None
+    return fp
 
 
 def match(user_text: str):
@@ -280,9 +353,10 @@ def match(user_text: str):
         return {"action": {"action_type": "os_control", "target": "lock_screen"},
                 "say": "Locking down, Sir."}
     if bare_ack(user_text):
-        # "ack" lets the voice door hand it to the model after all when the
-        # last reply asked him something ("Shall I open it?" "Okay.").
-        return {"say": ACK_REPLY, "ack": True}
+        # "ack" lets a door hand it to the model after all when the last reply
+        # asked him something ("Shall I open it?" "Okay."): settle_ack.
+        return {"say": ACK_REPLY, "ack": True,
+                "thanks": bool(re.search(r"\bthank(?:s| you)\b", user_text.lower()))}
     norm = _normalise(user_text)
     if not norm or len(norm) > 40:   # trivial commands are short
         return None

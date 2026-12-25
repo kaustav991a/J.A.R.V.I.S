@@ -17,6 +17,10 @@ What must hold:
   * What was on the screen is data. It never locks the desk, never counts as proof that
     an action ran, and never reaches the digest that is kept on disk.
   * "I didn't catch that" is never in the history the model gets.
+  * Run 011449: he then asked "Which script file contains the line you wish to correct,
+    Sir?". Right after a screen read, "the corrected line" reads the screen again and
+    asks it for that line. When only the error text is there he says so. No model is
+    asked for that, so none can guess a line or want a file name.
 
 Real: main.py's voice loop (lifted from the source), brain.process_command, the memory
 module. Not real: the microphone, the screen, the model. No network, no .env, no log row.
@@ -111,15 +115,22 @@ def lifted(name):
     return ns.get(name) or (lambda *a, **k: None)
 
 
-def talk(*words):
-    """His words, one capture each, through the voice loop. -> messages of every model call"""
+def talk(*words, screen=None, did=None, asked=None):
+    """His words, one capture each, through the voice loop. -> messages of every model call.
+    `screen(target)` is what a read finds; `did` gets every action, and `asked` what is
+    handed to the synthesis, which is then the real one over the fake model."""
     seen = []
 
     async def execute(intent, *a):
-        return {"result": SCREEN}
+        if did is not None:
+            did.append((intent.get("action_type"), intent.get("target")))
+        return {"result": screen(intent.get("target")) if screen else SCREEN}
 
     async def say(query, raw, *a, **kw):
-        return ANSWER
+        if asked is None:
+            return ANSWER
+        asked.append((query, raw))
+        return " ".join(brain.synthesize_info_gen(query, raw, "KAUSTAV"))
 
     seed = memory.seed_from_last_digest
     over = dict(
@@ -143,7 +154,7 @@ def talk(*words):
 
 def t_the_next_turn_knows_what_was_on_the_screen():
     with fresh():
-        seen, said = talk("fix the error", "show me the corrected line")
+        seen, said = talk("fix the error", "why did it do that")
         check(len(seen) == 1, f"the read asks no model, the follow-up asks one ({len(seen)} calls, {said})")
         got = " | ".join(str(m["content"]) for m in seen[-1] if m["role"] == "assistant") if seen else ""
         check("total / 0" in got and "ZeroDivisionError on line four" in got,
@@ -152,6 +163,102 @@ def t_the_next_turn_knows_what_was_on_the_screen():
         check(all(set(m) <= {"role", "content"} for m in seen[-1]) if seen else False,
               "a message has a role and content, nothing a provider would refuse")
         check(got.count(STUB) == 1, f"the read is in there once ({got.count(STUB)})")
+
+
+ONLY_THE_ERROR = ("SCREEN CONTENTS:\nFAULTY LINE: none visible\nZeroDivisionError: division by zero. "
+                  "A PowerShell window.\n\nWINDOWS OPEN (operating system, authoritative):\n  - Windows PowerShell")
+WITH_THE_LINE = ("SCREEN CONTENTS:\nFAULTY LINE:     average = total / 0 if a < b > c else <module>\n"
+                 "ZeroDivisionError: division by zero, in <module>.")
+LINE = getattr(brain, "_screen_target", None) and __import__("modules.fast_path", fromlist=["x"]).LINE_TARGET
+
+
+def t_the_corrected_line_reads_the_screen_again():
+    for words in ("show me the corrected line", "show me the corrected you know line",       # N, verbatim
+                  "What's the corrected line?", "can you show me the fixed code please",
+                  "okay, tell me the correct line of code", "fix that line", "what should the line be"):
+        with fresh():
+            did, asked = [], []
+            seen, said = talk("fix the error", words, did=did, asked=asked,
+                              screen=lambda target: ONLY_THE_ERROR if target == LINE else SCREEN)
+            check(did == [("read_screen", "screen"), ("read_screen", LINE)],
+                  f"{words!r}: the screen is read again, for that line ({did})")
+            answer = brain._no_line_to_correct(*asked[-1], "KAUSTAV") if LINE and asked else ""
+            check(len(seen) == 1 and answer in history() and "shows no line of code" in answer,
+                  f"...and he says that it is not there, with no model asked ({len(seen)} calls, {history()[-150:]!r})")
+            check(answer != "" and "?" not in answer and not re.search(r"script|file|path", answer, re.I),
+                  f"...without a question for a file ({answer!r})")
+
+
+def t_only_right_after_a_screen_read():
+    first = ("read_screen", "screen")
+    for before, want in (((), []), (("why is the sky blue",), []),
+                         (("fix the error", "why is the sky blue", "and at night"), [first]),
+                         (("fix the error", "why is the sky blue"), [first, ("read_screen", LINE)])):
+        with fresh():
+            did = []
+            seen, _said = talk(*before, "show me the corrected line", did=did)
+            check(did == want and LINE is not None, f"after {before}: {'read again' if len(want) == 2 else 'the model answers'} ({did})")
+    with fresh(*READ):
+        for words in ("show me the corrected line in the invoice", "don't show me the corrected line",
+                      "show me the weather", "correct the invoice", "the line", "write the code for a website",
+                      "what's the right command to list files"):
+            check(not getattr(brain, "_screen_target", lambda *a: "")(words, "KAUSTAV"),
+                  f"not a request for that line: {words!r}")
+
+
+def t_the_line_that_is_there_is_corrected_by_the_model():
+    with fresh():
+        asked = []
+        seen, _said = talk("fix the error", "show me the corrected line", asked=asked,
+                           screen=lambda target: WITH_THE_LINE if target == LINE else SCREEN)
+        prompt = str(seen[-1][0]["content"]) if len(seen) == 2 else ""
+        check("average = total / 0 if a < b > c else <module>" in prompt,
+              f"the model gets the line as it stands on the screen, '<' and '>' included ({len(seen)} calls)")
+        check("CORRECTED LINE" in prompt and "Never make a line up" in prompt
+              and "never ask for a\n       file or script name" in prompt and 'asked: "show me the corrected line"' in prompt,
+              "...with his question, the rule for it, and no way to a guess")
+        check("CORRECTED LINE" not in str(seen[0]), "a plain screen read does not get that rule")
+    web = brain._preprocess_raw_data("[web_search]: <b>Paris</b> &amp; more")
+    check("<b>" not in web and "Paris" in web, f"a web page still loses its markup ({web!r})")
+
+
+def t_the_screen_is_asked_for_the_line():
+    import action_engine
+    from modules import llm_router, screen_reader
+    prompts = []
+    saved = (llm_router.universal_vision_call, screen_reader._cached_frame_b64,
+             screen_reader._open_window_titles, screen_reader.VLM_PROVIDER)
+    llm_router.universal_vision_call = lambda prompt, img: prompts.append(prompt) or "FAULTY LINE: none visible"
+    screen_reader._cached_frame_b64 = lambda: ("aGk=", None)
+    screen_reader._open_window_titles, screen_reader.VLM_PROVIDER = (lambda: ["Windows PowerShell"]), "auto"
+    read = action_engine.ActionEngine._read_screen
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = [read(None, t) if LINE else read(None) for t in (LINE, "screen", "", "line")]
+    finally:
+        (llm_router.universal_vision_call, screen_reader._cached_frame_b64,
+         screen_reader._open_window_titles, screen_reader.VLM_PROVIDER) = saved
+    check("FAULTY LINE: none visible" in prompts[0] and "character by character" in prompts[0]
+          and "Never work out" in prompts[0], "the vision model is asked for the line, or to say that there is none")
+    check(all("FAULTY LINE" not in p and "Describe the active" in p for p in prompts[1:]),
+          "any other read asks what it always asked")
+    check(all("Windows PowerShell" in p for p in prompts), "both know which windows are open")
+    check(got[0].startswith("SCREEN CONTENTS:\nFAULTY LINE: none visible"), f"the answer comes back whole ({got[0]!r})")
+
+
+def t_none_visible_is_read_from_its_own_line_only():
+    said = getattr(brain, "_no_line_to_correct", lambda *a: "")
+    q = "show me the corrected line"
+    for raw in ("FAULTY LINE: none visible", "**FAULTY LINE:** None visible.", "faulty line: NONE VISIBLE\nmore"):
+        got = said(q, f"[read_screen]: SCREEN CONTENTS:\n{raw}", "KAUSTAV")
+        check(got.count("Sir") == 1 and "?" not in got, f"{raw!r} is an answer of its own ({got!r})")
+    check("Madam" in said(q, f"[read_screen]: {ONLY_THE_ERROR}", "MOUSUMI"), "the title follows the user")
+    for raw in ("FAULTY LINE: x = 1 / 0", "print('FAULTY LINE: none visible')", "no error at all"):
+        check(said(q, f"[read_screen]: SCREEN CONTENTS:\n{raw}", "KAUSTAV") == "", f"{raw!r} goes to the model")
+    check(said(q, "[web_search]: FAULTY LINE: none visible", "KAUSTAV") == "", "only a screen read counts")
+    with model([]):
+        got = brain.synthesize_info(q, f"[read_screen]: {ONLY_THE_ERROR}", "KAUSTAV")
+    check("shows no line of code" in got, f"the one-shot answer says the same ({got!r})")
 
 
 def t_every_door_remembers():
@@ -265,6 +372,8 @@ def t_rule_3b_has_no_line_to_copy():
     low = " ".join(rule.lower().split())
     check("one short question" in low and "missing" in low, "he asks for what is missing")
     check("thanks" in low and "history" in low, "thanks are clear, and 'the corrected line' is looked up")
+    check("which file" not in low and "never ask him for a file or script name" in low
+          and "without the line of code, say so" in low, "an error from his screen is no reason to ask for a file (011449)")
 
 
 if __name__ == "__main__":

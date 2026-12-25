@@ -77,7 +77,10 @@ ACKS = ["ok", "Ok.", "okay", "Okay!", "alright", "all right", "got it", "thanks"
         "got it, thanks", "ok ok", "perfect", "understood sir",
         # run 222558: three times "Yeah, thank you" went to the model
         "yeah thank you", "Yeah, thank you.", "yeah thanks jarvis", "okay thanks", "oh okay",
-        "well, thank you", "yep, got it", "thank you so much", "thanks a lot sir", "ah, perfect"]
+        "well, thank you", "yep, got it", "thank you so much", "thanks a lot sir", "ah, perfect",
+        # run 011449: "yeah ok thanks" went there as well
+        "yeah ok thanks", "Yeah, okay, thank you.", "okay yeah thanks", "oh yeah ok great thanks",
+        "yeah good thanks jarvis", "alright fine thank you"]
 NOT_ACKS = ["ok fix this error", "okay open chrome", "ok mute the tv", "ok mute",
             "yes", "no", "yeah", "sure", "okay what's the weather",
             "thanks, now open chrome", "okay google", "ok lock the screen",
@@ -85,7 +88,9 @@ NOT_ACKS = ["ok fix this error", "okay open chrome", "ok mute the tv", "ok mute"
             # "yeah okay" accepts an offer; "yes thank you" and "no thank you" answer one
             "yeah okay", "yeah fine", "yeah alright", "yes thank you", "no thank you", "oh", "well", "so",
             "yeah thank you, now open chrome", "yeah fix the error", "thank you note for my boss",
-            "yeah thanks what's the time"]
+            "yeah thanks what's the time",
+            "yeah ok", "ok yeah", "yeah no thanks", "yeah sure thanks", "yes ok thanks",
+            "yeah ok thanks now open chrome", "ok thanks for nothing fix the error", "yeah ok fix the error"]
 
 
 # ── the acknowledgement lane ────────────────────────────────────────────────
@@ -220,6 +225,54 @@ def test_yeah_thank_you_asks_nobody():
                   "[Executed: read_screen. Done.] A division by zero, Sir. Shall I show the fix?"):
         rig, evs = _turn("yeah thank you", [{"role": "assistant", "content": asked}])
         check(rig.llm_calls >= 1, f"after a question the model hears it ({asked!r}, {rig.llm_calls} calls)")
+
+
+ASKED = ["Which script file contains the line you wish to correct, Sir?",      # N:953, verbatim
+         "Which error are you encountering, Sir, and which file or code segment is involved?",
+         "Noted. What is it called, Sir?", "Is that the one, Sir?", "Will that be all, Sir?",
+         "And which line, Sir?"]
+OFFERS = ["Shall I send it?", "It is ready, Sir. Shall I send it to her now?", "Should I open it, Sir?",
+          "Would you like me to read the rest, Sir?", "Do you want the details, Sir?", "May I close it, Sir?",
+          "Which file shall I open, Sir?", "Is it all right for me to restart it, Sir?", "Proceed, Sir?",
+          "Send it to the printer, Sir?", "Shall I delete it, Sir? It cannot be undone.",
+          "You\u2019d like me to call, Sir?", "Are you sure, Sir?"]
+
+
+def test_thanks_passes_a_question_but_never_an_offer():
+    for said in ("yeah thank you", "Yeah, ok, thanks.", "thank you"):
+        for asked in ASKED:
+            rig, evs = _turn(said, [{"role": "assistant", "content": asked}])
+            check(evs == [("sentence", fast_path.ACK_REPLY), ("final", fast_path.ACK_REPLY)]
+                  and rig.llm_calls + rig.classify_calls == 0,
+                  f"{said!r} after {asked!r}: one short line, no model ({rig.llm_calls} calls)")
+        for asked in OFFERS:
+            rig, evs = _turn(said, [{"role": "assistant", "content": asked}])
+            check(rig.llm_calls >= 1 and ("sentence", fast_path.ACK_REPLY) not in evs,
+                  f"{said!r} after {asked!r} is a yes: the model hears it ({rig.llm_calls} calls)")
+    for asked in ASKED + OFFERS:
+        rig, evs = _turn("ok", [{"role": "assistant", "content": asked}])
+        check(rig.llm_calls >= 1, f"a bare 'ok' after {asked!r} goes to the model")
+    rig, evs = _turn("yeah ok thanks", [{"role": "assistant", "content": "Shall I send it?"},
+                                        {"role": "user", "content": "yes"},
+                                        {"role": "assistant", "content": "Sent, Sir."}])
+    check(rig.llm_calls == 0, "an offer that was answered already does not count")
+
+
+def test_the_typed_and_the_phone_door_ask_too():
+    src = (HERE / "main.py").read_text(encoding="utf-8")
+    check(src.count("fast_path.match(command_text)") == 2
+          and src.count("_fp = fast_path.settle_ack(_fp, memory.get_working_memory(") == 2,
+          "both doors of main.py check for an offer before they acknowledge")
+    settle = getattr(fast_path, "settle_ack", None)
+    if settle is None:
+        check(False, "fast_path.settle_ack exists")
+        return
+    mute = fast_path.match("ok mute")
+    offer = [{"role": "assistant", "content": "Shall I send it?"}]
+    check(settle(mute, offer) is mute and settle(None, offer) is None, "a command is never held back by it")
+    check(settle(fast_path.match("yeah ok thanks"), offer) is None
+          and settle(fast_path.match("yeah ok thanks"), [])["say"] == fast_path.ACK_REPLY
+          and settle(fast_path.match("ok"), None)["ack"], "an offer holds the thanks back, no history does not")
 
 
 def test_okay_answering_a_question_goes_to_the_model():

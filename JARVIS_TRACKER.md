@@ -4308,6 +4308,59 @@ the working tree was clean.
     turn_latency_stages 45, voice_session 69, wake_kws 44, wake_tail_anchor 34.
   - **UNPROVED LIVE.** Let him read something long, stay silent: he finishes.
     Then "Jarvis, stop" over him three times: `voice stop` with its `left_db`.
+- **fix(brain): "I said fix the error", the corrected line, "yeah ok thanks".**
+  Blocker 1 of run 011449. Kaustav's answer after the run: PowerShell showed
+  only the error text, no line of code.
+  - **What was wrong.**
+    - "I said fix the error" (`N:848`) is not "fix the error" to the fast lane.
+      The model got it and asked which error he meant.
+    - "Show me the corrected you know line" got "Which script file contains the
+      line you wish to correct, Sir?" (`N:953`). The error was in the history.
+      Rule 3b told him to ask "which file" when something is missing.
+    - "Yeah thank you" then counted as an answer to that question, and he asked
+      for the file again. "Yeah ok thanks" was no acknowledgement at all.
+  - **The fix.**
+    - "I said", "I meant", "I told you to" and "I asked you to" may come before
+      "fix the error". "He said", "I said don't" and "I said I will" may not.
+    - The corrected line, asked for within two replies of a screen read, reads
+      the screen again and asks it for that line of code. "You know" and the
+      like are taken out of his words first.
+    - No such line there: he says so in a fixed sentence and asks for it to be
+      brought up. No model answers, so none can guess a line or want a file.
+    - A line that is there goes to the model with a rule of its own: change as
+      little as the error needs, never make a line up. `<module>` and `a < b`
+      are no longer taken for HTML in what was read from a screen.
+    - Rule 3b no longer names a file, and says what to do with a bare error.
+    - Fillers may be chained before a thanks. A thanks passes a question
+      ("Which file is it?") and never an offer ("Shall I send it?"). A question
+      he does not recognise counts as an offer. A bare "ok" waits as before.
+    - The typed and the phone door ask the same now. They had no such check, and
+      the wider wording would have swallowed a yes there.
+  - **Limit.** Whether a line of code is legible is the vision model's answer.
+    No live model was asked.
+  - **Proof.** `test_screen_answer_memory.py` 83/83, 49/83 on the code before;
+    `test_fast_path_ack.py` 170/170, 139/169; `test_screen_error_intent.py`
+    112/112, 107/112. Full suite: 204/204 harnesses, 8350 checks, 138 s, live
+    logs byte-identical.
+  - **Affected harnesses, all green:** absence_lock 108, agent_files 39,
+    agent_schema 27, agent_tools 50, agent_wave1 20, agent_wave3 22,
+    agent_wave6 24, android_tv_agent 6, boot_preflight 109,
+    briefing_sources 44, briefing_truthfulness 48, calendar_target_threads 19,
+    claims_guard 103, controllers 50, desk_fixes 93, dry_engine 50,
+    face_gate 21, fact_governance 33, failure_detection 17, fast_path_ack 170,
+    folder_listing 49, gate_row_43 29, intent_fallback 22, latency_paths 60,
+    live_gate_session2 168, live_gate_session4 100, memory_source 26,
+    model_ids 8, partner_contact 47, partner_log_privacy 3,
+    partner_messaging 36, partner_send_gate 26, perception_proc 91,
+    protected_paths 70, ram_budget 49, review_batch1 31,
+    review_batch1_medium 114, review_batch2_medium 83, review_batch3 20,
+    review_batch4 29, schedule_claims 67, screen_context 59,
+    screen_error_intent 112, shell_safety 90, single_source 27,
+    soft_lock_exit 31, speculative 63, stream_turn 53,
+    turn_context_parallel 24, turn_latency_stages 45, url_precondition 70,
+    user_memory_isolation 21, voice_lock 57.
+  - **UNPROVED LIVE.** With an error in PowerShell: "I said fix the error", then
+    "show me the corrected line", then "yeah ok thanks".
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

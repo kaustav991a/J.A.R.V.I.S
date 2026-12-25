@@ -101,6 +101,13 @@ WHOLE = [
     "can you fix the error please",
     "fix the errors",
     "yeah fix fix the error",
+    # run 011449 (N:848), verbatim: the model asked "Which error are you encountering?"
+    "I said fix the error",
+    "I told you to fix the error",
+    "No, I said fix the error.",
+    "Jarvis, I said to fix the error",
+    "I asked you to please fix the error",
+    "yes please fix the error",
 ]
 NOT_WHOLE = [
     "how do I fix the error in my recipe",
@@ -114,6 +121,14 @@ NOT_WHOLE = [
     "don't fix the error",
     "yeah I will fix the error tomorrow",
     "fix the error rate",
+    "I said don't fix the error",
+    "I said I will fix the error",
+    "I said fix the error in the invoice",
+    "he said fix the error",
+    "she told me to fix the error",
+    "I told him to fix the error",
+    "I told you I fixed the error",
+    "I said the error",
     "the error",
     "fix the tap",
 ]

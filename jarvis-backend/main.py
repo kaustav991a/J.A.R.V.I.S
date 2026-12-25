@@ -2655,6 +2655,8 @@ async def run_remote_command(command_text: str, channel) -> None:
 
     # ── Deterministic fast-lane (Roadmap §3.4) — skip the LLM entirely ───────
     _fp = fast_path.match(command_text)
+    if _fp is not None and _fp.get("ack"):           # "ok thanks" may answer an offer
+        _fp = fast_path.settle_ack(_fp, memory.get_working_memory(user))
     if _fp is not None:
         fp_action = _fp.get("action")
         if fp_action:
@@ -3362,6 +3364,8 @@ async def backdoor_command(req: BackdoorRequest):
 
         # ── Deterministic fast-lane (Roadmap §3.4) — skip the LLM entirely ───
         _fp = fast_path.match(command_text)
+        if _fp is not None and _fp.get("ack"):       # "ok thanks" may answer an offer
+            _fp = fast_path.settle_ack(_fp, memory.get_working_memory(active_user))
         if _fp is not None:
             if _fp.get("action"):
                 async with COMMAND_LOCK:

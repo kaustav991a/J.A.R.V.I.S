@@ -906,7 +906,7 @@ class ActionEngine:
             print(f"[ACTION ENGINE] HumanGUIAgent result: {result[:120]}")
             return result
         elif action == "read_screen":
-            return await asyncio.to_thread(self._read_screen)
+            return await asyncio.to_thread(self._read_screen, target)
         elif action == "look":
             return await asyncio.to_thread(self._look, target)
         # --- Phase 7: Health Data ---
@@ -3400,11 +3400,13 @@ class ActionEngine:
         except Exception as e:
             return f"Error: {e}"
 
-    def _read_screen(self) -> str:
+    def _read_screen(self, target: str = "") -> str:
         print("[ACTION ENGINE] Executing Screen Reader OCR...")
+        from modules.fast_path import LINE_TARGET
         from modules.screen_reader import read_active_screen
 
-        text = read_active_screen()
+        # "show me the corrected line": ask the screen for that line of code
+        text = read_active_screen(faulty_line=True) if target == LINE_TARGET else read_active_screen()
         # The result goes back to the LLM as research data
         return f"SCREEN CONTENTS:\n{text}"
 

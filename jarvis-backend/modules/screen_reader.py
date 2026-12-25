@@ -15,6 +15,20 @@ _SCREEN_PROMPT = (
     "important elements."
 )
 
+#: For "show me the corrected line" (fast_path.corrected_line_intent). The two forms are
+#: read back by fast_path.no_line_on_screen, so that no model has to guess a line.
+_LINE_PROMPT = (
+    "Look at this screenshot of my computer screen. There is an error on it, and I "
+    "want the line of source code that caused it. Begin your answer with exactly one "
+    "line, in one of these two forms:\n"
+    "FAULTY LINE: <that line of code, copied character by character>\n"
+    "FAULTY LINE: none visible\n"
+    "Use the first form only when the source code itself is legible in the image, in an "
+    "editor or quoted in a traceback. An error message, a file name or a line number is "
+    "not a line of code. Never work out what the line might have been. Then copy the "
+    "error text, and say in one sentence what else on the screen matters for it."
+)
+
 # ── F-61: the operating system already knows what is open ─────────────────────
 # Live-gate session 4, row 12.1. With ollama finally up, the desk said:
 #
@@ -212,8 +226,9 @@ def _cached_frame_b64():
     return None, None
 
 
-def read_active_screen() -> str:
-    """Captures the primary monitor and extracts context using a Vision-Language Model (VLM)."""
+def read_active_screen(faulty_line: bool = False) -> str:
+    """Captures the primary monitor and extracts context using a Vision-Language Model (VLM).
+    `faulty_line`: ask for the line of code behind the error on it, not for a description."""
     try:
         cached_b64, refusal = _cached_frame_b64()
         if refusal:
@@ -237,7 +252,7 @@ def read_active_screen() -> str:
 
         # F-61: hand the model the window list rather than letting it invent one.
         titles = _open_window_titles()
-        prompt = _SCREEN_PROMPT
+        prompt = _LINE_PROMPT if faulty_line else _SCREEN_PROMPT
         if titles:
             prompt += _GROUND_TRUTH_RULE.format(
                 windows="\n".join(f"  - {t}" for t in titles))
