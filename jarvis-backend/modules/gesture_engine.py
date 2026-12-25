@@ -28,7 +28,9 @@ Vocabulary (G3 natural-grab rework + G5.1 ergonomics — vocab DECIDED with Kaus
     closed fist               GRAB: mouse down while closed, move to drag,
                               open the hand to drop (click and grab are
                               separate gestures on purpose)
-    index+middle vertical     SCROLL (hand up = scroll up)
+    index+middle              SCROLL like a joystick: where the pose lands is
+                              neutral, and holding the hand above (below) it
+                              keeps scrolling up (down), faster the further away
     back of open hand         CLUTCH (brief) — freeze the cursor and reposition
                               the hand with no jump on re-engage ("lift the mouse").
                               Held 1.5 s it becomes STOP control (disengage).
@@ -200,8 +202,15 @@ class GestureConfig:
     # "palm faces camera" for a RIGHT hand in the (possibly mirrored) frame.
     # Calibratable because frame mirroring flips it.
     palm_sign: int = 1
-    # scroll: vertical index-tip velocity -> wheel ticks (hand up = scroll up).
-    scroll_gain: float = 40.0
+    # scroll: a joystick around the height where the two-finger pose landed. Up to
+    # scroll_deadzone away (frame heights) nothing scrolls; past it the wheel turns
+    # at scroll_rate ticks/s per frame height, at most scroll_max_rate. Run 004205:
+    # scroll used to follow finger travel, so it stopped when the hand ran out of
+    # frame. A pose that comes back within scroll_neutral_s keeps its neutral.
+    scroll_rate: float = 100.0
+    scroll_deadzone: float = 0.03
+    scroll_max_rate: float = 15.0
+    scroll_neutral_s: float = 0.5
     # tracking loss: release a drag quickly (dropped frames must not leave the
     # mouse button stuck down), disengage after a longer gap.
     lost_drag_grace_s: float = 0.2
@@ -249,6 +258,16 @@ class GestureConfig:
     # as the start of a grab rather than letting it mature into a right-click.
     # Only an IN-PROGRESS pinch is ever reclassified, so a completed tap is safe.
     grab_transit_s: float = 0.4
+    # Run 004205: a fist-shaped hand is a GRAB only once the thumb-index gap has
+    # settled (moved less than grab_settle_move hand sizes for this long). A tap
+    # with the other fingers curled passes through the same shape, but keeps moving.
+    # The near value applies while the thumb is within pinch_up of the index.
+    grab_settle_s: float = 0.1
+    grab_settle_near_s: float = 0.2
+    grab_settle_move: float = 0.08
+    # ...and with the other fingers curled, a tap whose tips come this close and
+    # open again is a click, though they never met inside pinch_down.
+    curled_tap_down: float = 0.40
     # ---- G5.5 precision: fine-target damping when the hand is nearly still --- #
     # A SECOND-STAGE gain applied to BOTH mapping modes (absolute has no accel
     # curve, so this is its only precision lever). Below precision_v_lo palm
@@ -315,7 +334,10 @@ class GestureConfig:
                                ("JARVIS_PINCH_UP", "pinch_up"),
                                ("JARVIS_DWELL_RIGHT_CLICK_S", "dwell_right_click_s"),
                                ("JARVIS_GRAB_AFTER_PINCH_S", "grab_after_pinch_s"),
-                               ("JARVIS_GRAB_TRANSIT_S", "grab_transit_s")):
+                               ("JARVIS_GRAB_TRANSIT_S", "grab_transit_s"),
+                               ("JARVIS_CURLED_TAP_DOWN", "curled_tap_down"),
+                               ("JARVIS_SCROLL_RATE", "scroll_rate"),
+                               ("JARVIS_SCROLL_DEADZONE", "scroll_deadzone")):
             v = os.getenv(env_name)
             if v is not None:
                 try:
@@ -423,8 +445,15 @@ class GestureEngine:
         self._last_emit: tuple[float, float] | None = None   # absolute mode last target
         self._rel_prev: tuple[float, float] | None = None    # relative: prev smoothed centroid
         self._rel_prev_t: float | None = None
-        self._scroll_y: float | None = None
+        self._scroll_y0: float | None = None         # neutral height of the scroll joystick
+        self._scroll_t: float | None = None
         self._scroll_acc = 0.0
+        self._fist_ref: float | None = None          # thumb-index gap the settle timer runs on
+        self._fist_ref_t = 0.0
+        self._closing = False                        # the pinch now down may be a closing fist
+        self._near_armed = False                     # curled near-tap: seen open since the last grab
+        self._near_n = self._near_open_n = 0
+        self._near_t = 0.0
         self._last_seen_t: float | None = None
         # WP-3.3 command-gesture state
         self.hand_xy: tuple[float, float] | None = None   # filtered palm centroid (HUD reticle)
@@ -495,17 +524,20 @@ class GestureEngine:
             return intents
         self.clutch = False
 
-        self._update_pinches(pose, d_left, centroid, t, intents)
+        settled = self._fist_settled(raw, d_left, t)
+        self._update_pinches(pose, d_left, centroid, t, intents, settled)
+        self._update_curled_tap(ext, d_left, centroid, t, intents, settled)
         # GRAB starts on a committed fist — but never while a pinch is active, and
         # not in the brief cooldown right after a pinch release (G6.2: a curled
         # click reopens through the fist-shaped zone; that must not become a drag).
         grab_cool = (self._pinch_up_t is not None
                      and t - self._pinch_up_t <= self.cfg.grab_after_pinch_s)
-        if pose == "fist" and not self._dragging and not self._left.down \
-                and not grab_cool:
+        if pose == "fist" and settled and not self._dragging \
+                and not self._left.down and not grab_cool:
             self._dragging = True
+            self._near_reset()
             intents.append(("drag_start",))
-        scrolling = self._update_scroll(pose, lm, intents)
+        scrolling = self._update_scroll(pose, lm, t, intents)
 
         # The cursor is driven by the palm-knuckle centroid, and ONLY while
         # the open palm shows (raw classify must agree — the instant the
@@ -600,6 +632,8 @@ class GestureEngine:
         self._pose_tracker.reset()
         self.pose = "none"
         self.clutch = False
+        self._fist_ref = None
+        self._near_reset()
         self._reset_rel()
         if not self.engaged or self._last_seen_t is None:
             return intents
@@ -859,8 +893,11 @@ class GestureEngine:
         self._pinch_up_t = None
         self._last_emit = None
         self._reset_rel()
-        self._scroll_y = None
+        self._scroll_y0 = self._scroll_t = None
         self._scroll_acc = 0.0
+        self._fist_ref = None
+        self._closing = False
+        self._near_reset()
         self._start_t = None
         self._stop_t = None
         self.start_progress = 0.0
@@ -868,7 +905,49 @@ class GestureEngine:
 
     # ---- clicks / grab / scroll / move ------------------------------- #
 
-    def _update_pinches(self, pose, d_left, centroid, t, intents) -> None:
+    def _fist_settled(self, raw: str, d_left: float, t: float) -> bool:
+        """True once a fist-shaped hand has kept its thumb-index gap still."""
+        if raw != "fist":
+            self._fist_ref = None
+            return False
+        if self._fist_ref is None or abs(d_left - self._fist_ref) > self.cfg.grab_settle_move:
+            self._fist_ref, self._fist_ref_t = d_left, t
+        near = d_left <= self.cfg.pinch_up
+        need = self.cfg.grab_settle_near_s if near else self.cfg.grab_settle_s
+        return t - self._fist_ref_t >= need
+
+    def _near_reset(self) -> None:
+        self._near_armed = False
+        self._near_n = self._near_open_n = 0
+
+    def _update_curled_tap(self, ext, d_left, centroid, t, intents, settled) -> None:
+        """A tap with the other fingers curled whose tips never met inside pinch_down.
+
+        It must start and end open (past pinch_up) and come within curled_tap_down.
+        A gap that settles there is a grab, and one that closes further is an
+        ordinary pinch, so both end the attempt."""
+        cfg = self.cfg
+        if self._dragging or self._left.down or settled:
+            self._near_reset()
+        elif d_left > cfg.pinch_up:
+            if self._near_n < cfg.debounce_frames:
+                self._near_armed, self._near_n, self._near_open_n = True, 0, 0
+                return
+            self._near_open_n += 1
+            if self._near_open_n >= cfg.debounce_frames:
+                self._near_reset()
+                self._pinch_up_t = t
+                self.last_pinch_held_s = t - self._near_t
+                self._tap(centroid, t, intents)
+        elif self._near_armed:
+            self._near_open_n = 0
+            curled = int(ext["index"]) + int(ext["middle"]) + int(ext["ring"]) <= 1
+            if curled and d_left <= cfg.curled_tap_down:
+                if not self._near_n:
+                    self._near_t = t
+                self._near_n += 1
+
+    def _update_pinches(self, pose, d_left, centroid, t, intents, settled) -> None:
         """The left pinch (thumb+index) does BOTH clicks, split by DWELL (G5.1):
 
         - a QUICK pinch (down then up under dwell_right_click_s) = LEFT CLICK,
@@ -909,15 +988,25 @@ class GestureEngine:
         # the thumb clear instead (d_left ~1.7, well above pinch_up), so its pinch
         # is already releasing on its own; leave it alone and let it fire its click,
         # with grab_after_pinch_s stopping the reopen from bleeding into a drag.
-        if (pose == "fist" and self._left.down and self._pinch_down_t is not None
-                and d_left <= self.cfg.pinch_up
+        #
+        # Run 004205: that tap was measured flicking open. One that reopens SLOWLY
+        # spends a few frames under pinch_up in the same fist shape, and became a
+        # drag. A closing fist parks and a tap keeps opening, so the pinch is only
+        # cancelled once the gap has settled (_fist_settled).
+        if pose != "fist" or not self._left.down:
+            self._closing = False
+        elif (self._pinch_down_t is not None
                 and t - self._pinch_down_t <= self.cfg.grab_transit_s):
+            self._closing = True
+        if self._closing and settled and d_left <= self.cfg.pinch_up:
             self._left.reset()
             self._pinch_down_t = None
+            self._closing = False
             return
 
-        in_fist = pose == "fist" and not self._left.down
-        ev = self._left.update(d_left if not in_fist else 2.0, t)
+        # A grab in progress never pinches. A fist SHAPE without one still may:
+        # the other fingers often curl before the thumb lands.
+        ev = self._left.update(2.0 if self._dragging else d_left, t)
         if ev == "down":
             self._pinch_down_t = t
             return
@@ -934,7 +1023,10 @@ class GestureEngine:
             intents.append(("right_click",))
             self._last_click_t = -1e9   # a dwell is not a left tap
             return
+        self._tap(centroid, t, intents)
 
+    def _tap(self, centroid, t, intents) -> None:
+        """One finished left tap: a click, or the second half of a double click."""
         same_spot = (self._last_click_pos is None
                      or _dist(centroid, self._last_click_pos) <= self.cfg.double_max_move)
         if t - self._last_click_t <= self.cfg.double_window_s and same_spot:
@@ -945,20 +1037,26 @@ class GestureEngine:
             self._last_click_pos = centroid
             intents.append(("click",))
 
-    def _update_scroll(self, pose: str, lm, intents) -> bool:
+    def _update_scroll(self, pose: str, lm, t: float, intents) -> bool:
         if pose != "two_finger" or self._dragging or self._left.down:
-            self._scroll_y = None
-            self._scroll_acc = 0.0
             return False
         y = lm[INDEX_TIP][1]
-        if self._scroll_y is not None:
-            # hand up (y shrinks) -> positive ticks -> scroll up
-            self._scroll_acc += (self._scroll_y - y) * self.cfg.scroll_gain
-            ticks = int(self._scroll_acc)
-            if ticks:
-                self._scroll_acc -= ticks
-                intents.append(("scroll", ticks))
-        self._scroll_y = y
+        last, self._scroll_t = self._scroll_t, t
+        if self._scroll_y0 is None or last is None or t - last > self.cfg.scroll_neutral_s:
+            self._scroll_y0, self._scroll_acc = y, 0.0
+            return True
+        off = self._scroll_y0 - y          # hand up (y shrinks) -> positive -> scroll up
+        push = abs(off) - self.cfg.scroll_deadzone
+        if push <= 0.0:
+            self._scroll_acc = 0.0
+            return True
+        rate = min(push * self.cfg.scroll_rate, self.cfg.scroll_max_rate)
+        # a gap in the pose or the tracking must not come out as a burst
+        self._scroll_acc += math.copysign(rate, off) * min(t - last, 0.1)
+        ticks = int(self._scroll_acc)
+        if ticks:
+            self._scroll_acc -= ticks
+            intents.append(("scroll", ticks))
         return True
 
     def _update_move(self, driver, t, intents) -> None:

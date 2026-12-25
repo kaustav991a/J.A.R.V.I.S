@@ -3353,6 +3353,59 @@ the working tree was clean.
     `[LLM]` line must say `(first word)`. Compare `main_llm_ttft_ms` and
     `first_token_ms` with this run's 570 ms and 3618 ms. Then ask for the files
     on the Desktop: it must still list them.
+- **fix(gesture): click logging, curled-tap click fix, HUD escape, and
+  rate-based two-finger scroll.** Pre-reset sprint batch 2, item f, from the
+  004205 run (defect 5).
+  - **What was wrong.** Left click and scroll failed in Step 7, and the log had
+    no click line to say why. Offline, a tap with the other fingers curled
+    became a drag when the hand reopened slowly. One whose tips stayed just
+    over 0.30 of the hand size apart did nothing useful. Scroll stopped when
+    the hand ran out of frame. With the HUD window in front, no gesture reached
+    Windows.
+  - **The fix.**
+    - Every click, right click, double click, grab and drop is logged with its
+      target: `[GESTURE] click target=windows (hud in front) held=0.23s`.
+    - A fist shape is a grab only once the gap between thumb and index has
+      settled for 0.1 s, or 0.2 s with the thumb near the index. A tap keeps
+      moving, so it stays a click.
+    - With the other fingers curled, a tap that comes within 0.40 and opens
+      again is a click (`JARVIS_CURLED_TAP_DOWN`). With them open, 0.30 still
+      applies.
+    - Scroll is a joystick. Neutral is where the two-finger pose lands. Holding
+      the hand more than 3% of the frame above or below it keeps scrolling,
+      faster further out, up to 15 ticks a second (`JARVIS_SCROLL_RATE`,
+      `JARVIS_SCROLL_DEADZONE`).
+    - With the HUD window in front, the hand drives the real Windows cursor.
+      The taskbar, the title bar and every HUD button take a real click.
+      `JARVIS_GESTURE_TARGET=hud` still keeps Windows out.
+  - **Cost.** A grab starts 0.1 to 0.2 s later. A fist whose thumb brushes past
+    the index on its way in can click once before it grabs. The HUD reticle no
+    longer shows while the HUD is in front, because the Windows cursor is the
+    pointer there. The old `scroll_gain` in his calibration file is ignored.
+  - **Known limit.** A hand that is still rising when the two-finger pose lands
+    sets its neutral too low and scrolls up. An open palm for half a second
+    clears the neutral.
+  - **Not proved.** Which of these causes hit Kaustav. The new lines will say.
+  - **Proof.** `test_gesture_tap_scroll.py`, 51/51. Against HEAD it scores
+    16/51. `test_two_finger_scroll_up` now also holds the hand still, because
+    it pinned the old finger-travel scroll.
+  - **Affected harnesses, all green:** absence_gate 80, ambient_camera 15,
+    barge_in 93, calibrate_gesture 14, camera_owner 68, contracts 68,
+    cursor_overlay 61, enroll_face 40, event_bus 72, face_gate 21,
+    face_unmirrored 28, frame_bus 30, gesture_arbiter 28,
+    gesture_calibration 48, gesture_camera 61, gesture_click 12,
+    gesture_dropout 23, gesture_engine 91, gesture_hold_gap 21,
+    gesture_mirror 22, gesture_os_pointer 43, gesture_owner_hold 20,
+    gesture_reticle 10, gesture_roi 29, hud_source_states 67,
+    live_gate_session4 100, lockdown_exits 84, log_encoding 11,
+    memory_entry 32, perception_proc 91, presence_grace 18, presence_probe 25,
+    proactive_return 29, review_batch5 72, screen_context 59, self_cut 50,
+    shm_frame 35, single_source 27, soft_lock_exit 31, speech_engine 124,
+    store_retirement 15, vision_lazy 6, voice_session 69, ws_hub 52.
+  - **UNPROVED LIVE.** With the HUD in front, tap a taskbar icon with the other
+    fingers curled: the log must show one `click target=windows`, and no
+    `grab`. Then hold two fingers a little above where they started for 5 s: the
+    page must keep scrolling, and stop when the hand comes back.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

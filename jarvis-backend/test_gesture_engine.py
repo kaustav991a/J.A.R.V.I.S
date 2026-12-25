@@ -575,7 +575,9 @@ def test_two_finger_scroll_up():
     for i in range(10):  # hand moves up -> positive ticks, no cursor moves
         out += sim.feed(make_hand(ext=("index", "middle"),
                                   shift=(0.0, -0.012 * i)))
-    ticks = [i[1] for i in out if i[0] == "scroll"]
+    # held there: the joystick keeps turning (run 004205; it used to need travel)
+    out += sim.feed(make_hand(ext=("index", "middle"), shift=(0.0, -0.108)), 20)
+    ticks =[i[1] for i in out if i[0] == "scroll"]
     assert sum(ticks) >= 3
     assert all(t > 0 for t in ticks)
     assert [i for i in out if i[0] == "move"] == []

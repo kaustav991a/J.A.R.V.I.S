@@ -611,11 +611,29 @@ class GestureDaemon:
 
     # ---- WP-3.3: HUD target, intents and cursor (publish only) ------------ #
 
+    @staticmethod
+    def _hud_only() -> bool:
+        """JARVIS_GESTURE_TARGET=hud: the hand drives the HUD reticle, never Windows."""
+        from modules.config import get_settings
+        return str(get_settings().jarvis_gesture_target).lower() == "hud"
+
+    def _log_clicks(self, engine, intents, target: str, hud_only: bool) -> None:
+        """One line per click, grab and drop, with who received it. Run 004205 had
+        no click line, so a lost tap could not be told from one that became a drag."""
+        where = "hud" if hud_only else "windows"
+        front = " (hud in front)" if target == "hud" and not hud_only else ""
+        for it in intents:
+            label = _ACTION_LABEL.get(it[0])
+            if label is None:
+                continue
+            held = (f" held={engine.last_pinch_held_s:.2f}s"
+                    if it[0].endswith("click") else "")
+            print(f"[GESTURE] {label} target={where}{front}{held}", flush=True)
+
     def _target(self, now: float | None = None) -> str:
         """"hud" when the settings flag says so, or the foreground window is the
         HUD (needs a running ScreenContextDaemon; otherwise settings only)."""
-        from modules.config import get_settings
-        if str(get_settings().jarvis_gesture_target).lower() == "hud":
+        if self._hud_only():
             return "hud"
         now = time.monotonic() if now is None else now
         if now - self._target_cache[0] < 0.5:
@@ -724,15 +742,22 @@ class GestureDaemon:
                     "type": "gesture_state", **gesture_state,
                     "state": "denied", "denied": True})
         target = self._target()
+        # Run 004205: with the HUD window in front nothing reached Windows, so the
+        # hand could neither press the taskbar nor leave the HUD. Now it drives the
+        # Windows cursor there too. HUD buttons get that real click, so the reticle
+        # stays away: it would be a second pointer, and a second click.
+        hud_only = self._hud_only()
         if owner_ok:
-            if target == "hud":
+            if hud_only:
                 # the HUD clicks once per engine click (see _publish_cursor); on
                 # the OS target the pointer below does, so it is never both
                 self._click_seq += sum(1 for it in intents if it[0] == "click")
             self._publish_intents(intents, target,
                                   steering=bool(engine.engaged or self.practice_mode))
-            self._publish_cursor(engine, handedness, now)
-        if target != "hud":
+            if hud_only or target != "hud" or self.practice_mode:
+                self._publish_cursor(engine, handedness, now)
+            self._log_clicks(engine, intents, target, hud_only)
+        if not hud_only:
             pointer.execute(intents)
         return intents, denied
 

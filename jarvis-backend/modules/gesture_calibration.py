@@ -57,7 +57,10 @@ SCHEMA = {
     "dwell_right_click_s": float,
     "grab_after_pinch_s": float,
     "grab_transit_s": float,
-    "scroll_gain": float,
+    "curled_tap_down": float,
+    # joystick scroll. The old "scroll_gain" (finger travel) is dropped on load.
+    "scroll_rate": float,
+    "scroll_deadzone": float,
     "start_hold_s": float,
     "stop_hold_s": float,
     "palm_sign": int,
