@@ -291,8 +291,8 @@ class AmbientVisionDaemon(SensorDaemon):
             return got[0]
         from modules import camera_owner
 
-        if camera_owner.external_owner():
-            return None             # the perception process owns it; its frames come via the bus
+        if camera_owner.holder() is not None:
+            return None             # someone has it open; their frames come via the bus
         import cv2
 
         # One opener at a time (review 2026-12-19): this momentary capture used to
@@ -305,6 +305,8 @@ class AmbientVisionDaemon(SensorDaemon):
             got = frame_bus.latest()            # someone published while we waited
             if got is not None:
                 return got[0]
+            if camera_owner.holder() is not None:       # ...or opened it
+                return None
             cap = cv2.VideoCapture(self.camera_url)
             try:
                 if not cap.isOpened():

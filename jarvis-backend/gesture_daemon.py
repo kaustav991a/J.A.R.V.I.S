@@ -57,6 +57,7 @@ from typing import Callable
 from modules import gesture_arbiter  # G4: hand vs JARVIS-GUI cursor referee
 from modules import gesture_calibration  # G4: persisted live-tuned gesture knobs
 from modules import gesture_roi  # G5.4: crop-around-hand distance ROI
+from modules.log_limiter import LogLimiter
 
 MODEL_PATH = os.path.join("models", "hand_landmarker.task")
 FRAME_W, FRAME_H = 640, 480   # legacy default; per-session res now via _cam_res()
@@ -254,7 +255,7 @@ class EngagedLog:
 gesture_state: dict = {
     "enabled": True,        # gesture control switch (voice-toggleable)
     "auto_lock": True,      # presence-lock switch
-    "state": "starting",    # starting|locked|idle|active|disabled|camera_error
+    "state": "starting",    # starting|locked|idle|active|disabled|camera_error|no_signal
     "pose": "none",
     "engaged": False,
     "owner": False,
@@ -279,7 +280,8 @@ gesture_state: dict = {
 BUSY_RETRY_S = 2.0
 
 
-def open_gesture_camera(sources, cam_w: int, cam_h: int, cam_res, *, make=None):
+def open_gesture_camera(sources, cam_w: int, cam_h: int, cam_res, *, make=None,
+                        sink=None):
     """Open the gesture daemon's camera as ONE of the openers that share it.
     -> (FrameSource, seq of the first frame, or 0).
 
@@ -288,11 +290,16 @@ def open_gesture_camera(sources, cam_w: int, cam_h: int, cam_res, *, make=None):
     one-open USB webcam - the 12:19 failure again, through a third door. Now,
     under `camera_owner.open_lock()`:
       * the HUD feed's own owner is asked to hand the device over (this daemon is
-        the long-lived owner, and its publishes keep the HUD fed);
+        the long-lived owner, and its publishes keep the HUD fed). If it cannot,
+        the camera is busy: never a second capture next to it;
       * any OTHER live owner (a face scan) is left alone: CameraError("busy"),
         and the caller retries in BUSY_RETRY_S;
+      * this daemon is registered as the holder until its capture is released, so
+        a cold bus is not taken for a free camera (run 011449);
       * one frame is read and published BEFORE the lock is let go, so the next
-        opener finds an owner rather than an empty bus;
+        opener finds an owner rather than an empty bus. From then on the READER
+        thread feeds the bus (and `sink`, the perception process's frame writer):
+        the caller's loop starts only after its models have loaded;
       * a fault after the open releases the capture (and its reader thread)
         before re-raising.
     """
@@ -302,18 +309,31 @@ def open_gesture_camera(sources, cam_w: int, cam_h: int, cam_res, *, make=None):
     with camera_owner.open_lock() as acquired:
         if not acquired:
             raise CameraError("busy", "another opener held the camera open lock too long")
-        if frame_bus.active():
+        if camera_owner.owning():
+            # stop-aware on both sides: its thread never waits on this lock
+            # in a way release() cannot end, so the join cannot stall us
+            camera_owner.release()
             if camera_owner.owning():
-                # stop-aware on both sides: its thread never waits on this lock
-                # in a way release() cannot end, so the join cannot stall us
-                camera_owner.release()
-            else:
-                raise CameraError("busy", f"the camera is in use by {frame_bus.source()}")
+                raise CameraError("busy", "the HUD feed has not let go of the camera yet")
+        elif frame_bus.active():
+            raise CameraError("busy", f"the camera is in use by {frame_bus.source()}")
+        elif (other := camera_owner.holder()) is not None:
+            raise CameraError("busy", f"{other} still has the camera open")
         fs = make(sources, cam_w, cam_h, url_res=cam_res)
         try:
+            held = getattr(fs, "holds_device", None)
+            if held is not None:
+                camera_owner.hold("the gesture daemon", held)
+
+            def feed(frame) -> None:
+                frame_bus.publish(frame, source=str(fs.source))
+                if sink is not None:
+                    sink(frame)
+
+            fs.on_frame = feed
             seq, frame = fs.read_new(0, timeout=1.0)
             if frame is not None:
-                frame_bus.publish(frame, source=str(fs.source))
+                feed(frame)
         except BaseException:
             try:
                 fs.release()
@@ -553,6 +573,9 @@ class GestureDaemon:
         self._last_alert_t = -1e9
         self._last_toast_t = -1e9
         self._engaged_log = EngagedLog()      # dropout / denial lines (run 214046)
+        self._fs = None                       # the open FrameSource, while there is one
+        self._blind_since: float | None = None      # when the camera picture was lost
+        self._down_log = LogLimiter()
         self._last_hud: dict | None = None
         self._last_hud_beat = -1e9   # wall-clock of the last gesture_state frame sent
         self._last_face_t = -1e9
@@ -821,12 +844,88 @@ class GestureDaemon:
         self.thread.start()
         print("[GESTURE] G3 daemon started.", flush=True)
 
-    def stop(self) -> None:
+    def _halt(self) -> None:
         self.running = False
         if self.thread:
             self.thread.join(timeout=3.0)
+
+    def stop(self) -> None:
+        self._halt()
         self._kill_overlay()
         self._kill_cursor_overlay()
+
+    def restart(self) -> None:
+        """For the supervisor: stop, THEN start. `start()` alone does nothing while
+        `running` is set, which is how a daemon that had lost its camera stayed
+        "alive" for the rest of run 011449.
+
+        A soft lock survives this: its overlay is left up and `_locked` stays, so a
+        camera fault is never a way past the lock. The new session decides as usual.
+        """
+        old = self.thread
+        self._halt()
+        if old is not None and old.is_alive():
+            # `_mine()` ends it as soon as whatever it is stuck in returns
+            print("[GESTURE] restart: the old session has not ended yet; it ends by "
+                  "itself and keeps no camera from the new one.", flush=True)
+        self.start()
+
+    def _mine(self) -> bool:
+        """May the calling thread go on? Not after `stop()`, and not when `restart()`
+        has put a newer thread in its place."""
+        return self.running and self.thread in (None, threading.current_thread())
+
+    def frame_age(self) -> float | None:
+        """Seconds since the camera last gave a frame, for the supervisor. None when
+        no camera is open: the daemon knows that, says so, and tries again itself."""
+        age = getattr(self._fs, "frame_age", None)
+        return age() if callable(age) else None
+
+    # ---- no picture ------------------------------------------------------ #
+
+    #: No frame for this long is "no picture" on the HUD. Three empty reads, so a
+    #: decoder hiccup on a phone stream does not flash the warning.
+    NO_PICTURE_S = 3.0
+
+    def _no_picture(self, engine, pointer) -> None:
+        """One loop pass without a frame. Run 011449 skipped such passes without a
+        word: no face check, no HUD state, no overlay frame and nothing in the log."""
+        age = self.frame_age()
+        if age is None or age < self.NO_PICTURE_S:
+            return
+        if self._blind_since is None:
+            self._blind_since = time.monotonic() - age
+            print(f"[GESTURE] no camera picture for {age:.0f}s: face checks, hand "
+                  f"control and the absence lock are blind until it is back.", flush=True)
+            pointer.release_all()            # never leave a button held down unseen
+        self._hud(engine, "no_signal")
+
+    def _picture_back(self) -> None:
+        if self._blind_since is not None:
+            print(f"[GESTURE] the camera picture is back after "
+                  f"{time.monotonic() - self._blind_since:.0f}s.", flush=True)
+            self._blind_since = None
+
+    def _camera_down(self, seconds: float) -> None:
+        """Wait before the next try, and keep telling the HUD that there is no
+        camera. In short steps, so `stop()` does not have to outwait it. Silent
+        while someone else (a face scan) feeds the bus: then there IS a picture."""
+        from modules import frame_bus
+        end = time.monotonic() + seconds
+        while self._mine() and time.monotonic() < end:
+            try:
+                if not frame_bus.active():
+                    self._hud(None, "camera_error")
+            except Exception as e:  # noqa: BLE001 — this runs in the retry shell
+                print(f"[GESTURE] camera state not sent: {e}", flush=True)
+            time.sleep(min(0.25, max(0.0, end - time.monotonic())))
+
+    def _say_down(self, line: str) -> None:
+        """A missing camera is tried again for ever; its log lines are not."""
+        held = self._down_log.take()
+        if held is not None:
+            more = f" ({held} more like this not shown)" if held else ""
+            print(f"[GESTURE] {line}{more}", flush=True)
 
     # ---- cursor overlay (G5.3) ------------------------------------------ #
 
@@ -854,7 +953,8 @@ class GestureDaemon:
         """Push one gesture-state frame to the overlay's stdin (best-effort)."""
         if not self._cursor_overlay_enabled:
             return
-        self._ensure_cursor_overlay()
+        if frame.get("state") not in ("camera_error", "no_signal"):
+            self._ensure_cursor_overlay()       # nothing to draw without a picture
         ov = self._cursor_overlay
         if ov is None or ov.stdin is None:
             return
@@ -1004,14 +1104,17 @@ class GestureDaemon:
     # ---- main loop -------------------------------------------------------- #
 
     def _run(self) -> None:
-        while self.running:  # outer retry shell — daemon never dies
+        while self._mine():  # outer retry shell — daemon never dies
             try:
                 self._session()
             except Exception as e:  # noqa: BLE001
-                import traceback
-                print(f"[GESTURE] session fault: {e}\n{traceback.format_exc()}", flush=True)
+                if getattr(e, "kind", None) == "dead":
+                    self._say_down(f"camera lost ({e}), opening it again in 10s")
+                else:
+                    import traceback
+                    print(f"[GESTURE] session fault: {e}\n{traceback.format_exc()}", flush=True)
                 gesture_state["state"] = "camera_error"
-                time.sleep(10.0)
+                self._camera_down(10.0)
 
     def _session(self) -> None:
         import cv2
@@ -1028,16 +1131,17 @@ class GestureDaemon:
         sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM", "0"))
         cam_w, cam_h, cam_res = _cam_res()
         try:
-            fs, first_seq = open_gesture_camera(sources, cam_w, cam_h, cam_res)
+            fs, first_seq = open_gesture_camera(sources, cam_w, cam_h, cam_res,
+                                                sink=self.frame_sink)
         except CameraError as e:
             gesture_state["state"] = "camera_error"
             # "busy" is another opener holding the device (a face scan, a few
             # seconds), not a missing camera: come back quickly.
             wait_s = BUSY_RETRY_S if e.kind == "busy" else 30.0
-            print(f"[GESTURE] camera unavailable [{e.kind}] — retry in {wait_s:.0f}s\n{e}",
-                  flush=True)
-            time.sleep(wait_s)
+            self._say_down(f"camera unavailable [{e.kind}] — retry in {wait_s:.0f}s\n{e}")
+            self._camera_down(wait_s)
             return
+        self._fs = fs
         # ── everything from here to the main loop must release the camera ────
         # `make_frame_source` has already opened a cv2.VideoCapture AND started a
         # reader thread, but the try/finally that releases it does not begin until
@@ -1117,6 +1221,8 @@ class GestureDaemon:
             print("[GESTURE] session setup failed — releasing the camera before "
                   "the retry, so the next attempt is not fighting this one.",
                   flush=True)
+            if self._fs is fs:
+                self._fs = None
             try:
                 fs.release()
             except Exception:  # noqa: BLE001
@@ -1125,7 +1231,7 @@ class GestureDaemon:
 
         seq = first_seq
         try:
-            while self.running:
+            while self._mine():
                 # ---- state-tiered pacing (the optimisation core) ----
                 if self._locked:
                     time.sleep(0.5)                    # ~2 fps
@@ -1136,20 +1242,21 @@ class GestureDaemon:
                 seq, frame = fs.read_new(seq, timeout=1.0)
                 if frame is None:
                     engine.process(None, time.perf_counter())
+                    self._no_picture(engine, pointer)
                     continue
+                self._picture_back()
                 # This daemon OWNS the camera; scan_for_faces and ambient_vision
                 # read its frames off the bus instead of opening their own
                 # capture, which used to kill this stream mid-session (an IP
-                # Webcam MJPEG endpoint won't serve three readers). Published
-                # PRE-mirror: that is the orientation those two consumers saw
-                # from their own captures, so sharing changes contention only,
-                # never what they recognise. face_gate below reads that same
-                # unmirrored frame (WP-4.8 run 214046): SFace is not mirror-
-                # invariant, and a flipped probe against the unflipped enrolment
-                # dropped the owner while he sat there.
-                frame_bus.publish(frame, source=str(fs.source))
-                if self.frame_sink is not None:
-                    self.frame_sink(frame)
+                # Webcam MJPEG endpoint won't serve three readers). The reader
+                # thread puts them there (see `open_gesture_camera`), so the bus
+                # runs from the moment the device opens. PRE-mirror: that is the
+                # orientation those two consumers saw from their own captures, so
+                # sharing changes contention only, never what they recognise.
+                # face_gate below reads that same unmirrored frame (WP-4.8 run
+                # 214046): SFace is not mirror-invariant, and a flipped probe
+                # against the unflipped enrolment dropped the owner while he sat
+                # there.
                 unmirrored = frame
                 if mirror:
                     frame = cv2.flip(frame, 1)
@@ -1329,6 +1436,8 @@ class GestureDaemon:
                 pass
             if landmarker is not None:
                 landmarker.close()
+            if self._fs is fs:
+                self._fs = None
             fs.release()
             # camera is gone — drop the shared frame so no reader treats the last
             # one as live and skips opening its own capture
@@ -1405,13 +1514,28 @@ class PerceptionProxy:
         t = self._last_event_t
         return None if t is None else time.monotonic() - t
 
+    def frame_age(self) -> float | None:
+        """Like `GestureDaemon.frame_age`, read off the child's shared frames. None
+        before its first frame, and while it reports a missing camera itself."""
+        fb = self._fallback
+        if fb is not None:
+            return fb.frame_age()
+        reader = self._reader
+        if reader is None or gesture_state.get("state") == "camera_error":
+            return None
+        return reader.age()
+
     def restart(self) -> None:
         """Tear down a dead/stalled child and spawn a fresh one (or, once the
         crash budget is spent, hand over to the in-thread daemon)."""
         with self._lock:
             self.restarts += 1
-            if self._fallback is not None:
-                self._start_fallback()
+            fb = self._fallback
+            if fb is not None:
+                if fb.thread is not None and fb.thread.is_alive():
+                    fb.restart()        # alive but blind: start() would do nothing
+                else:
+                    self._start_fallback()
                 return
             if self.process is not None and self._count_crash():
                 return

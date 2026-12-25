@@ -1428,20 +1428,17 @@ async def lifespan(app: FastAPI):
             gesture_daemon.awake_probe = is_system_online
             gesture_daemon.start()
 
-            def _restart_gesture():
-                # gesture_daemon.start() is a no-op while `running` is still True,
-                # and a thread that died on an exception leaves it True — so a
-                # supervisor "restart" would do nothing until the cap. Clear the
-                # stale flag first when the thread is really gone.
-                _t = gesture_daemon.thread
-                if _t is None or not _t.is_alive():
-                    gesture_daemon.running = False
-                gesture_daemon.start()
-
+            # Watched by the age of its last camera frame as well as by its thread:
+            # run 011449 lost the picture for 18 minutes with the thread alive. The
+            # reader reopens a stalled camera itself within about 20 s, so 30 s
+            # without a frame means that it is stuck. `restart()` stops first,
+            # because `start()` does nothing while the daemon is running.
             daemon_supervisor.adopt_thread(
                 "gesture",
                 is_alive=lambda: gesture_daemon.thread is not None and gesture_daemon.thread.is_alive(),
-                restart=_restart_gesture,
+                restart=gesture_daemon.restart,
+                beat_age=gesture_daemon.frame_age,
+                beat_every_s=10.0,
                 stop=gesture_daemon.stop)
     except Exception as e:
         print(f"[GESTURE] daemon failed to start: {e}", flush=True)
@@ -2123,7 +2120,16 @@ async def camera_stream_endpoint(request: Request, fps: float | None = None):
         camera_owner.touch()            # a viewer is watching: keep the owner alive
         return frame_bus.latest(after_seq=after)
 
-    gen = camera_stream.mjpeg_stream(_read, _encode, fps=fps)
+    def _no_picture():
+        # The last image the browser keeps when the camera goes quiet. A cross and
+        # no words: the face-auth overlay shows this feed mirrored.
+        import numpy as _np
+        card = _np.zeros((480, 640, 3), dtype=_np.uint8)
+        for a, b in (((240, 160), (400, 320)), ((400, 160), (240, 320))):
+            _cv2.line(card, a, b, (102, 51, 255), 10)
+        return _encode(card)
+
+    gen = camera_stream.mjpeg_stream(_read, _encode, fps=fps, no_picture=_no_picture)
     return StreamingResponse(gen, media_type=camera_stream.CONTENT_TYPE,
                              headers={"Cache-Control": "no-store"})
 

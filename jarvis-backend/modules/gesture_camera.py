@@ -33,6 +33,8 @@ from urllib.parse import urlparse
 
 import cv2
 
+from modules.log_limiter import LogLimiter
+
 
 class CameraError(RuntimeError):
     """kind: "absent" | "busy" | "stream" | "dead"."""
@@ -233,11 +235,31 @@ MAX_REOPEN_ATTEMPTS = 3
 REOPEN_BACKOFF_S = 0.5
 
 
+#: Shared by every reader in the process: a dead camera is opened again by a NEW
+#: reader each time, so a limiter per reader would limit nothing.
+_reader_log = LogLimiter()
+
+
+def _say(line: str) -> bool:
+    """Print one rate-limited line. False when it was held back."""
+    held = _reader_log.take()
+    if held is None:
+        return False
+    more = f" ({held} more like this not shown)" if held else ""
+    print(f"[CAMERA] {line}{more}", flush=True)
+    return True
+
+
 class FrameSource:
     """Threaded latest-frame camera reader — consumers never see backlog.
 
-    A stalled capture is REOPENED, not fatal. Only when reopening fails
-    ``MAX_REOPEN_ATTEMPTS`` times in a row does the source report itself dead.
+    A stalled capture is REOPENED, not fatal. Only when ``MAX_REOPEN_ATTEMPTS``
+    reopens in a row bring no steady picture does the source report itself dead.
+    A reopen that succeeds and then delivers nothing counts as a failed one: run
+    011449 looped on exactly that, for eighteen minutes and without one log line.
+
+    The reader thread owns the capture. It alone reads it, replaces it and hands
+    it back, so nobody ever releases a capture that another thread is reading.
     """
 
     def __init__(self, source, width: int = 640, height: int = 480,
@@ -255,6 +277,13 @@ class FrameSource:
         self._stall_seconds = stall_seconds
         self._max_reopen = max_reopen
         self.reopens = 0          # observable: how many times recovery ran
+        #: Called on the reader thread with every new frame. The owner feeds the
+        #: bus from here, so the bus is live from the moment the device opens and
+        #: not only once the owner's own loop has finished loading its models.
+        self.on_frame = None
+        self._feed_fault_said = False
+        self._last_frame_t = time.monotonic()
+        self._handed_back = threading.Event()
         self._lock = threading.Condition()
         self._frame = None
         self._seq = 0
@@ -264,60 +293,113 @@ class FrameSource:
                                         name="gesture-frame-source")
         self._thread.start()
 
-    def _reopen_once(self) -> bool:
-        """Swap in a fresh capture. True if we got one."""
+    def holds_device(self) -> bool:
+        """True until the capture has really been released."""
+        return not self._handed_back.is_set()
+
+    def frame_age(self) -> float | None:
+        """Seconds since the last real frame, or None once the source is dead
+        (its owner finds that out from `read_new` and starts over by itself)."""
+        if self._dead is not None or self._handed_back.is_set():
+            return None
+        return time.monotonic() - self._last_frame_t
+
+    def _release_cap(self) -> None:
+        try:
+            self._cap.release()
+        except Exception:
+            pass          # the handle is being discarded either way
+
+    def _reopen_once(self) -> str | None:
+        """Hand the stalled capture back, THEN open a fresh one. None = opened,
+        otherwise why not. The order matters: opening first put a second capture
+        on a webcam that serves one."""
+        self._release_cap()
+        self.reopens += 1
         try:
             fresh = self._reopen()
-        except Exception:
-            return False
+        except Exception as e:
+            return (str(e).splitlines() or [""])[0] or type(e).__name__
         if fresh is None:
-            return False
-        old, self._cap = self._cap, fresh
+            return "no capture"
+        self._cap = fresh
+        return None
+
+    def _deliver(self, frame) -> None:
+        with self._lock:
+            self._frame = frame
+            self._seq += 1
+            self._last_frame_t = time.monotonic()
+            self._lock.notify_all()
+        feed = self.on_frame
+        if feed is None:
+            return
         try:
-            old.release()
-        except Exception:
-            pass          # the old handle is being discarded either way
-        self.reopens += 1
-        return True
+            feed(frame)
+        except Exception as e:      # a reader of the feed must not stop the camera
+            if not self._feed_fault_said:
+                self._feed_fault_said = True
+                print(f"[CAMERA] frame feed fault: {type(e).__name__}: {e}", flush=True)
 
     def _loop(self) -> None:
-        last_ok = time.monotonic()
-        reopen_failures = 0
+        try:
+            self._read_until_stopped()
+        finally:
+            self._release_cap()
+            self._handed_back.set()
+
+    def _read_until_stopped(self) -> None:
+        last_ok = reopened_at = time.monotonic()
+        attempts = 0              # reopens in a row that brought no steady picture
+        silent_since = None       # when the picture was lost, while it is lost
+        said = False              # was that loss printed? Then its end is too.
         while not self._stop.is_set():
             try:
                 ok, frame = self._cap.read()
             except Exception:
                 ok, frame = False, None
-            if ok:
-                last_ok = time.monotonic()
-                reopen_failures = 0
-                with self._lock:
-                    self._frame = frame
-                    self._seq += 1
-                    self._lock.notify_all()
+            if self._stop.is_set():
+                return
+            now = time.monotonic()
+            if ok and frame is not None:
+                if silent_since is not None:
+                    if said:
+                        print(f"[CAMERA] camera {self.source}: the picture is back "
+                              f"after {now - silent_since:.0f}s", flush=True)
+                    silent_since, said = None, False
+                # One frame is not a recovery: opening a camera always yields one.
+                if attempts and now - reopened_at >= self._stall_seconds:
+                    attempts = 0
+                last_ok = now
+                self._deliver(frame)
                 continue
 
             # No frame this tick. A short gap is a decoder hiccup, not a death.
-            if time.monotonic() - last_ok < self._stall_seconds:
+            if now - last_ok < self._stall_seconds:
                 time.sleep(0.05)
                 continue
 
             # Stalled long enough to act on. Try recovery before giving up.
-            if self._reopen_once():
-                last_ok = time.monotonic()
-                reopen_failures = 0
-                continue
-
-            reopen_failures += 1
-            if reopen_failures >= self._max_reopen:
+            if silent_since is None:
+                silent_since = self._last_frame_t
+            if attempts >= self._max_reopen:
                 with self._lock:
                     self._dead = (
                         f"camera stream died (no frame for "
-                        f"{self._stall_seconds:.0f}s and {reopen_failures} "
+                        f"{now - silent_since:.0f}s and {attempts} "
                         f"reopen attempts failed)")
                     self._lock.notify_all()
                 return
-            time.sleep(REOPEN_BACKOFF_S)
+            attempts += 1
+            why = self._reopen_once()
+            said |= _say(
+                f"camera {self.source}: no picture for {now - silent_since:.0f}s, "
+                f"reopen {attempts} of {self._max_reopen}: "
+                + ("opened, waiting for a frame" if why is None else f"failed ({why})"))
+            if why is None:
+                last_ok = reopened_at = time.monotonic()
+            else:
+                self._stop.wait(REOPEN_BACKOFF_S)
 
     def read_new(self, last_seq: int = 0, timeout: float = 1.0):
         """Block until a frame newer than last_seq arrives; returns (seq, frame).
@@ -339,9 +421,14 @@ class FrameSource:
             return self._seq, self._frame
 
     def release(self) -> None:
+        """Stop reading; the reader hands the capture back on its way out. One that
+        is stuck inside a read keeps it until that read returns, and until then
+        `holds_device()` keeps everyone else from opening the webcam."""
         self._stop.set()
         self._thread.join(timeout=2.0)
-        self._cap.release()
+        if self._thread.is_alive():
+            _say(f"camera {self.source}: still inside a read; the capture goes back "
+                 f"when that read returns")
 
 
 def make_frame_source(sources, width: int = 640, height: int = 480,

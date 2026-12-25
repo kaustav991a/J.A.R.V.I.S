@@ -211,6 +211,10 @@ class _CapFrames:
     def __init__(self, cap, source: str | None = None):
         self._cap = cap
         self._source = source
+        self._open = True
+
+    def holds_device(self) -> bool:
+        return self._open
 
     def read(self):
         ret, frame = self._cap.read()
@@ -224,6 +228,7 @@ class _CapFrames:
             self._cap.release()
         except Exception:
             pass
+        self._open = False
         # we were the owner — don't leave readers thinking a camera is live.
         # (If the gesture daemon started mid-scan it re-publishes within a frame,
         # so clearing here can only ever cost one frame of staleness.)
@@ -304,16 +309,20 @@ def scan_for_faces(timeout=10, on_phase=None):
     # wedged opener must not hold a login scan without limit. Review 2026-12-19.
     provider = None
     _open_error = None
+    _wait_s = 3.0
     with camera_owner.open_lock() as acquired:
         if not acquired:
             _open_error = CameraError("busy", "another opener held the camera open lock too long")
         elif frame_bus.active():
             provider = _BusFrames()
             print(f"[VISION] camera source: {frame_bus.source()} (shared)")
-        elif camera_owner.external_owner():
-            # the perception process owns the device: wait for its frames below
-            # rather than opening a capture it is about to need
-            _open_error = CameraError("busy", "the perception process owns the camera")
+        elif (_holder := camera_owner.holder()) is not None:
+            # Someone has the device open (the gesture daemon, or the perception
+            # process) and no picture is coming right now: wait for their frames
+            # below, long enough for a stalled camera to be opened again, rather
+            # than putting a second capture on it.
+            _open_error = CameraError("busy", f"{_holder} owns the camera")
+            _wait_s = max(_wait_s, min(float(timeout), 8.0))
         else:
             sources = parse_sources(os.getenv("JARVIS_CAM_SOURCES"), os.getenv("JARVIS_CAM"))
             try:
@@ -322,6 +331,7 @@ def scan_for_faces(timeout=10, on_phase=None):
                 _open_error = e
             else:
                 provider = _CapFrames(cap, source=str(chosen))
+                camera_owner.hold("the face scan", provider.holds_device)
                 # publish one frame BEFORE letting go of the lock, so the next
                 # opener sees an owner rather than an empty bus
                 try:
@@ -334,7 +344,7 @@ def scan_for_faces(timeout=10, on_phase=None):
                 print(f"[VISION] camera source: {chosen}")
     if provider is None:
         # Our open failed. If someone else got the device, their frames will do.
-        _deadline = time.time() + 3.0
+        _deadline = time.time() + _wait_s
         while time.time() < _deadline and not frame_bus.active():
             time.sleep(0.05)
         if not frame_bus.active():

@@ -110,6 +110,29 @@ def test_stream_ends_when_publisher_goes_quiet():
     assert clk.t >= 2.0          # it waited out the idle grace before giving up
 
 
+def test_the_last_image_of_a_dead_camera_is_not_a_frozen_picture():
+    """The browser keeps the last image of a stream that ended, and gives no event.
+    Run 011449: the panel showed the last frame as if it were live."""
+    clk = Clock()
+    out = list(cs.mjpeg_stream(_reader(["a"]), lambda f: f.encode(), fps=10,
+                               sleep=clk.sleep, now=clk.now, no_picture=lambda: b"CARD"))
+    assert len(out) == 2 and out[0].endswith(b"a\r\n") and out[1].endswith(b"CARD\r\n"), out
+
+
+def test_no_card_when_the_stream_ends_for_another_reason():
+    """The cap is hit while the camera is fine: the panel asks again, and a card
+    would flash over a live picture. A card that cannot be made ends it as before."""
+    clk = Clock()
+    endless = lambda after_seq: ("f", after_seq + 1)      # noqa: E731
+    out = list(cs.mjpeg_stream(endless, lambda f: b"j", fps=4, max_seconds=1.0,
+                               sleep=clk.sleep, now=clk.now, no_picture=lambda: b"CARD"))
+    assert len(out) == 4 and not any(b"CARD" in part for part in out)
+    clk = Clock()
+    out = list(cs.mjpeg_stream(_reader(["a"]), lambda f: f.encode(), fps=10,
+                               sleep=clk.sleep, now=clk.now, no_picture=lambda: None))
+    assert len(out) == 1
+
+
 def test_stream_respects_max_seconds():
     """A forgotten <img> tag must not hold a reader open indefinitely."""
     clk = Clock()

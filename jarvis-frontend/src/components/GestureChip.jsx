@@ -19,6 +19,9 @@ function derive(g) {
   if (g.state === "camera_error")
     return { tone: "warn", Icon: AlertTriangle, label: "CAM ERROR",
              hint: "gesture camera unavailable — retrying" };
+  if (g.state === "no_signal")
+    return { tone: "warn", Icon: AlertTriangle, label: "NO PICTURE",
+             hint: "the camera stopped sending pictures — face checks and hand control are blind" };
   if (locked)
     return { tone: "danger", Icon: Lock, label: "LOCKED",
              hint: "desk soft-locked — face the camera to unlock" };

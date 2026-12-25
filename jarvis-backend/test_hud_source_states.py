@@ -143,6 +143,21 @@ def test_camera_widget_is_event_driven_not_polled():
           "CameraFeedWidget has an offline state (stale or lost_camera)")
 
 
+def test_a_camera_without_a_picture_is_not_live():
+    """Run 011449: the camera stopped, the stream ended, and the panel went on
+    saying LIVE over the last frame."""
+    src = _read("components/CameraFeedWidget.jsx")
+    check('s.gesture?.state === "no_signal"' in src and "NO CAMERA PICTURE" in src,
+          "CameraFeedWidget says NO CAMERA PICTURE on the daemon's no_signal")
+    body = src.split("if (noSignal !== seenNoSignal) {")[-1].split("\n  }\n")[0]
+    check("setStreamLive(false)" in body and "setStreamError(noSignal)" in body,
+          "...takes the frozen image off the screen")
+    check("if (!noSignal) setNonce(" in body, "...and asks for a new stream when it is over")
+    chip = _read("components/GestureChip.jsx")
+    check('g.state === "no_signal"' in chip and '"NO PICTURE"' in chip,
+          "GestureChip names the state too")
+
+
 def test_alert_toasts_exist_and_are_mounted():
     src = _read("components/AlertToasts.jsx")
     check(bool(src), "AlertToasts.jsx exists")

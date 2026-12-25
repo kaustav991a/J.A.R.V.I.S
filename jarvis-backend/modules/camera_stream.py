@@ -103,7 +103,7 @@ def part(jpeg: bytes) -> bytes:
 
 def mjpeg_stream(read, encode, *, fps: float = DEFAULT_FPS,
                  max_seconds: float = DEFAULT_MAX_S,
-                 sleep=None, now=None, is_connected=None):
+                 sleep=None, now=None, is_connected=None, no_picture=None):
     """Yield multipart JPEG chunks from an already-published frame source.
 
     `read(after_seq)` returns `(frame, seq)` or None (the frame_bus contract, so
@@ -112,6 +112,10 @@ def mjpeg_stream(read, encode, *, fps: float = DEFAULT_FPS,
     ends on `max_seconds`, on `is_connected()` going False, or when the publisher
     goes away for longer than the idle grace — a dead camera should collapse the
     stream so the overlay can fall back, not hang on a frozen last frame.
+
+    A browser gives no event when a stream like this one ends: it just keeps the
+    last image it got, and a frozen picture looks live. So when the publisher goes
+    quiet, `no_picture()` (JPEG bytes or None) is sent as that last image.
     """
     import time as _time
     sleep = _time.sleep if sleep is None else sleep
@@ -132,6 +136,9 @@ def mjpeg_stream(read, encode, *, fps: float = DEFAULT_FPS,
         got = read(seq)
         if got is None:
             if (t - last_frame_t) >= idle_grace:
+                card = no_picture() if no_picture is not None else None
+                if card:
+                    yield part(card)
                 return                      # nobody is publishing any more
             sleep(interval)
             continue

@@ -191,7 +191,7 @@ class GestureStatePayload(BaseModel):
     """Superset of the existing `gesture_state` dict (gesture_daemon.py:82-103)."""
     model_config = ConfigDict(extra="allow")
     state: Literal["starting", "locked", "idle", "active", "disabled",
-                   "suspended", "denied", "camera_error"]
+                   "suspended", "denied", "camera_error", "no_signal"]
     pose: str = "none"
     engaged: bool = False
     owner: bool = False

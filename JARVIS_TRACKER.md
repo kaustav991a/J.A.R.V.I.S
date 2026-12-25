@@ -4206,6 +4206,63 @@ the working tree was clean.
   - **NOT EXERCISED:** D `f8f9047`, F `60ec7c8`, the palm stop, and E's
     SYSTEM_LOG after an unlock. With no camera the desk could not lock either:
     the log has no lock line.
+- **fix(camera): one webcam owner, and a camera that stops is noticed.**
+  Blocker 3 of run 011449. Kaustav's answer after the run: the HUD preview was
+  still MOVING around 01:19, while the face checks had stopped.
+  - **What was wrong.**
+    - The gesture daemon opened the webcam at boot, put one frame on the bus and
+      loaded models for two and a half minutes. The bus went cold after 1.5 s,
+      the HUD feed took that for a free camera and opened a second capture.
+    - The reader opened the new capture before it let go of the old one. A
+      reopen that gave no frame counted as a success, so it tried for ever, and
+      printed nothing.
+    - A pass without a frame was skipped: no face check, no HUD state, no line.
+      The supervisor asked only whether the thread was alive, and its restart
+      did nothing while the daemon was running.
+  - **The fix.**
+    - Whoever opens the webcam is registered until the capture is released. The
+      HUD feed, the login scan, ambient vision and the gesture daemon ask for
+      that holder, not for a warm bus. A holder without a picture is waited for,
+      never opened against.
+    - The reader thread feeds the bus from the moment the device opens.
+    - Reopening releases first. A reopen must bring a steady picture, three that
+      do not end the session. Each is logged, three lines in five minutes at
+      most, and the next line says how many were held back.
+    - `restart()` stops, then starts. The supervisor calls it after 30 s without
+      a frame. A soft lock stays up through it. An old session that hangs in a
+      read ends by itself, and the new one waits for the webcam.
+    - After 3 s without a frame the HUD chip says NO PICTURE and the camera
+      panel NO CAMERA PICTURE. The stream's last image is a red cross, not the
+      last frame. `camera_error` now reaches the HUD too, it never did.
+  - **Limits.**
+    - That the second capture starved the first is what the log and his answer
+      point to. The real webcam was not opened to prove it.
+    - A camera that hangs while it is being opened is not covered by the 30 s.
+    - `enroll_face.py` and `calibrate_gesture.py` are programs of their own and
+      still open the webcam themselves. Run them with J.A.R.V.I.S. off.
+  - **Proof.** `test_camera_recovery.py`, 55/55, with the real session loop,
+    reader, login scan and supervisor over a fake webcam. On HEAD the same
+    sequence has two captures at once and 49 silent reopens. The built page in
+    headless Chrome shows the cross, then NO CAMERA PICTURE, then the feed.
+  - **Affected harnesses, all green:** absence_gate 80, absence_lock 108,
+    ambient_camera 15, ambient_presence 62, barge_in 108, camera_owner 68,
+    camera_stream 15, contracts 68, controllers 50,
+    conversational_truthfulness 151, cursor_overlay 61, daemon_supervisor 24,
+    desk_fixes 93, empty_capture 57, event_bus 72, face_unmirrored 28,
+    frame_bus 30, gesture_camera 61, gesture_engine 91, gesture_hold_gap 21,
+    gesture_mirror 22, gesture_os_pointer 43, gesture_owner_hold 20,
+    governor 28, hud_daemon_log 27, hud_interrupted 37, hud_source_states 71,
+    live_gate_session4 100, lockdown_exits 84, log_encoding 11, login_scan 27,
+    memory_entry 32, orchestrator 59, perception_proc 91, presence_grace 18,
+    proactive_return 29, proactive_rules 134, return_greeting 22,
+    review_batch5 72, same_pos_grace 32, screen_context 59, self_cut 53,
+    shm_frame 35, single_source 27, speculative 63, speech_engine 124,
+    tts_net_split 24, tts_prepad_overlap 21, turn_context_parallel 24,
+    turn_latency_stages 45, vision_lazy 6, voice_loop_owner 66,
+    voice_session 69, wake_tail_anchor 34, ws_hub 52, ws_reader 31.
+  - **UNPROVED LIVE.** Say "wake up" while he is still loading: the log must
+    have no `HUD feed owner started`. Then keep the camera panel open for five
+    minutes: `[FACE-GATE]` lines go on, or `[CAMERA]` lines say why not.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

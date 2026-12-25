@@ -121,6 +121,44 @@ def external_owner() -> bool:
     return alive
 
 
+# ── the ONE holder of the device in this process ─────────────────────────────
+# Run 011449 (2026-12-26): the gesture daemon had the webcam open, but it put one
+# frame on the bus and then loaded models for two and a half minutes. The bus went
+# cold after 1.5 s, the HUD feed took a cold bus for a free camera and opened a
+# SECOND capture on the same webcam, and the first one starved. A cold bus only
+# says that no picture is coming. Whether the device is free is asked here.
+#
+# Whoever opens the camera registers under OPEN_LOCK, with a probe that stays True
+# until the capture has really been released. Like the external owner above it is
+# a probe and not a flag, so a holder that let go stops counting at once.
+_held: Optional[tuple] = None        # (name, probe)
+
+
+def hold(name: str, held: Callable[[], bool]) -> None:
+    """Register the opener that has the device now. Call it holding OPEN_LOCK."""
+    global _held
+    _held = (name, held)
+
+
+def holder() -> Optional[str]:
+    """Who has the camera open right now, or None when it is free to open."""
+    global _held
+    if external_owner():
+        return "the perception process"
+    current = _held
+    if current is None:
+        return None
+    try:
+        held = bool(current[1]())
+    except Exception:  # noqa: BLE001
+        held = False
+    if not held:
+        if _held is current:
+            _held = None
+        return None
+    return current[0]
+
+
 _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
 _stop = threading.Event()
@@ -162,8 +200,8 @@ def _run(open_fn: Callable[[], Any], clock: Callable[[], float],
                 _last_error = "camera busy (another opener held the open lock too long)"
             elif frame_bus.active():
                 return                  # someone opened it while we waited: read theirs
-            elif external_owner():
-                _last_error = "the perception process owns the camera"
+            elif (other := holder()) is not None:
+                _last_error = f"{other} owns the camera"
             else:
                 try:
                     cap, source = open_fn()
@@ -175,6 +213,7 @@ def _run(open_fn: Callable[[], Any], clock: Callable[[], float],
                         ready.set()
                     _last_error = None
                     _owning = True
+                    hold("the HUD feed", owning)
                 except Exception as exc:  # noqa: BLE001 -- CameraError, cv2 faults
                     _last_error = f"{type(exc).__name__}: {exc}"
         if not _owning:
@@ -224,16 +263,20 @@ def ensure(wait_s: float = 8.0, *, open_fn: Optional[Callable[[], Any]] = None,
     Blocking (camera open can take seconds): call it off the event loop. Returns
     True once frames are flowing, False if no camera could be opened in `wait_s`.
     """
-    global _thread
+    global _thread, _last_error
     touch(clock())
     if frame_bus.active():
         return True                     # another owner (or ours) is already publishing
-    if external_owner():
-        # P2 owns the device: never open it from here, wait for its frames.
+    other = holder()
+    if other is not None and not _owning:
+        # Someone else has the device: never open it from here, wait for frames.
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline and not frame_bus.active():
             time.sleep(0.02)
-        return frame_bus.active()
+        if frame_bus.active():
+            return True
+        _last_error = f"{other} owns the camera, but no picture is coming from it"
+        return False
     ready = threading.Event()
     with _lock:
         if _thread is None or not _thread.is_alive():

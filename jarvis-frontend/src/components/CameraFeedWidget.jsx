@@ -57,6 +57,10 @@ export default function CameraFeedWidget() {
   const frame = useHudStore((s) => s.vision.frame);
   const detectionsAt = useHudStore((s) => s.vision.detectionsAt);
   const presence = useHudStore((s) => s.vision.presence);
+  // The gesture daemon says `no_signal` when its camera stops giving frames. The
+  // stream ends then, and an <img> keeps the last image of a stream that ended, so
+  // without this the panel says LIVE over a frozen picture.
+  const noSignal = useHudStore((s) => s.gesture?.state === "no_signal");
 
   const [now, setNow] = useState(() => Date.now());
   const [streamError, setStreamError] = useState(false);
@@ -66,7 +70,16 @@ export default function CameraFeedWidget() {
   // all, and the panel used to say CAMERA OFFLINE without ever asking for a frame.
   const [streamLive, setStreamLive] = useState(false);
   const [nonce, setNonce] = useState(0);
+  const [seenNoSignal, setSeenNoSignal] = useState(false);
   const retryRef = useRef(null);
+
+  // Derive-during-render (React's documented alternative to set-state-in-effect).
+  if (noSignal !== seenNoSignal) {
+    setSeenNoSignal(noSignal);
+    setStreamLive(false);
+    setStreamError(noSignal);
+    if (!noSignal) setNonce(nonce + 1); // the old stream is over: ask for a new one
+  }
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
@@ -176,9 +189,11 @@ export default function CameraFeedWidget() {
         {offline && (
           <div className="cam-signal-lost" role="status">
             <span className="cam-lost-glyph">⚠</span>
-            <span>{streamError ? "CAMERA OFFLINE" : "CONNECTING"}</span>
+            <span>{noSignal ? "NO CAMERA PICTURE" : streamError ? "CAMERA OFFLINE" : "CONNECTING"}</span>
             <span className="cam-lost-sub">
-              {lostCamera
+              {noSignal
+                ? "the camera stopped sending pictures — opening it again"
+                : lostCamera
                 ? "camera lost — check the camera is plugged in"
                 : streamError
                 ? "no camera available — retrying; check the USB webcam is plugged in and free"
