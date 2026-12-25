@@ -177,6 +177,8 @@ class LatencyPayload(BaseModel):
     process_command_ms: Optional[float] = None
     tts_synth_ms: Optional[float] = None
     tts_net_ms: Optional[float] = None      # the first clip: the cloud voice's reply
+    tts_connect_ms: Optional[float] = None      # ...of which: until the WebSocket was open
+    tts_first_byte_ms: Optional[float] = None   # ...and from there to the first audio byte
     tts_decode_ms: Optional[float] = None   # the first clip: decode for the AEC reference
 
 

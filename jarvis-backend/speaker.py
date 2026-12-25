@@ -626,17 +626,62 @@ def _split_first_clause(sentence: str) -> list[str]:
 _live_sink: contextvars.ContextVar = contextvars.ContextVar("tts_live_sink", default=None)
 
 
+# ── Where the wait for the cloud voice goes ─────────────────────────────────
+# WP-4.8 run 170819: tts_net_ms was about 1 s, and nothing said how much of it is the
+# connection. edge_tts opens a new WebSocket for every clip and does not say when it is
+# up. It does read its own `partial_text` to write the request, and that is the first
+# thing it does on an open socket. Measured only: no request, byte or wait changes.
+class _WatchedState(dict):
+    """edge_tts.Communicate.state, which remembers when the request was written."""
+    opened_t: Optional[float] = None
+
+    def __getitem__(self, key):
+        if key == "partial_text" and self.opened_t is None:
+            self.opened_t = time.monotonic()
+        return super().__getitem__(key)
+
+
+#: The running synthesis puts its {"connect_ms", "first_byte_ms"} here.
+_net_split: contextvars.ContextVar = contextvars.ContextVar("tts_net_split", default=None)
+
+
+def _watch_connect(com) -> Optional[_WatchedState]:
+    """None when this edge_tts keeps no such state: the split is then not known."""
+    if type(getattr(com, "state", None)) is not dict:
+        return None
+    com.state = _WatchedState(com.state)
+    return com.state
+
+
+def _note_net_split(asked_t: float, watched: Optional[_WatchedState], first_t: float) -> None:
+    """connect_ms = DNS, TCP, TLS and the WebSocket handshake. first_byte_ms = from there
+    to the first audio byte: the voice at work. A guess is never logged."""
+    if watched is None or watched.opened_t is None:
+        return
+    split = {"connect_ms": round((watched.opened_t - asked_t) * 1000.0, 1),
+             "first_byte_ms": round((first_t - watched.opened_t) * 1000.0, 1)}
+    _slog.info("tts net", **split)
+    into = _net_split.get()
+    if into is not None:
+        into.update(split)
+
+
 async def _synth_mp3(text: str, pitch: str, rate: str) -> bytes:
     """edge_tts → MP3 bytes, entirely in memory."""
     live = _live_sink.get()
 
     async def _once(**kw) -> bytes:
         buf = bytearray()
-        async for ch in edge_tts.Communicate(text, VOICE, **kw).stream():
+        com = edge_tts.Communicate(text, VOICE, **kw)
+        watched, asked_t = _watch_connect(com), time.monotonic()
+        async for ch in com.stream():
             if ch.get("type") == "audio":
+                first_t = None if buf else time.monotonic()
                 buf.extend(ch["data"])
                 if live is not None:
                     live.received(buf)
+                if first_t is not None:
+                    _note_net_split(asked_t, watched, first_t)     # playback has it already
         if not buf:
             raise RuntimeError("edge_tts returned no audio")
         return bytes(buf)
@@ -1059,7 +1104,8 @@ async def prewarm_phrases(phrases=CACHED_PHRASES) -> int:
 
 
 async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> _Clip:
-    """`timed` = this is a voice turn's first clip: record tts_net_ms / tts_decode_ms."""
+    """`timed` = this is a voice turn's first clip: record tts_net_ms, its two parts, and
+    tts_decode_ms."""
     if text in CACHED_PHRASES:
         hit = _PHRASE_CACHE.get(text)
         if hit is not None:
@@ -1076,12 +1122,20 @@ async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> 
 
 async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = False) -> _Clip:
     fmt = "mp3"
+    split: dict = {}
+    _net_split.set(split)
+
+    def _note_net(ms: float) -> None:
+        _turn_timing.note_step("tts_net_ms", ms, first_only=True)
+        for part, part_ms in split.items():
+            _turn_timing.note_step("tts_" + part, part_ms, first_only=True)
+
     _net_ms = _turn_timing.stopwatch()
     try:
         live, audio = await _fetch(text, pitch, rate)
         if live is not None:
             if timed:
-                _turn_timing.note_step("tts_net_ms", live.net_ms, first_only=True)
+                _note_net(live.net_ms)
                 _turn_timing.note_step("tts_decode_ms", live.dec_ms, first_only=True)
             return live.clip
         _note_cloud_voice_ok()
@@ -1094,7 +1148,7 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
         fmt = "wav"
         _note_offline_voice(e)
     if timed:
-        _turn_timing.note_step("tts_net_ms", _net_ms(), first_only=True)
+        _note_net(_net_ms())
     # The decode stays BEFORE playback: the AEC reference must hold the clip's
     # PCM from its first sample, or barge-in hears his opening syllable as a
     # stranger's voice. Only its cost is measured here.

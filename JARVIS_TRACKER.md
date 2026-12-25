@@ -3811,6 +3811,43 @@ the working tree was clean.
   - **UNPROVED LIVE.** Leave the desk for a minute. The HUD must show DESK
     LOCKED, "Hey Jarvis" must be refused, and coming back must open both. Then
     leave again, cover the camera, and type the code.
+- **chore(tts): the wait for his voice, in two numbers.** From run 170819.
+  - **What was missing.** `tts_net_ms` was about 1 s on a turn's first clip.
+    Every clip opens a new WebSocket, and nothing said whether the second goes
+    into the connection or into the voice. The two need different cures.
+  - **What is logged now.** One line per cloud clip, `[SPEAKER] tts net
+    connect_ms=... first_byte_ms=...`. The first is DNS, TCP, TLS and the
+    WebSocket handshake. The second runs from the open socket to the first
+    audio byte. A turn's first clip also puts `tts_connect_ms` and
+    `tts_first_byte_ms` into the latency record, and `measure_latency.py`
+    prints both. What is left of `tts_net_ms` is the wait for 0.4 s of speech.
+  - **How.** `edge_tts` does not say when its socket is up. It reads its own
+    `partial_text` to write the request, which is the first thing it does on an
+    open socket, and that read is noted. If a later version stops doing it, the
+    clip plays as before and no number is logged.
+  - **Nothing else changes.** The same request, the same bytes. The line is
+    written after playback has the first piece.
+  - **Proof.** `test_tts_net_split.py`, 24/24: the installed `edge_tts` against
+    a WebSocket server on this machine, then the real engine. The clip is the
+    same byte for byte, and every block is in the AEC reference before SDL gets
+    it. On HEAD it scored 14/24.
+  - **Full suite:** 199/199 harnesses, 7792 checks. Two earlier runs of the same
+    code had one timing check fail each, while an IDE installer used the CPU:
+    `test_groq_no_sdk_sleep.py` (2.62 s where 0.10 s is normal), then
+    `test_shm_frame.py`. Alone, each passed five times out of five.
+  - **Affected harnesses, all green:** absence_gate 80, agent_wave3 22,
+    answer_provenance 50, barge_in 93, capture_threshold 27, claims_guard 103,
+    conversational_truthfulness 151, empty_capture 57, latency_paths 60,
+    latency_soak 45, live_gate_session2 168, live_gate_session4 100,
+    presence_grace 18, proactive_return 29, proactive_rules 134,
+    return_greeting 22, router_probe_telemetry 37, runner_log_isolation 7,
+    self_cut 50, single_source 27, speaker_errors 5, speculative 63,
+    speech_engine 124, stall_monitor 20, stream_turn 52, tts_prepad_overlap 21,
+    tts_streaming 32, turn_context_parallel 24, turn_latency_stages 45,
+    voice_session 69, wake_kws 42, wake_tail_anchor 34.
+  - **UNPROVED LIVE.** After ten turns, run `measure_latency.py` on the day's
+    log and read the p50 of `tts_connect_ms` and `tts_first_byte_ms`. If
+    connecting is most of it, a socket opened early is the fix.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
