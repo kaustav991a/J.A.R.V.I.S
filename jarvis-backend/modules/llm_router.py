@@ -23,6 +23,7 @@ or a generator of string chunks (stream=True). Two new optional kwargs were adde
 """
 
 import os
+import itertools
 import json
 import re
 import time
@@ -262,12 +263,18 @@ def _reject_empty(name: str, out, stream: bool):
     one leg of five and left in the other four - root cause #4, which is why this
     lives in the dispatch rather than becoming a fifth copy.
 
-    Streams are checked by their FIRST CHUNK, which the HTTP legs already pull
-    eagerly to surface auth errors; a generator that yields nothing at all is the
-    same empty answer arriving more slowly.
+    A stream is read up to its FIRST WORD, here, for every leg. Groq opens with a
+    chunk that carries no text, and until 2026-12-25 that chunk stopped the clock:
+    the [LLM] line ran 266-982 ms ahead of the first word (run 004205). A stream
+    that ends without a word is the same empty answer arriving more slowly.
     """
     if stream:
-        return out
+        rest, head = iter(out), ""
+        for chunk in rest:
+            head += chunk or ""
+            if head.strip():
+                return itertools.chain([head], rest)
+        raise RuntimeError(f"{name} returned an empty 200 stream")
     if not str(out or "").strip():
         raise RuntimeError(f"{name} returned an empty 200 response")
     return out
@@ -483,15 +490,27 @@ def _log_answer(provider: str, model_id: str, t0: float, stream: bool) -> None:
 
     WP-4.8 run 000541: eight Groq 429s, but no line said which provider had
     answered any turn, so a latency number could not be tied to a provider.
-    For a stream the time is to the first chunk, which the legs pull eagerly.
+    For a stream the time is to the first word (_reject_empty waits for it).
     """
     ms = (time.perf_counter() - t0) * 1000.0
-    kind = "first chunk" if stream else "whole reply"
+    kind = "first word" if stream else "whole reply"
     print(f"[LLM] {provider} answered model={model_id} {ms:.0f} ms ({kind})", flush=True)
 
 
 _REASONING_EFFORTS = ("none", "default", "low", "medium", "high")
 _bad_effort_warned: set[str] = set()
+
+
+def _effort_flag(flag: str) -> str:
+    """The flag's effort, or "" when it is unset or unknown (reported once)."""
+    effort = os.getenv(flag, "").strip().lower()
+    if effort in _REASONING_EFFORTS:
+        return effort
+    if effort and effort not in _bad_effort_warned:
+        _bad_effort_warned.add(effort)
+        print(f"[ROUTER] {flag}={effort!r} is not one of "
+              f"{', '.join(_REASONING_EFFORTS)} — ignored.", flush=True)
+    return ""
 
 
 def _purpose_overrides(purpose: str | None) -> dict[str, dict]:
@@ -508,9 +527,20 @@ def _purpose_overrides(purpose: str | None) -> dict[str, dict]:
       JARVIS_CLASSIFY_REASONING_EFFORT  none/default/low/medium/high, sent only
                                         to a Groq gpt-oss model
 
+    "reply" is the turn's spoken answer. One flag:
+
+      JARVIS_REPLY_REASONING_EFFORT     as above, for GROQ_MODEL when it is a
+                                        gpt-oss model. Run 004205: these think
+                                        before the first word of every reply.
+
     With none set, the call is exactly what it was. No id is written here:
     model ids rot (see GEMINI_MODEL). The local leg is never overridden.
     """
+    if purpose == "reply":
+        effort = _effort_flag("JARVIS_REPLY_REASONING_EFFORT")
+        if effort and GROQ_MODEL.startswith(_GROQ_REASONING_FAMILIES):
+            return {"groq": {"reasoning_effort": effort}}
+        return {}
     if purpose != "classify":
         return {}
     out: dict[str, dict] = {}
@@ -521,13 +551,9 @@ def _purpose_overrides(purpose: str | None) -> dict[str, dict]:
     groq_id = os.getenv("JARVIS_CLASSIFY_GROQ_MODEL", "").strip()
     if groq_id:
         groq["model"] = groq_id
-    effort = os.getenv("JARVIS_CLASSIFY_REASONING_EFFORT", "").strip().lower()
-    if effort in _REASONING_EFFORTS:
+    effort = _effort_flag("JARVIS_CLASSIFY_REASONING_EFFORT")
+    if effort:
         groq["reasoning_effort"] = effort
-    elif effort and effort not in _bad_effort_warned:
-        _bad_effort_warned.add(effort)
-        print(f"[ROUTER] JARVIS_CLASSIFY_REASONING_EFFORT={effort!r} is not one of "
-              f"{', '.join(_REASONING_EFFORTS)} — ignored.", flush=True)
     if groq:
         out["groq"] = groq
     return out
@@ -556,7 +582,7 @@ def universal_llm_call(
     16-token background urgency check timed out on Gemini and opened its breaker
     for 180 s, taking Gemini away from his turns.
 
-    purpose="classify" applies the JARVIS_CLASSIFY_* overrides
+    purpose="classify" or "reply" applies that purpose's flags
     (_purpose_overrides). A provider answering under an override does not open
     its shared breaker when it fails: a bad classify-only id must not take the
     provider away from the reply.
@@ -736,7 +762,7 @@ def _groq_reasoning_kwargs(model: str) -> dict:
 
 def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout,
                model=None, reasoning_effort=None):
-    """`model` / `reasoning_effort` come only from a purpose override (classify)."""
+    """`model` / `reasoning_effort` come only from a purpose override."""
     model_id = model or GROQ_MODEL
     reasoning = dict(_groq_reasoning_kwargs(model_id))
     if reasoning_effort and model_id.startswith(_GROQ_REASONING_FAMILIES):

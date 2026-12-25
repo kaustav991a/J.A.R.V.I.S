@@ -304,7 +304,7 @@ def test_the_probe_answer_still_decides_a_trivial_turn():
 
 
 # ── one line per answered call ──────────────────────────────────────────────
-_LINE = re.compile(r"\[LLM\] (\S+) answered model=(\S+) (\d+) ms \((whole reply|first chunk)\)")
+_LINE = re.compile(r"\[LLM\] (\S+) answered model=(\S+) (\d+) ms \((whole reply|first word)\)")
 
 
 def _answer_lines(text):
@@ -356,7 +356,7 @@ def test_a_stream_is_timed_to_its_first_chunk():
             out = "".join(lr.universal_llm_call(MSGS, stream=True))
     lines = _answer_lines(buf.getvalue())
     check(out == "first second.", f"the stream is returned whole ({out!r})")
-    check(len(lines) == 1 and lines[0][0] == "groq" and lines[0][3] == "first chunk",
+    check(len(lines) == 1 and lines[0][0] == "groq" and lines[0][3] == "first word",
           f"a stream logs its first-chunk time ({lines})")
 
 

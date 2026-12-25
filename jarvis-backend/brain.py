@@ -936,32 +936,6 @@ Examples that are GENERAL conversational, NOT memory actions:
   - "I work at a startup now"
   - "I stopped going to the gym"
 
-PC_OP FILE SYSTEM ROUTING RULES (Phase 8.9 — CRITICAL):
-These two action types are frequently confused. Apply them strictly:
-
-  list_directory  — User wants to SEE the CONTENTS of a known folder.
-    Trigger words: "list", "show", "what's in", "what is in", "what files are in",
-                   "show me what's in", "display", "browse"
-    Target: the folder name (Desktop, Downloads, Documents, etc.)
-    Examples:
-      "List my Desktop files"                -> list_directory, target: Desktop
-      "Show me what's in Downloads"          -> list_directory, target: Downloads
-      "What is in my Documents folder?"      -> list_directory, target: Documents
-      "Show my Downloads"                    -> list_directory, target: Downloads
-      "Display the contents of Desktop"      -> list_directory, target: Desktop
-
-  find_file  — User wants to SEARCH for a specific NAMED file across the drive.
-    Trigger words: "find", "search for", "locate", "where is"
-    Target: the filename or search query
-    Examples:
-      "Find the budget report"               -> find_file, target: budget report
-      "Search for image.png"                 -> find_file, target: image.png
-      "Locate my resume"                     -> find_file, target: resume
-      "Where is my passport scan?"           -> find_file, target: passport scan
-
-  RULE: If the user says "list", "show", or "what's in" before a folder name,
-  it is ALWAYS list_directory, NEVER find_file. Never confuse them.
-
 Output ONLY raw JSON. No markdown, no explanation."""
 
     try:
@@ -1612,6 +1586,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
             json_mode=_is_json_mode,
             timeout=60.0,
             complexity=_complexity,
+            purpose="reply",     # JARVIS_REPLY_REASONING_EFFORT; unset = no change
         )
         
         # FINAL SAFETY OVERRIDE: 
@@ -2002,6 +1977,7 @@ def process_stream(user_text: str, active_user: str = "KAUSTAV"):
             stream=True,
             json_mode=False,
             timeout=60.0,
+            purpose="reply",     # JARVIS_REPLY_REASONING_EFFORT; unset = no change
         )
         
         # F-16 on the streaming path. A claim cannot be withheld once half of it
@@ -2539,6 +2515,7 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         stream=True,
         json_mode=False,
         timeout=60.0,
+        purpose="reply",     # JARVIS_REPLY_REASONING_EFFORT; unset = no change
     )
 
     ran = _actions_ran_recently(memory.get_working_memory(active_user))
@@ -2830,6 +2807,7 @@ def synthesize_info_gen(original_query: str, raw_data: str, active_user: str = "
             stream=True,
             json_mode=False,
             timeout=45.0,
+            purpose="reply",
         )
 
         buffer = ""
@@ -3098,6 +3076,7 @@ def synthesize_info(original_query: str, raw_data: str, active_user: str = "KAUS
             stream=False,
             json_mode=False,
             timeout=45.0,
+            purpose="reply",
         )
     except Exception as e:
         return "I've retrieved the data, but I'm having trouble phrasing a summary. In short: " + raw_data[:100]

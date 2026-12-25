@@ -3312,6 +3312,47 @@ the working tree was clean.
   - **UNPROVED LIVE.** Say "Jarvis, stop" over a long line, then keep quiet:
     the log must show a TIMEOUT with `own_tail=` and no "Speech not
     understood". Then mumble twice: "I didn't catch that, Sir." must come once.
+- **perf(reply): reply reasoning-effort flag, first-word LLM timing, and trim
+  dead classify rules.** Pre-reset sprint batch 2, item e, from the 004205 run.
+  - **What was wrong.** The first word of a reply took 3.6 s at p50. Groq's
+    reasoning effort could be set for classify but not for replies. The `[LLM]`
+    line's time was 266 to 982 ms short of the first word, because the router
+    stopped its clock at Groq's first chunk, which carries no text. And
+    classify_intent sent 1,484 characters of file rules with every request,
+    for an answer that its JSON has no field for.
+  - **The fix.**
+    - `JARVIS_REPLY_REASONING_EFFORT` (none, default, low, medium, high) is
+      sent with the five calls that write a spoken answer, only to a Groq
+      reasoning model. Unset, nothing changes.
+    - `_reject_empty` reads a stream up to its first word, so the `[LLM]` line
+      now says `(first word)`. A stream that ends without a word goes on to the
+      next provider. Before, it ended the turn in silence.
+    - The file rules are gone from the classify prompt. All six fields and
+      every category stay.
+  - **Cost.** With the flag set, a Groq failure on a reply does not open the
+    shared breaker, not even a 429. Each reply then pays for the failed try.
+  - **Not proved.** Whether a lower effort makes the reply faster or worse, and
+    whether classify still picks the same intents. Both need live calls.
+  - **Proof.** `test_reply_effort.py`, 37/37. Against HEAD it scores 23/37.
+  - **Affected harnesses, all green:** agent_core 47, agent_files 39,
+    boot_preflight 109, briefing_sources 44, briefing_truthfulness 48,
+    claims_guard 103, cloud_breaker 32, code_writer 39,
+    conversational_truthfulness 151, desk_fixes 93, fact_governance 33,
+    fast_path_ack 50, gate_row_43 29, groq_no_sdk_sleep 27,
+    hud_source_states 67, intent_fallback 22, latency_paths 60,
+    live_gate_session2 168, live_gate_session4 100, llm_client_reuse 34,
+    llm_failover 70, log_encoding 11, model_ids 8, nvidia_provider 51,
+    partner_contact 47, partner_log_privacy 3, protected_paths 70,
+    ram_budget 49, review_batch3 20, review_batch5 72, romanise_nudge 15,
+    router_probe_telemetry 37, schedule_claims 67, screen_context 59,
+    screen_error_intent 59, single_source 27, soft_lock_exit 31,
+    speculative 63, stream_turn 52, tool_call 52, turn_context_parallel 24,
+    turn_latency_stages 45, urgency_budget 12, url_precondition 70,
+    user_memory_isolation 21, ws_hub 52.
+  - **UNPROVED LIVE.** Set the flag to `low` and ask three open questions. Each
+    `[LLM]` line must say `(first word)`. Compare `main_llm_ttft_ms` and
+    `first_token_ms` with this run's 570 ms and 3618 ms. Then ask for the files
+    on the Desktop: it must still list them.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
