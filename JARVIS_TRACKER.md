@@ -4157,6 +4157,55 @@ the working tree was clean.
     speech_engine 124, stream_turn 53, tts_prepad_overlap 21.
   - **UNPROVED LIVE.** Say "list the files in my Desktop folder": he reads out
     names.
+- **WP-4.8 live run 011449 (2026-12-26, 01:14 to 01:37, 15 turns).** The first
+  run with commits A to G live (HEAD `2e2430b`). The log is
+  `jarvis-backend/logs/desk-20261226-011449.log`, cited as `N:` by `grep -n`
+  line. 23 minutes, one start, 0 restarts, 0 tracebacks, two single `/health`
+  misses while it booted (`N:105`, `N:148`), a clean shutdown
+  (`N:1161-1177`). What Kaustav saw or heard is marked as his. WP-4.8 stays
+  open: three blockers.
+  - **PROVED PASS LIVE:**
+    - **C `2f99d8b`.** The tone covered the wait for the voice, 1478, 1610 and
+      1458 ms (`N:320`, `N:368`, `N:420`). By Kaustav's ear the opening words
+      were clear, three times out of three.
+    - **G `2e2430b`, the request.** The 12 entries of the OneDrive Desktop were
+      read out (`N:1089-1110`), and "I have generated the code for you" was
+      said nowhere in the run. The new rule itself was not needed: this list
+      had commas and not one semicolon.
+    - **A `4a9518b`, one half.** "Hey Jarvis" alone let him talk on
+      (`N:635-636`).
+    - **B `7c884be`, one half.** No "I didn't catch that" loop. It was said
+      once, for a capture with no words in it (`N:793-794`).
+  - **PARTIAL:**
+    - **E `2f43b8a`.** Kaustav saw INTERRUPTED on his voice stop. The voice
+      ended about 40 ms after the hit (`N:640-643`).
+  - **Speed against run 222558, median of all turns with a voice:**
+    - first_audio 3462 ms (was 3475), first_sentence 2012 (2671), first_token
+      1936 (2044), classify_intent 787 (590).
+    - tts_net 1489 (884): tts_connect 554 (596), tts_first_byte 852 (233).
+    - The two runs have different turns. On streamed turns alone first_audio
+      went from 2970 (4 turns) to 3615 (11 turns), because the cloud voice took
+      0.6 s longer to send its first byte.
+  - **BLOCKERS:**
+    - **1. He cuts himself off (A `4a9518b`).** Three times while Kaustav was
+      silent. Twice a false "hey jarvis" paired with a false stop word after
+      it: "quiet" 2.4 s later (`N:369-375`) and "enough" 1.9 s later
+      (`N:538-547`). Once a false whole "jarvis stop" after 21 characters
+      (`N:933-935`).
+    - **2. Follow-ups on the screen (B `7c884be`).** "I said fix the error" did
+      not read the screen (`N:848-858`). "Show me the corrected line" got
+      "Which script file contains the line" (`N:942-953`). "Yeah thank you" and
+      "yeah ok thanks" went to the model (`N:982-991`, `N:1025-1034`).
+    - **3. The camera side went quiet without an error.** The face checks ran
+      once a second until 01:18:43 (`N:255`), came back for one check
+      (`N:303`), and never again. The cursor overlay left twice for want of a
+      state frame (`N:263`, `N:334`). No fault, no supervisor restart. Kaustav
+      saw the webcam light stay on and a camera picture on the HUD. The log has
+      one camera stream, from 01:17:12 (`N:123`), and its owner let go of the
+      camera at `N:277`.
+  - **NOT EXERCISED:** D `f8f9047`, F `60ec7c8`, the palm stop, and E's
+    SYSTEM_LOG after an unlock. With no camera the desk could not lock either:
+    the log has no lock line.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
