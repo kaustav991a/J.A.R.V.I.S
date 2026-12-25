@@ -3505,6 +3505,77 @@ the working tree was clean.
     a pause inside a sentence, and look for `speech paused` in the log. Then say
     "Jarvis, stop" early in a long line: he must go quiet and stay quiet, and
     never cut himself off.
+- **WP-4.8 live run 170819 (2026-12-25, 17:08 to 18:09, 21 turns).** The
+  first run with pre-reset batches 1 and 2 live (HEAD `00c8193`). The log is
+  `jarvis-backend/logs/desk-20261225-170819.log`, cited as `R:`. `R:` numbers
+  are `grep -n` lines; PowerShell's `Get-Content` counts 2 more after `R:277`.
+  Kaustav's own notes are marked as his. WP-4.8 stays open: four blockers.
+  - **PROVED PASS LIVE:**
+    - **b `000e22c`.** `ollama_probe` is 0 ms on all 17 turns that logged it.
+    - **c `3371493`.** Silent for 29 minutes while he was away, after the
+      "stepped away" line itself.
+    - **d `3b17045`.** Kaustav's HUD photo (stamped 17:38:54) shows a calm
+      SYSTEM_LOG with no daemon line every 2 s. The log can't show this.
+    - **g `e703c8f`.** No capture of his own voice tail. Empty captures log
+      length and level, and he listens again (`R:1812-1813`).
+    - **h `f7f3e3a`.** Misses held up to 4/5, then he matched again
+      (`R:1918-1928`). No `stranger_confirmed` in the run.
+    - **P8 `d73e87c`.** A bare "ok" got "Very good, Sir." (`R:1892-1893`) with
+      no reply, classify or action call. One background memory call ran
+      (`R:1895`).
+    - **Step 4.** Tomorrow's calendar in one turn (`R:671-690`).
+    - **Step 6.** A palm cut him off (`R:1177`). No palm stop while steering.
+    - **Step 7, in part.** Rate-based scroll and look-down steering, both
+      confirmed by Kaustav. Scrolling is not logged.
+    - **Shutdown.** Clean and authenticated (`R:2567-2584`), 0 tracebacks.
+  - **Latency at p50, against 004205** (`tools/measure_latency.py --since
+    2026-12-25T17:08:24`):
+
+    | Stage | 004205 | 170819 | Change |
+    |---|---|---|---|
+    | `first_audio_ms` | 4673 | 3742 | -20% (p95 4818) |
+    | `first_sentence_ms` | 3504 | 2334 | -33% |
+    | `first_token_ms` | 3618 | 2508 | -31% |
+    | `main_llm_ttft_ms` | 570 | 632 | now times the first word |
+    | `tts_net_ms` | 1148 | 1089 | -5% |
+    | `classify_intent_ms` | 1372 | 766 | -44% |
+    | `ollama_probe_ms` | 627 | 0 | gone |
+
+    `speculative_hits` is 2 of 21. Every stage with a target still misses it,
+    except `wake_ms`.
+  - **Kaustav's notes:**
+    - Clicks and stutters in the streamed voice (i): minimal.
+    - Step 10: the greeting came about 3 to 4 s after he sat down. It was
+      about 10 s before.
+    - In the same photo the "stepped away" entry in SYSTEM_LOG is shown twice,
+      joined by " // ".
+    - The photo also shows that the HUD did not lock while he was away. Only
+      the `STATUS: SECURITY_LOCKED` header and the log text changed. The orb
+      stayed blue, and READY, COMMAND LINE and EXECUTE stayed live.
+    - The photo's stamp is 23 s before the line was sent (17:39:17), so the
+      two clocks differ.
+  - **BLOCKERS:**
+    1. **a `03ca554` FAIL.** He stopped his own "stepped away" line while
+       Kaustav was away (`R:2045-2054`). Four "hey jarvis" cuts are
+       unexplained (`R:770`, `R:928`, `R:1029`, `R:1450`), and one voice stop
+       needed a second "stop" (`R:804-807`).
+    2. **e `a323c29` PARTIAL.** `(first word)` is logged 36 times, but the
+       Desktop files question failed 3 of 3 (`R:584`, `R:632`, `R:730`).
+    3. **f `4782cb5` PARTIAL.** Clicks reach Windows with the HUD in front
+       (`R:1254`), but the taskbar icon did not open. 13 right clicks fired
+       against 16 left clicks.
+    4. **Boot.** Start #1 stopped answering before the HUD opened
+       (`R:160-163`), and the watchdog restarted it once. Start #2 was
+       healthy.
+  - **GAPS:**
+    - **i `00c8193` PARTIAL.** `tts_net_ms` fell only 5%, and three replies
+      took 2.0 to 2.6 s. One `speech paused`: a 240 ms stall during the face
+      scan (`R:259`).
+    - **Step 8** worked only after an explicit "look at my screen"
+      (`R:1738-1757`).
+    - **Unconfirmed:** the HUD's INTERRUPTED label in Step 6, and whether
+      SECURITY_LOCKED cleared on his return.
+    - **Skipped:** Step 9 (TV) and the Mousumi bridge.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
