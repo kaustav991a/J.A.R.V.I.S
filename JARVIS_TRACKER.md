@@ -3848,6 +3848,75 @@ the working tree was clean.
   - **UNPROVED LIVE.** After ten turns, run `measure_latency.py` on the day's
     log and read the p50 of `tts_connect_ms` and `tts_first_byte_ms`. If
     connecting is most of it, a socket opened early is the fix.
+- **WP-4.8 live run 222558 (2026-12-25, 22:25 to 23:08, 15 turns).** The first
+  run with the eight fixes above live (HEAD `5949a10`). The log is
+  `jarvis-backend/logs/desk-20261225-222558.log`, cited as `V:` by `grep -n`
+  line. 42 minutes, 0 restarts, 0 tracebacks, a clean shutdown
+  (`V:3728-3747`). What Kaustav saw or heard is marked as his. WP-4.8 stays
+  open: six blockers.
+  - **PROVED PASS LIVE:**
+    - **2 `ebe3cae`.** `list_directory` read 12 entries from the OneDrive
+      Desktop, the panel opened, and he named the newest one (`V:1003-1007`,
+      `V:1027`).
+    - **6 `a188eaa`.** "yeah fix the error" and "fix the error" went straight
+      to `read_screen` the first time each was heard, and he named the
+      ZeroDivisionError (`V:1890-1909`, `V:2065-2079`, `V:3131-3148`).
+    - **8 `5949a10`.** 72 clips logged `connect_ms` and `first_byte_ms`, and
+      `measure_latency.py` read them.
+  - **PARTIAL:**
+    - **7 `94bee36`.** It locked and opened by face twice (`V:2437`, `V:2503`,
+      `V:3296`, `V:3321`). Kaustav saw only the code box and the unlock button.
+      The "stepped away" line played to its end (`V:2439-2449`). The typed code
+      and a blocked click were not tried.
+    - **4 `ac323ae`.** 501 of 505 probes were answered. Three misses were in
+      the boot (`V:318-320`), which also dumped the stacks once (`V:61`). One
+      came after it (`V:501`).
+  - **Latency at p50, against 170819** (`tools/measure_latency.py --since
+    2026-12-25T22:26:00`):
+
+    | Stage | 170819 | 222558 | Change |
+    |---|---|---|---|
+    | `first_audio_ms` | 3742 | 3475 | -7% (p95 8588, was 4818) |
+    | `first_sentence_ms` | 2334 | 2671 | +14%, slower |
+    | `first_token_ms` | 2508 | 2044 | -19%, only 4 turns |
+    | `main_llm_ttft_ms` | 632 | 396 | -37%, only 4 turns |
+    | `classify_intent_ms` | 766 | 590 | -23% |
+    | `ollama_probe_ms` | 0 | 0 | 12 of 12 turns |
+    | `tts_net_ms` | 1089 | 884 | -19% |
+    | `tts_connect_ms` | - | 596 | new |
+    | `tts_first_byte_ms` | - | 233 | new |
+
+    `first_audio_ms` is 37.5% under the 5557 ms of the first baseline.
+    `stt_ms` is 835, `tts_decode_ms` 2, `speculative_hits` 0 of 15. The p95 is
+    mostly one turn whose cloud transcription timed out after 7 s (`V:584`).
+    Connecting is about two thirds of the wait for his voice.
+  - **BLOCKERS:**
+    1. **1 `fc43d98` FAIL.** The spotter heard "hey jarvis" in his own voice
+       and cut him off twice, 1.4 s and 1.7 s after his first sound
+       (`V:644-649`, `V:1292-1295`). The 1.2 s guard was over. No wake
+       word came before either line.
+    2. **New: the first word is lost.** Kaustav misses the first word of
+       nearly every spoken reply. The log can't show it.
+    3. **New: clear requests answered "I didn't catch that, Sir".** Six of six:
+       "show me the corrected line" (`V:2011`, `V:2042`, `V:2124`) and "thank
+       you" (`V:2569`, `V:2613`, `V:2655`). The transcripts were good and the
+       model answered in under 1 s. The France question worked (`V:2965`).
+    4. **3 `b8b0b35` FAIL.** Eight tries on the taskbar gave one left click at
+       (895, 1063), where Kaustav saw nothing open (`V:1314`), one right click
+       after 5.76 s at (579, 1072) (`V:1239`), and six cancelled holds of 3.6
+       to 22.5 s.
+    5. **5 `38a0f2a` NOT PROVED, and the HUD label FAILS.** From Kaustav's
+       screen recording: at the palm stop (22:59:21, `V:3167`) the status pill
+       went blank and never said INTERRUPTED. SYSTEM_LOG was not on the screen
+       at all, so the "stepped away" entry could not be checked.
+    6. **7 `94bee36`, the refusal is spoken.** Off camera, "hey jarvis" at the
+       locked desk was refused (`V:2460`, `V:2474`), but he said "The desk is
+       locked, Sir" aloud (`V:2461`, `V:2475`). It must be silent.
+  - **Smaller:**
+    - The code filter put "I have generated the code for you, Sir." in place of
+      the first sentence about the Desktop files (`V:1012-1013`).
+    - The second "Welcome back" was dropped by the greeting cooldown
+      (`V:3323`), as designed.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
