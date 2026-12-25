@@ -3648,6 +3648,39 @@ the working tree was clean.
   - **UNPROVED LIVE.** Ask "What files are on my Desktop?". The panel must show
     the files he sees on his Desktop, and the spoken count must be right. Then
     ask to find a file by name.
+- **fix(gesture): a hand that relaxed is no longer a right click.** Blocker 3
+  of run 170819.
+  - **What was wrong.** 13 right clicks beside 16 left ones, held 1.63 to
+    13.87 s (`R:1240`, `R:1292`), and the taskbar icon did not open. A pinch
+    lands under a 0.30 gap but stays down until 0.60. A hand that relaxed at
+    0.45, or curled into a fist, was still a held pinch, and opening it past
+    1.5 s was a right click. A hand out of the picture counted as holding too.
+  - **The fix.**
+    - A hold is a right click only if the tips stayed within 0.40 all along
+      (`JARVIS_DWELL_MAX_GAP`). Apart, in a fist or out of sight for more than
+      0.3 s cancels it: no click at all.
+    - Taps are untouched, curled ones too.
+    - Every click line has the closest gap, the typical gap and the cursor in
+      screen pixels. A cancelled hold gets a line as well.
+  - **Cost.** A right click held loosely, past 0.40, is lost. The log line
+    will say so, with the gap to tune by.
+  - **Not covered.** Run 170819 logged no gap, so how many of the 13 were
+    parked hands is not known. The missed taskbar click is not explained yet;
+    the position in the log is there to explain it.
+  - **Proof.** `test_gesture_parked_pinch.py`, 44/44: the real engine, daemon
+    dispatch and pointer on synthetic hands. Against HEAD it scored 13/44. Two
+    older tests pinned the right click after a fist and now pin the cancel.
+  - **Affected harnesses, all green:** absence_gate 80, ambient_camera 15,
+    calibrate_gesture 14, camera_owner 68, face_unmirrored 28,
+    gesture_calibration 48, gesture_camera 61, gesture_click 12,
+    gesture_dropout 23, gesture_engine 91, gesture_hold_gap 21,
+    gesture_mirror 22, gesture_os_pointer 43, gesture_owner_hold 20,
+    gesture_reticle 10, gesture_tap_scroll 51, live_gate_session4 100,
+    lockdown_exits 84, perception_proc 91, review_batch5 72, same_pos_grace 32,
+    screen_context 59, self_cut 50, shm_frame 35, single_source 27.
+  - **UNPROVED LIVE.** Click a taskbar icon with a quick tap, then rest the
+    hand half open for 5 s: no menu may open. Then hold the tips together for
+    2 s: one menu. Compare `at=(x, y)` with the icon.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

@@ -247,6 +247,13 @@ class GestureConfig:
     # 0.75 s (a stale calibration JSON was shadowing this default with it) turned
     # 16 of those 33 left clicks into right clicks, reproducing the G6.2 bug.
     dwell_right_click_s: float = 1.5
+    # Run 170819: 13 right clicks, held up to 13.87 s. A pinch stays down until the
+    # gap passes pinch_up, so a hand that relaxed halfway open was still "holding".
+    # A hold is a right click only if the tips stayed together: further apart than
+    # dwell_max_gap, curled into a fist or out of sight, for longer than
+    # dwell_loosen_s (opening the hand takes less), cancels it. Taps are not touched.
+    dwell_max_gap: float = 0.40
+    dwell_loosen_s: float = 0.3
     # G6.2: after a pinch release, suppress GRAB (fist) for this long so a
     # curled-hand click doesn't bleed straight into a drag as the hand reopens
     # through the fist-shaped zone. A real grab a beat later still engages.
@@ -333,6 +340,7 @@ class GestureConfig:
                                ("JARVIS_PINCH_DOWN", "pinch_down"),
                                ("JARVIS_PINCH_UP", "pinch_up"),
                                ("JARVIS_DWELL_RIGHT_CLICK_S", "dwell_right_click_s"),
+                               ("JARVIS_DWELL_MAX_GAP", "dwell_max_gap"),
                                ("JARVIS_GRAB_AFTER_PINCH_S", "grab_after_pinch_s"),
                                ("JARVIS_GRAB_TRANSIT_S", "grab_transit_s"),
                                ("JARVIS_CURLED_TAP_DOWN", "curled_tap_down"),
@@ -441,6 +449,11 @@ class GestureEngine:
         self._pinch_up_t: float | None = None        # G6.2: last pinch release (grab cooldown)
         self._last_click_t = -1e9
         self.last_pinch_held_s = 0.0    # G6.2 diagnostic: hold length of the last pinch
+        self.last_pinch_gap = 0.0       # ...its smallest thumb-index gap (hand sizes)
+        self.last_pinch_typical = 0.0   # ...and the median one
+        self._hold_gaps: list[float] = []            # the pinch now down, frame by frame
+        self._hold_ok_t = 0.0                        # when its tips were last seen together
+        self._parked = False                         # it relaxed: no right click any more
         self._last_click_pos: tuple[float, float] | None = None
         self._last_emit: tuple[float, float] | None = None   # absolute mode last target
         self._rel_prev: tuple[float, float] | None = None    # relative: prev smoothed centroid
@@ -453,6 +466,7 @@ class GestureEngine:
         self._closing = False                        # the pinch now down may be a closing fist
         self._near_armed = False                     # curled near-tap: seen open since the last grab
         self._near_n = self._near_open_n = 0
+        self._near_gaps: list[float] = []
         self._near_t = 0.0
         self._last_seen_t: float | None = None
         # WP-3.3 command-gesture state
@@ -919,6 +933,19 @@ class GestureEngine:
     def _near_reset(self) -> None:
         self._near_armed = False
         self._near_n = self._near_open_n = 0
+        self._near_gaps: list[float] = []
+
+    def _track_hold(self, pose: str, d_left: float, t: float) -> None:
+        """One frame of a pinch that is down: are the tips still together?"""
+        self._hold_gaps.append(d_left)
+        if t - self._hold_ok_t > self.cfg.dwell_loosen_s:
+            self._parked = True
+        if d_left <= self.cfg.dwell_max_gap and pose != "fist":
+            self._hold_ok_t = t
+
+    def _note_gaps(self, gaps: "list[float]") -> None:
+        self.last_pinch_gap = min(gaps, default=0.0)
+        self.last_pinch_typical = sorted(gaps)[len(gaps) // 2] if gaps else 0.0
 
     def _update_curled_tap(self, ext, d_left, centroid, t, intents, settled) -> None:
         """A tap with the other fingers curled whose tips never met inside pinch_down.
@@ -935,6 +962,7 @@ class GestureEngine:
                 return
             self._near_open_n += 1
             if self._near_open_n >= cfg.debounce_frames:
+                self._note_gaps(self._near_gaps)
                 self._near_reset()
                 self._pinch_up_t = t
                 self.last_pinch_held_s = t - self._near_t
@@ -946,6 +974,7 @@ class GestureEngine:
                 if not self._near_n:
                     self._near_t = t
                 self._near_n += 1
+                self._near_gaps.append(d_left)
 
     def _update_pinches(self, pose, d_left, centroid, t, intents, settled) -> None:
         """The left pinch (thumb+index) does BOTH clicks, split by DWELL (G5.1):
@@ -953,7 +982,9 @@ class GestureEngine:
         - a QUICK pinch (down then up under dwell_right_click_s) = LEFT CLICK,
           with the double-click window (a 2nd quick tap, same spot, inside
           double_window_s -> DOUBLE CLICK);
-        - a HELD pinch (>= dwell_right_click_s) = RIGHT CLICK.
+        - a HELD pinch (>= dwell_right_click_s) = RIGHT CLICK, if the tips stayed
+          together all along (_track_hold); a hand that relaxed or curled into a
+          fist meanwhile did not mean one, and gets a "pinch_cancelled" instead.
 
         Both fire on the UP transition, once the hold length is known — so the
         cursor (frozen during the pinch) has settled on the target. The finicky
@@ -1006,9 +1037,12 @@ class GestureEngine:
 
         # A grab in progress never pinches. A fist SHAPE without one still may:
         # the other fingers often curl before the thumb lands.
+        if self._left.down:
+            self._track_hold(pose, d_left, t)
         ev = self._left.update(2.0 if self._dragging else d_left, t)
         if ev == "down":
-            self._pinch_down_t = t
+            self._pinch_down_t = self._hold_ok_t = t
+            self._hold_gaps, self._parked = [d_left], False
             return
         if ev != "up":
             return
@@ -1018,9 +1052,10 @@ class GestureEngine:
         self._pinch_down_t = None
         held = (t - down_t) if down_t is not None else 0.0
         self.last_pinch_held_s = held   # diagnostic readout (spike prints it)
+        self._note_gaps(self._hold_gaps)
 
         if held >= self.cfg.dwell_right_click_s:
-            intents.append(("right_click",))
+            intents.append(("pinch_cancelled",) if self._parked else ("right_click",))
             self._last_click_t = -1e9   # a dwell is not a left tap
             return
         self._tap(centroid, t, intents)

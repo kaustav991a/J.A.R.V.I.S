@@ -514,8 +514,9 @@ def test_grab_transit_still_drags_the_cursor():
 def test_fist_after_the_transit_window_leaves_the_pinch_alone():
     # The reclassify is time-boxed on purpose. A pinch deliberately held well past
     # grab_transit_s is INTENT, so curling up afterwards must not retroactively
-    # become a grab — the dwell right-click still wins. Pins the window so it
-    # can't be widened until it swallows real pinches.
+    # become a grab. Pins the window so it can't be widened until it swallows real
+    # pinches. Since run 170819 it is not a right click either: the hand let go of
+    # the hold by drifting into a fist (test_gesture_parked_pinch.py).
     sim = engaged_sim()
     sim.feed(PALM, 40)
     out = sim.feed(pinched(), 20)          # ~0.67s hold, past grab_transit_s=0.4
@@ -523,7 +524,8 @@ def test_fist_after_the_transit_window_leaves_the_pinch_alone():
     out += sim.feed(PALM, 8)
     k = kinds(out)
     assert "drag_start" not in k, f"a matured pinch is not a grab, got {k}"
-    assert k.count("right_click") == 1, f"dwell still decides, got {k}"
+    assert "right_click" not in k, f"a hold that became a fist is nothing, got {k}"
+    assert k.count("pinch_cancelled") == 1, f"and says so, got {k}"
 
 
 def test_quick_tap_then_deliberate_fist_keeps_both():
@@ -540,8 +542,9 @@ def test_quick_tap_then_deliberate_fist_keeps_both():
 
 
 def test_grab_transit_zero_disables_the_reclassify():
-    # Safety valve: if the window ever misfires on someone's hand, 0 restores the
-    # old (wrong) behaviour exactly — same input, right_click and no grab.
+    # Safety valve: if the window ever misfires on someone's hand, 0 turns the
+    # reclassify off: no grab. The old right click does not come back with it, since
+    # a hold that parks as a fist is cancelled (run 170819).
     sim = engaged_sim_cfg(grab_transit_s=0.0)
     sim.feed(PALM, 40)
     out = sim.feed(CLOSING, 3)
@@ -549,7 +552,7 @@ def test_grab_transit_zero_disables_the_reclassify():
     out += sim.feed(PALM, 6)
     k = kinds(out)
     assert "drag_start" not in k, f"disabled -> no reclassify, got {k}"
-    assert k.count("right_click") == 1, f"old behaviour returns, got {k}"
+    assert "right_click" not in k and k.count("pinch_cancelled") == 1, f"cancelled, got {k}"
 
 
 def test_grab_transit_env_tunable():

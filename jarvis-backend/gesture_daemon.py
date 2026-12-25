@@ -329,6 +329,8 @@ _ACTION_LABEL = {
     "click": "click", "double_click": "double", "right_click": "right",
     "drag_start": "grab", "drag_end": "drop",
 }
+#: The log also says when a long pinch was NOT a right click. The HUD does not.
+_LOG_LABEL = {**_ACTION_LABEL, "pinch_cancelled": "hold cancelled (fingers came apart)"}
 
 
 def _monitor_power(off: bool) -> None:
@@ -617,18 +619,33 @@ class GestureDaemon:
         from modules.config import get_settings
         return str(get_settings().jarvis_gesture_target).lower() == "hud"
 
-    def _log_clicks(self, engine, intents, target: str, hud_only: bool) -> None:
-        """One line per click, grab and drop, with who received it. Run 004205 had
-        no click line, so a lost tap could not be told from one that became a drag."""
+    @staticmethod
+    def _place(engine, pointer, hud_only: bool) -> str:
+        """Where the click went: screen pixels, or for a HUD click fractions of the HUD."""
+        try:
+            if hud_only:
+                return " at=(%.3f, %.3f)" % tuple(engine.hand_xy)
+            return " at=(%d, %d)" % pointer.where()
+        except Exception:  # noqa: BLE001 -- a log line never costs a click
+            return ""
+
+    def _log_clicks(self, engine, pointer, intents, target: str, hud_only: bool) -> None:
+        """One line per click, grab and drop, with who received it, where, and how far
+        apart the fingers were (in hand sizes: closest, and the median of the pinch).
+        Run 004205 had no click line, so a lost tap could not be told from one that
+        became a drag; run 170819 had no gap and no place, so a stray right click could
+        not be told from a meant one. Called after the pointer, so the glide has landed."""
         where = "hud" if hud_only else "windows"
         front = " (hud in front)" if target == "hud" and not hud_only else ""
         for it in intents:
-            label = _ACTION_LABEL.get(it[0])
+            label = _LOG_LABEL.get(it[0])
             if label is None:
                 continue
-            held = (f" held={engine.last_pinch_held_s:.2f}s"
-                    if it[0].endswith("click") else "")
-            print(f"[GESTURE] {label} target={where}{front}{held}", flush=True)
+            held = (f" held={engine.last_pinch_held_s:.2f}s gap={engine.last_pinch_gap:.2f}"
+                    f" typical={engine.last_pinch_typical:.2f}"
+                    if not it[0].startswith("drag") else "")
+            print(f"[GESTURE] {label} target={where}{front}{held}"
+                  f"{self._place(engine, pointer, hud_only)}", flush=True)
 
     def _target(self, now: float | None = None) -> str:
         """"hud" when the settings flag says so, or the foreground window is the
@@ -769,9 +786,10 @@ class GestureDaemon:
                                   steering=bool(engine.engaged or self.practice_mode))
             if hud_only or target != "hud" or self.practice_mode:
                 self._publish_cursor(engine, handedness, now)
-            self._log_clicks(engine, intents, target, hud_only)
         if not hud_only:
             pointer.execute(intents)
+        if owner_ok:
+            self._log_clicks(engine, pointer, intents, target, hud_only)
         return intents, denied
 
     def _ui(self, frame: dict, mirror: bool = False) -> None:

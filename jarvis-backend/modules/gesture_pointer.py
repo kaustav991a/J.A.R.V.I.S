@@ -66,6 +66,12 @@ if sys.platform == "win32":
                                   dwFlags=flags, time=0, dwExtraInfo=0))
         ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
+    def _screen() -> tuple[int, int, int, int]:
+        """The virtual desktop in physical pixels: left, top, width, height."""
+        gsm = ctypes.windll.user32.GetSystemMetrics
+        return (gsm(_SM_XVIRTUALSCREEN), gsm(_SM_YVIRTUALSCREEN),
+                gsm(_SM_CXVIRTUALSCREEN) or 1, gsm(_SM_CYVIRTUALSCREEN) or 1)
+
     # Virtual-desktop metric indices for GetSystemMetrics.
     _SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN = 76, 77
     _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 78, 79
@@ -77,15 +83,14 @@ if sys.platform == "win32":
         from where the cursor ACTUALLY is (self-correcting if it drifts)."""
         pt = _POINT()
         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-        gsm = ctypes.windll.user32.GetSystemMetrics
-        x0 = gsm(_SM_XVIRTUALSCREEN)
-        y0 = gsm(_SM_YVIRTUALSCREEN)
-        w = gsm(_SM_CXVIRTUALSCREEN) or 1
-        h = gsm(_SM_CYVIRTUALSCREEN) or 1
+        x0, y0, w, h = _screen()
         return ((pt.x - x0) / w, (pt.y - y0) / h)
 else:  # non-Windows: import must stay safe for the harness
     def _real_send(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> None:
         raise RuntimeError("SendInput backend is Windows-only")
+
+    def _screen() -> tuple[int, int, int, int]:
+        return (0, 0, 1, 1)
 
     def _real_cursor_norm() -> tuple[float, float]:
         return (0.5, 0.5)
@@ -183,6 +188,13 @@ class PointerBackend:
         x = min(max(cx + dx, 0.0), 1.0)
         y = min(max(cy + dy, 0.0), 1.0)
         self._send(self.MOVE_FLAGS, to_absolute(x), to_absolute(y))
+
+    def where(self) -> tuple[int, int]:
+        """Where the OS cursor is, in physical pixels: what a click just hit. Asked of
+        Windows, not taken from the target, because the real mouse moves it too."""
+        x0, y0, w, h = _screen()
+        nx, ny = self._cursor()
+        return (x0 + round(nx * w), y0 + round(ny * h))
 
     def left_down(self) -> None:
         self._send(MOUSEEVENTF_LEFTDOWN)
