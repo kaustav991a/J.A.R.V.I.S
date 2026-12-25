@@ -75,6 +75,22 @@ D9  Calling him is not a stop: "hey jarvis" needs a stop word like any other nam
     Jarvis ... stop" cut him 11 times instead of 24, and a plain "Hey Jarvis"
     followed by a misheard word of his own 8 times instead of 10. The cost: "Hey
     Jarvis" no longer silences him. "Jarvis, stop", the palm and the HUD do.
+D10 Across two results a name pairs with "stop" and with no other word. WP-4.8 run
+    011449: a false "hey jarvis" paired with a false "quiet" 2.4 s later, and with a
+    false "enough" 1.9 s later, and nobody had spoken. Of the 14 paired cuts from 19
+    to 26 December only two ended in "stop". Whole phrases ("jarvis quiet") are
+    still heard in one result.
+D11 A spoken stop must leave something behind. WP-4.8 run 011449: a false "jarvis
+    stop" out of his own voice cut him off after 21 characters, and D7 did not see
+    it, because the scan of that clip had no "stop" there. So his own sound is taken
+    out of the last seconds of the microphone (`modules/left_over.py`), and a stop
+    after which less than LEFT_OVER_DB is left is his own echo. Offline, with a real
+    recogniser over simulated rooms: none of 471 hits out of his own voice passed,
+    and 276 of 280 real "Jarvis, stop" did. It fails OPEN: without a recording, the
+    samples of what he plays or an answer, the stop counts as before. A whole stop
+    said again within SECOND_TRY_S counts whatever is left, so a room this check
+    cannot handle never locks Kaustav out. Every candidate logs its `left_db`.
+    Palm and HUD stops never come here (D2).
 """
 from __future__ import annotations
 
@@ -89,6 +105,7 @@ import numpy as np
 from modules.config import get_settings
 from modules.contracts import Ev, VoiceState
 from modules.jlog import get_logger
+from modules.left_over import MAX_DELAY_S, RATE, WINDOW_S, left_over_db
 
 _log = get_logger("BARGE")
 
@@ -126,6 +143,13 @@ OWN_EARLY_S = 0.3
 MISHEARD_AS = {"sir": ("silence",)}
 #: the estimate runs early (pauses are not in the text), so it holds this much longer
 ESTIMATE_LATE_S = 0.3
+#: D10: the only word a name from an EARLIER result pairs with
+PAIR_WORDS = frozenset({"stop"})
+#: D11: with less than this left of the microphone once he is taken out, it was him
+LEFT_OVER_DB = -8.0
+#: D11: a whole stop this long after one that was ignored for it counts (not sooner:
+#: one sound can be reported twice)
+SECOND_TRY_S = (0.8, 4.0)
 
 #: D6 -- voice states that mean a voice TURN is running. After a barge-in in
 #: one of these the session's loop is about to capture, so LISTENING is true.
@@ -139,7 +163,8 @@ TURN_STATES = frozenset({VoiceState.LISTENING, VoiceState.THINKING,
                          VoiceState.EXECUTING, VoiceState.SPEAKING})
 
 
-def addressed_stop(words: "list[str]", *, name_first: bool = False) -> Optional[str]:
+def addressed_stop(words: "list[str]", *, name_first: bool = False,
+                   stop_words: frozenset = STOP_WORDS) -> Optional[str]:
     """The stop this utterance amounts to, as "jarvis <stop word>", or None.
 
     Token co-occurrence, not a contiguous phrase (D5): a name word and a stop
@@ -150,11 +175,12 @@ def addressed_stop(words: "list[str]", *, name_first: bool = False) -> Optional[
     `name_first` demands the order he actually speaks it in - name, then stop.
     It is used when the two words come from DIFFERENT recogniser results: live
     (2026-11-15 13:05) a bleed "silence" followed by a bleed "jarvis" paired
-    into a stop and cut off the instructions for leaving a lock.
+    into a stop and cut off the instructions for leaving a lock. `stop_words` is
+    what counts as a stop there (PAIR_WORDS, D10).
     """
     tail = [w for w in words if w][-ROLLING_TOKENS:]
     names = [i for i, w in enumerate(tail) if w in NAME_WORDS]
-    stops = [i for i, w in enumerate(tail) if w in STOP_WORDS]
+    stops = [i for i, w in enumerate(tail) if w in stop_words]
     best = None
     for i in names:
         for j in stops:
@@ -211,6 +237,8 @@ class OwnVoice:
         self._submit = submit
         #: (monotonic start, [(seconds into the clip, word)]); the list may still be filling
         self._played: deque[tuple[float, list]] = deque(maxlen=8)
+        #: D11: (monotonic start, the clip itself), for `played`
+        self._sounds: deque[tuple[float, Any]] = deque(maxlen=8)
         #: D8: when the first clip of this utterance began to sound; None until then
         self.sound_t: Optional[float] = None
 
@@ -245,6 +273,29 @@ class OwnVoice:
         if self.sound_t is None:
             self.sound_t = t
         self._played.append((t, getattr(clip, "own_words", None) or []))
+        self._sounds.append((t, clip))
+
+    def played(self, now: float, seconds: float) -> Optional[np.ndarray]:
+        """D11: what he sent to the speaker in the `seconds` before `now`, one int16
+        signal with silence between the clips. None when any of it is not known."""
+        t_from, out = now - seconds, np.zeros(int(seconds * RATE), dtype=np.int16)
+        # a clip that paused for the network is reported again with its new start
+        for t0, clip in {id(c): (t, c) for t, c in list(self._sounds)}.values():
+            pcm = getattr(clip, "pcm", None)
+            if pcm is None:
+                if t0 < now and t0 + float(getattr(clip, "duration", None) or seconds) > t_from:
+                    return None
+                continue
+            at = round((t0 - t_from) * RATE)
+            part = np.asarray(pcm[max(0, -at):max(0, len(out) - at)], dtype=np.int16)
+            at = max(0, at)
+            out[at:at + len(part)] = part
+        return out
+
+    def near(self, now: float, within_s: float = 1.0) -> str:
+        """For the log: what the map has around this moment, as "word@lag"."""
+        return " ".join(f"{w}@{now - t0 - at:+.1f}" for t0, said in list(self._played)
+                        for at, w in list(said) if abs(now - t0 - at) <= within_s) or "none"
 
     def lag(self, words: "list[str]", now: float) -> Optional[float]:
         """Seconds between his own clip giving this hit's deciding word and `now`;
@@ -313,6 +364,7 @@ class BargeIn:
         self._end_t = -1e9                                  # when he last finished a line
         self._run_t: Optional[float] = None                 # D8: the tail of the line it follows on
         self._trigger_t = 0.0
+        self._echo_t = -1e9                                 # D11: when a whole stop was left out
         self.triggers = 0
         self.ignored = 0
 
@@ -333,6 +385,9 @@ class BargeIn:
                              (Ev.GESTURE_INTENT, self._on_gesture, "barge.gesture"),
                              (Ev.HUD_COMMAND, self._on_hud, "barge.hud")):
             self._unsubs.append(self._bus.subscribe(ev, fn, name=name))
+        if self._hub is not None:
+            # D11: load what the check needs now, not at the first stop he hears
+            _scans.submit(left_over_db, np.ones(RATE * 2, np.int16), np.ones(RATE * 3, np.int16))
         return True
 
     def stop(self) -> None:
@@ -366,6 +421,7 @@ class BargeIn:
         self.own_voice.sound_t = None
         self._sentences.clear()
         self._heard.clear()
+        self._echo_t = -1e9
         self._mode("stop")
 
     def _on_sentence(self, evt: Any) -> None:
@@ -400,6 +456,24 @@ class BargeIn:
         if (evt.payload or {}).get("cmd") == "stop":
             await self.trigger("hud")
 
+    def _left_over(self, now: float) -> Optional[float]:
+        """D11: dB left of the last second of the microphone without his own voice.
+        None = cannot judge (no hub, no samples, a fault), and then the stop counts."""
+        if self._hub is None:
+            return None
+        try:
+            ref = self.own_voice.played(now, WINDOW_S + MAX_DELAY_S)
+            return None if ref is None else left_over_db(self._hub.recent(WINDOW_S), ref)
+        except Exception as exc:  # noqa: BLE001 -- this must never cost him his stop
+            _log.warn("left-over check failed", error=f"{type(exc).__name__}: {exc}")
+            return None
+
+    def _measured(self, now: float) -> dict:
+        """What the log says about a candidate stop, kept or not."""
+        db = self._left_over(now)
+        return {"left_db": "cannot judge" if db is None else round(db, 1),
+                "his_words": self.own_voice.near(now)}
+
     def _accept_voice(self, phrase: str) -> bool:
         if not self._active:
             return True                      # trigger() will no-op it
@@ -425,9 +499,10 @@ class BargeIn:
             # 004205 paired his own "jarvis" with his own "quiet" 2 s later.
             self.ignored += 1
             _log.info("stop word ignored: his own clip gives it here", phrase=phrase,
-                      lag_ms=round(lag * 1000))
+                      lag_ms=round(lag * 1000), **(self._measured(now) if _is_addressed(words) else {}))
             return False
-        if not _is_addressed(words):
+        whole = _is_addressed(words)
+        if not whole:
             # D5: pair it with what was heard in the last ROLLING_WINDOW_S. His
             # "jarvis" and his "stop" may arrive as two results. Never across his
             # first sound (D8): the two sides of it have nothing to do with each other.
@@ -435,10 +510,12 @@ class BargeIn:
                                    or (sound is not None and self._heard[0][0] < sound)):
                 self._heard.popleft()
             rolling = [w for _t, ws in self._heard for w in ws] + words
-            self._heard.append((now, words))
-            paired = addressed_stop(rolling, name_first=True)
+            paired = None
+            if PAIR_WORDS & set(words):          # D10, and it must be the word heard NOW
+                paired = addressed_stop(rolling, name_first=True, stop_words=PAIR_WORDS)
             if paired is None:
                 # D4: a bare stop word never interrupts him, AEC reference or not.
+                self._heard.append((now, words))
                 self.ignored += 1
                 _log.info("not a stop while he is speaking; say 'jarvis stop'",
                           phrase=phrase)
@@ -457,9 +534,22 @@ class BargeIn:
             # then both of its words)
             if (names & his and stops & his) if stops else heard <= his:
                 self.ignored += 1
-                _log.info("stop word ignored: his own sentence", phrase=phrase)
+                _log.info("stop word ignored: his own sentence", phrase=phrase, **self._measured(now))
                 return False
+        # D11: his own echo leaves next to nothing once he is taken out.
+        seen = self._measured(now)
+        db = seen["left_db"]
+        again = whole and SECOND_TRY_S[0] <= now - self._echo_t <= SECOND_TRY_S[1]
+        if isinstance(db, float) and db < LEFT_OVER_DB and not again:
+            if whole:
+                self._echo_t = now
+            self.ignored += 1
+            _log.info("stop ignored: nothing is left without his own voice", phrase=phrase,
+                      limit_db=LEFT_OVER_DB, **seen)
+            return False
+        _log.info("voice stop", phrase=phrase, limit_db=LEFT_OVER_DB, said_again=again, **seen)
         self._heard.clear()
+        self._echo_t = -1e9
         return True
 
     async def trigger(self, reason: str) -> bool:

@@ -363,7 +363,10 @@ async def test_token_cooccurrence():
     check("'jarvis' alone still stops nothing", r.stops == [])
     r.clock.t += 1.0
     await r.pub(Ev.VOICE_WAKE, {"phrase": "enough", "mode": "stop"})
-    check("'jarvis' ... then a stop word 1 s later interrupts", r.stops == ["voice"], str(r.stops))
+    check("'jarvis' ... then 'enough' 1 s later does not (D10, run 011449)", r.stops == [], str(r.stops))
+    r.clock.t += 0.5
+    await r.pub(Ev.VOICE_WAKE, {"phrase": "stop", "mode": "stop"})
+    check("'jarvis' ... then 'stop' 1.5 s later interrupts", r.stops == ["voice"], str(r.stops))
     await r.close()
 
     r = Rig(has_ref=True)

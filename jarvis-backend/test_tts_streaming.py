@@ -11,6 +11,7 @@ barge-in ends the download too. No network, no sound, no .env.
 """
 import asyncio
 import contextlib
+import ctypes
 import functools
 import io
 import os
@@ -42,6 +43,23 @@ import speaker  # noqa: E402
 from modules import barge_in  # noqa: E402
 from modules import turn_timing as tt  # noqa: E402
 
+
+def _fine_timers():
+    """Windows 11 gives a program without a visible window coarse timers, and then SDL's
+    paced writes run late: the same code passed 32/32 or 30/32 depending on whether the
+    terminal was in front. Asks for the timers SDL requests, for this process only."""
+    if sys.platform != "win32":
+        return
+    try:
+        state = (ctypes.c_ulong * 3)(1, 4, 0)      # version 1, IGNORE_TIMER_RESOLUTION, off
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation(ctypes.c_void_p(k32.GetCurrentProcess()), 4, state, 12)
+    except Exception:  # noqa: BLE001 -- an older Windows has no such switch
+        pass
+
+
+_fine_timers()
 _n, _bad = 0, 0
 LINE = "The quick brown fox jumps over the lazy dog today."
 

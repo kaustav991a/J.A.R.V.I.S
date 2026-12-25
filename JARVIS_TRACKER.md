@@ -4263,6 +4263,51 @@ the working tree was clean.
   - **UNPROVED LIVE.** Say "wake up" while he is still loading: the log must
     have no `HUD feed owner started`. Then keep the camera panel open for five
     minutes: `[FACE-GATE]` lines go on, or `[CAMERA]` lines say why not.
+- **fix(barge): his own voice does not stop him any more.** Blocker 2 of run
+  011449: three voice stops with nobody speaking (`N:` 21, 45 and 88 characters
+  into a line).
+  - **What was wrong.**
+    - A false "hey jarvis" paired with a false "quiet" 2.4 s later, and with a
+      false "enough" 1.9 s later. Of the 14 paired cuts from 19 to 26 December
+      only two ended in "stop".
+    - Once the recogniser heard a whole "jarvis stop" in his own sentence. The
+      map of his clip had no "stop" there, so it counted.
+  - **The fix.**
+    - Across two results a name pairs with "stop" and nothing else (D10).
+      "Jarvis, quiet" in one breath still works.
+    - Every spoken stop is measured (D11). What he plays is taken out of the
+      last two seconds of the microphone. Less than -8 dB left in the last
+      second means it was him, and he talks on (`modules/left_over.py`).
+    - Every candidate logs `left_db` and `his_words`: the ones that count, the
+      ones left out for it, and whole stops the clip map had already ignored.
+    - It fails open. No recording, no samples of the clip, no scipy, a fault or
+      a reference that does not fit: the stop counts as before.
+    - A whole stop said again 0.8 to 4 s later counts whatever is left.
+    - Palm and HUD stops do not go through any of this.
+  - **Measured offline** (real recogniser, 36 of his real lines, Windows voices,
+    three simulated rooms, one of them also with automatic gain).
+    - His own hits left -9.2 dB at most, a real stop about -3 dB. At -8 dB none
+      of 471 own hits pass and 276 of 280 real whole stops do. 10 ms each.
+    - Old and new controller on the same mixes: he cuts himself off in 0 of 66
+      lines, before in 2. Real stops: 107 of 249 now, 114 before. So about one
+      in sixteen is lost, most of what is missed was missed before as well.
+    - "Hey Jarvis" alone, over his voice, still ends in a cut in 19 of 64
+      (before 25), because his own words then follow a real name.
+  - **Limits.** A real room, noise suppression and Bluetooth leave more behind
+    than the simulation. That makes the check pass more, not less. The -8 dB
+    has to be confirmed from the `left_db` values of a live run.
+  - **Test only.** `test_tts_streaming.py` failed 30/32 on every commit today,
+    also before this one: Windows 11 gives a program without a visible window
+    coarse timers. It now asks for fine ones for itself, 32/32.
+  - **Proof.** `test_left_over.py`, 44/44, 12/31 on the code before.
+  - **Affected harnesses, all green:** audio_hub 45, barge_in 109,
+    capture_threshold 27, empty_capture 57, hud_interrupted 37,
+    latency_paths 60, orchestrator 59, proactive_return 29, self_cut 53,
+    speaker_errors 5, speech_engine 124, stall_monitor 20, tts_awake_tone 35,
+    tts_net_split 24, tts_prepad_overlap 21, tts_streaming 32,
+    turn_latency_stages 45, voice_session 69, wake_kws 44, wake_tail_anchor 34.
+  - **UNPROVED LIVE.** Let him read something long, stay silent: he finishes.
+    Then "Jarvis, stop" over him three times: `voice stop` with its `left_db`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
