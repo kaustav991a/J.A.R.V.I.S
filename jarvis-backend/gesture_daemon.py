@@ -631,7 +631,7 @@ class GestureDaemon:
 
     def _log_clicks(self, engine, pointer, intents, target: str, hud_only: bool) -> None:
         """One line per click, grab and drop, with who received it, where, and how far
-        apart the fingers were (in hand sizes: closest, and the median of the pinch).
+        apart the fingers were (in hand sizes: closest, median, and when it ended).
         Run 004205 had no click line, so a lost tap could not be told from one that
         became a drag; run 170819 had no gap and no place, so a stray right click could
         not be told from a meant one. Called after the pointer, so the glide has landed."""
@@ -643,6 +643,7 @@ class GestureDaemon:
                 continue
             held = (f" held={engine.last_pinch_held_s:.2f}s gap={engine.last_pinch_gap:.2f}"
                     f" typical={engine.last_pinch_typical:.2f}"
+                    f" release={engine.last_pinch_release:.2f}"
                     if not it[0].startswith("drag") else "")
             print(f"[GESTURE] {label} target={where}{front}{held}"
                   f"{self._place(engine, pointer, hud_only)}", flush=True)

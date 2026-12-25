@@ -14,12 +14,21 @@ The log had neither the gap between the fingers nor the place of the click, so i
 could not say which of those clicks he meant or what they hit.
 
 Now a hold past the dwell is a right click only if the tips stayed together, and
-every click line carries the gap and the cursor position. The real engine, daemon
-dispatch and pointer run here, on synthetic hands. No camera, no mouse, no .env.
+every click line carries the gap and the cursor position.
+
+Run 222558 (desk-20261225-222558.log), Step 7: that log named the cause of the lost
+taps. 13 pinches stayed down for 1.8 to 25 s with the tips typically 0.31 to 0.53
+apart: his relaxed hand never opens past 0.60, so a tap never ended. And a hand
+parked at 0.32 right-clicked the taskbar. Now a gap that is clearly wider than at
+its closest ends the tap, and a right click needs the tips within 0.25.
+
+The real engine, daemon dispatch and pointer run here, on synthetic hands. No
+camera, no mouse, no .env.
 """
 import contextlib
 import io
 import os
+import random
 import re
 import sys
 import tempfile
@@ -58,6 +67,11 @@ def curled(d):
     return T.make_hand(ext=(), pinch=("left", d))
 
 
+def loose(d):
+    """His hand of run 222558: two fingers still count as out, so it is no fist."""
+    return T.make_hand(ext=("middle", "ring"), pinch=("left", d))
+
+
 def engaged():
     sim = T.engaged_sim()
     sim.feed(T.PALM, 30)
@@ -80,17 +94,78 @@ def t_a_parked_hand_is_not_a_right_click():
     for hold in (1.7, 2.0, 3.0, 5.0, 13.0):
         for gap in (0.42, 0.50, 0.58):
             got = buttons([T.pinched(0.2)] * 4 + secs(T.pinched(gap), hold))
-            check(got == [], f"tips relaxed to {gap} apart for {hold} s: nothing ({got})")
+            check(got == ["click"], f"a tap that relaxed to {gap} for {hold} s: one left click ({got})")
+        for gap in (0.28, 0.32, 0.38):
+            got = buttons([T.pinched(0.2)] * 4 + secs(T.pinched(gap), hold))
+            check(got == [], f"never clearly open, tips {gap} apart for {hold} s: nothing ({got})")
     got = buttons(secs(T.pinched(0.2), 1.0) + secs(T.pinched(0.5), 2.0))
-    check(got == [], f"held together 1 s, then relaxed 2 s: nothing ({got})")
+    check(got == ["click"], f"held together 1 s, then relaxed 2 s: a slow tap ({got})")
     got = buttons(secs(T.pinched(0.2), 1.0) + secs(T.pinched(0.5), 0.6) + secs(T.pinched(0.2), 1.0))
-    check(got == [], f"relaxed in the middle and closed again: nothing ({got})")
+    check(got == ["click", "click"], f"relaxed in the middle and closed again: two slow taps ({got})")
+
+
+def t_a_shaky_hand_parked_at_0_32_is_nothing():
+    """5 s around 0.32, dipping under 0.25 often enough to look held."""
+    for seed in range(12):
+        rnd = random.Random(seed)
+        got = buttons([loose(0.2)] * 4 + [loose(min(0.38, max(0.20, rnd.gauss(0.32, 0.05)))) for _ in range(150)])
+        check(got == [], f"seed {seed}: no right click, no left click ({got})")
+
+
+# ── the tap that never opens wide (run 222558) ───────────────────────────────
+
+#: closest gap, typical gap and length of the pinches that got stuck in that run
+STUCK = ((.10, .33, 13.78), (.08, .34, 22.51), (.14, .49, 7.47), (.09, .51, 4.72), (.10, .48, 2.34),
+         (.15, .50, 2.11), (.11, .52, 4.19), (.20, .53, 4.08), (.10, .46, 3.62), (.09, .53, 1.81),
+         (.10, .50, 14.24), (.08, .31, 24.96), (.14, .44, 9.39))
+
+
+def t_the_stuck_pinches_of_the_run_are_taps():
+    for low, rest, held in STUCK:
+        rnd = random.Random(int(held * 100))
+        frames = ([loose(low)] * 5
+                  + [loose(rest + max(-0.05, min(0.05, rnd.gauss(0, 0.02)))) for _ in range(int(held * FPS))])
+        sim, out = engaged(), []
+        for f in frames[:5 + FPS // 2]:
+            out += [i[0] for i in sim.feed(f) if i[0] in CLICKS]
+        check(out == ["click"], f"{low} then {rest}: one left click within half a second ({out})")
+        rest_of_it = buttons(frames[5 + FPS // 2:], sim)
+        check(rest_of_it == [], f"...and nothing more in the {held} s after it ({rest_of_it})")
+
+
+def t_a_half_open_tap_is_one_click_and_two_are_a_double():
+    for peak in (0.33, 0.40, 0.45, 0.53):
+        got = buttons([loose(0.10)] * 4 + secs(loose(peak), 2.0))
+        check(got == ["click"], f"a tap that opens only to {peak}: one left click ({got})")
+        got = buttons([loose(0.10)] * 4 + [loose(peak)] * 6 + [loose(0.10)] * 4 + secs(loose(peak), 2.0))
+        check(got == ["click", "double_click"], f"twice, opening to {peak}: a double click ({got})")
+        got = buttons([loose(0.10)] * 4 + [loose(peak)] * 6 + secs(loose(0.12), 2.0))
+        check(got == ["click", "right_click"], f"a tap, then a real hold from {peak}: both ({got})")
+    got = buttons(secs(curled(0.10), 0.6) + secs(curled(0.45), 3.0))
+    check(got == ["click"], f"all fingers curled, 0.6 s, then at rest: a click and no grab ({got})")
+
+
+def t_steering_does_not_click():
+    rnd, sim, got = random.Random(7), engaged(), []
+    for i in range(60 * FPS):
+        f = T.make_hand(shift=(0.1 * ((i // 40) % 3 - 1), 0.0))
+        thumb, index = f[4], f[8]
+        gap = min(1.0, max(0.32, rnd.gauss(0.6, 0.15))) * T.HAND_SIZE
+        f[4] = (index[0] + gap, index[1], thumb[2])
+        got += [k[0] for k in sim.feed(f) if k[0] in CLICKS]
+    check(got == [], f"a minute of steering with the thumb wandering 0.32 to 1.0: nothing ({got[:5]})")
+    for rest in (0.31, 0.33, 0.36):
+        rnd, extra = random.Random(int(rest * 100)), []
+        for _ in range(5):
+            frames = [loose(0.08)] * 4 + [loose(rnd.gauss(rest, 0.03)) for _ in range(10 * FPS)]
+            extra += buttons(frames)
+        check(extra == ["click"] * 5, f"a shaky hand at rest around {rest} for 10 s, five times: one click each ({extra})")
 
 
 def t_a_hand_that_drifts_into_a_fist_is_nothing():
-    for gap in (0.34, 0.45, 0.55):
+    for gap, want in ((0.34, []), (0.45, ["click"]), (0.55, ["click"])):
         got = buttons(secs(T.pinched(0.2), 0.7) + secs(curled(gap), 2.0))
-        check(got == [], f"a pinch that curls into a fist, thumb {gap} away: no click, no grab ({got})")
+        check(got == want, f"a pinch that curls into a fist, thumb {gap} away: {want}, no grab ({got})")
 
 
 def t_a_hand_that_was_out_of_sight_is_not_a_hold():
@@ -102,10 +177,13 @@ def t_a_hand_that_was_out_of_sight_is_not_a_hold():
 
 def t_a_deliberate_hold_is_a_right_click():
     for hold in (1.55, 2.5, 5.0):
-        got = buttons(secs(T.pinched(0.15), hold))
-        check(got == ["right_click"], f"tips together for {hold} s: one right click ({got})")
-    got = buttons([T.pinched(0.2)] * 3 + [T.pinched(0.22 + 0.12 * (i % 2)) for i in range(60)])
-    check(got == ["right_click"], f"a trembling hold, 0.22 to 0.34: one right click ({got})")
+        for gap in (0.08, 0.15, 0.20, 0.25):
+            got = buttons(secs(T.pinched(gap), hold))
+            check(got == ["right_click"], f"tips {gap} apart for {hold} s: one right click ({got})")
+    got = buttons([T.pinched(0.2)] * 3 + [T.pinched(0.12 + 0.12 * (i % 2)) for i in range(60)])
+    check(got == ["right_click"], f"a trembling hold, 0.12 to 0.24: one right click ({got})")
+    got = buttons(secs(T.pinched(0.12), 1.7) + secs(T.pinched(0.4), 2.0))
+    check(got == ["right_click"], f"a hold that ends half open: one right click, at once ({got})")
     slow = secs(T.pinched(0.15), 1.6) + [T.pinched(0.40 + 0.03 * i) for i in range(8)]
     check(buttons(slow) == ["right_click"], f"opening slowly after the hold: still one ({buttons(slow)})")
     got = buttons(secs(curled(0.15), 1.7) + [curled(0.45)] * 3 + [curled(1.2)] * 3)
@@ -126,7 +204,7 @@ def t_taps_are_what_they_were():
 
 def t_nothing_is_left_over_after_a_cancelled_hold():
     sim = engaged()
-    got = buttons([T.pinched(0.2)] * 4 + secs(T.pinched(0.5), 2.5), sim)
+    got = buttons([T.pinched(0.2)] * 4 + secs(T.pinched(0.35), 2.5), sim)
     then = buttons([T.pinched(0.2)] * 5, sim) + buttons(secs(T.pinched(0.2), 1.7), sim)
     check(got == [] and then == ["click", "right_click"],
           f"the next tap is one click and the next hold one right click ({got}, {then})")
@@ -168,6 +246,11 @@ def t_the_line_has_the_gap_and_the_place():
     check(downs == [T.MOUSEEVENTF_LEFTDOWN] and len(lines) == 1, f"a curled tap: one press, one line ({lines})")
     check(line.startswith("[GESTURE] click target=windows held=") and _field(line, "gap") == 0.18,
           f"...with the closest gap ({line!r})")
+    check(_field(line, "typical") == 0.45 and _field(line, "release") == 1.2,
+          f"...the typical one and the one that ended it ({line!r})")
+    _downs, lines = desk([loose(0.10)] * 4 + secs(loose(0.4), 1.0))
+    check(len(lines) == 1 and _field(lines[0], "release") == 0.4 and _field(lines[0], "gap") == 0.1,
+          f"a half-open tap shows how far it opened ({lines})")
     check("at=(0, 270)" in line, f"...and the cursor in screen pixels, across both screens ({line!r})")
 
     downs, lines = desk([curled(0.36)] * 4 + [curled(1.2)] * 2, cursor=(0.75, 1.0))
@@ -188,9 +271,9 @@ def t_the_line_has_the_gap_and_the_place():
 
 
 def t_a_cancelled_hold_is_logged_and_presses_nothing():
-    downs, lines = desk([T.pinched(0.2)] * 4 + secs(T.pinched(0.5), 2.5))
+    downs, lines = desk([T.pinched(0.2)] * 4 + secs(T.pinched(0.35), 2.5))
     check(downs == [], f"no button goes down ({downs})")
-    check(len(lines) == 1 and "hold cancelled" in lines[0] and _field(lines[0], "typical") == 0.5
+    check(len(lines) == 1 and "hold cancelled" in lines[0] and _field(lines[0], "typical") == 0.35
           and _field(lines[0], "held") > 2.4, f"the log says why there was no right click ({lines})")
 
 

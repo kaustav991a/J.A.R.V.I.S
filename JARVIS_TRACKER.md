@@ -4028,6 +4028,45 @@ the working tree was clean.
   - **UNPROVED LIVE.** Ask three questions and listen for the first word. If it
     is still lost, the tone is not the cause: set `JARVIS_TTS_PREPAD_MS=1000`,
     and then look at `00c8193`.
+- **fix(gesture): a tap ends when the fingers part, and a right click is
+  tight.** Blocker 3 of run 222558.
+  - **What was wrong.** A pinch ended only when the tips were more than 0.60
+    hand sizes apart. Kaustav's relaxed hand rests at 0.31 to 0.53, so 13
+    pinches stayed down for 1.8 to 25 s and were then cancelled: the taskbar
+    clicks never came. One hand parked at 0.32 gave a right click.
+  - **The fix.**
+    - A pinch also ends when the gap is 0.20 wider than at its closest, for two
+      frames (`JARVIS_TAP_REOPEN`). That is a left click under 1.5 s.
+    - After such a half-open tap the next pinch must close to 0.25, and no grab
+      starts until the hand opens. So a hand at rest does not click again.
+    - A right click needs the tips within 0.25, typically and all along. It was
+      0.40 (`JARVIS_DWELL_MAX_GAP`).
+    - The log line has the closest, the typical and the release gap.
+  - **Cost.** A pinch he did not mean used to be cancelled in silence when his
+    hand stayed half open. Now it is a left click. A loose right click, 0.25 to
+    0.40, is lost, and one that loosens before 1.5 s is a left click.
+  - **Not covered.** With all fingers curled, a short tap that stops half open
+    is still a grab: a closing fist looks the same. This run had no such grab.
+    A tap that opens by less than 0.20 is still not seen.
+  - **Proof.** `test_gesture_parked_pinch.py`, 126/126. The 13 stuck pinches,
+    rebuilt from their logged gaps with noise, give one left click each and
+    nothing after it. A minute of steering gives none. Against HEAD it scored
+    43/126. Two checks in `test_gesture_engine.py` now expect the click.
+  - **Affected harnesses, all green:** absence_gate 80, ambient_camera 15,
+    barge_in 108, calibrate_gesture 14, camera_owner 68, contracts 68,
+    event_bus 72, face_gate 21, face_unmirrored 28, frame_bus 30,
+    gesture_arbiter 28, gesture_calibration 48, gesture_camera 61,
+    gesture_click 12, gesture_dropout 23, gesture_engine 91,
+    gesture_hold_gap 21, gesture_mirror 22, gesture_os_pointer 43,
+    gesture_owner_hold 20, gesture_reticle 10, gesture_roi 29,
+    gesture_tap_scroll 51, hud_source_states 67, live_gate_session4 100,
+    lockdown_exits 84, memory_entry 32, perception_proc 91, presence_grace 18,
+    proactive_return 29, review_batch5 72, same_pos_grace 32,
+    screen_context 59, self_cut 53, shm_frame 35, single_source 27,
+    soft_lock_exit 31, speech_engine 124, store_retirement 15,
+    voice_session 69, wake_tail_anchor 34, ws_hub 52.
+  - **UNPROVED LIVE.** Click five taskbar icons with the hand relaxed, then hold
+    one tight for 2 s. Read `gap=`, `typical=` and `release=` on each line.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
