@@ -717,6 +717,19 @@ class GestureDaemon:
         self._cur_last_p = payload
         self.emit({"ev": EV_GESTURE_CURSOR, "p": payload})
 
+    def _judge_stranger(self, stranger, same_pos, res, now: float, fresh: bool,
+                        frame) -> None:
+        """One face check -> gesture_state["stranger"]. The same-position grace may
+        withhold it at an unlocked desk; it never touches the owner's side."""
+        held = same_pos.update(res, now, fresh=fresh, locked=self._locked)
+        if stranger.update(res.stranger_present, now, uncertain=res.uncertain, hold=held):
+            gesture_state["stranger"] = True
+            if self._locked:
+                self._stranger_alert(
+                    frame, "approached the desk while you were away")
+        else:
+            gesture_state["stranger"] = False
+
     def _handle_intents(self, engine, pointer, stranger, frame, pts, intents,
                         owner_ok: bool, handedness: str, now: float):
         """Owner gate -> publish -> pointer. Returns (intents, denied)."""
@@ -984,7 +997,7 @@ class GestureDaemon:
     def _session(self) -> None:
         import cv2
         from modules.face_gate import (
-            AbsenceTracker, FaceGate, MotionDetector, StrangerConfirmer)
+            AbsenceTracker, FaceGate, MotionDetector, SamePosGrace, StrangerConfirmer)
         from modules.gesture_camera import CameraError, parse_sources
         from modules.gesture_engine import GestureConfig, GestureEngine
         from modules.gesture_pointer import PointerBackend
@@ -1062,6 +1075,7 @@ class GestureDaemon:
             stranger = StrangerConfirmer(
                 needed=_envf("JARVIS_STRANGER_CONFIRM", 3.0),
                 window_s=_envf("JARVIS_STRANGER_WINDOW_S", 3.0))
+            same_pos = SamePosGrace()        # Kaustav's Option A, 2026-12-25
             # ONE resolver, per camera: env > this camera's calibration > ON.
             # (The old read put the file's global flag before the env var and
             # let a phone-era "mirror": false un-flip webcam 0, WP-4.8 step 7.)
@@ -1131,7 +1145,8 @@ class GestureDaemon:
                     # F-25: `check()` hands back the PREVIOUS verdict on a fault,
                     # so the only way to know this one is about now is that the
                     # gate's completed-pass counter moved.
-                    if gate.checks_ok != self._last_checks_ok:
+                    fresh = gate.checks_ok != self._last_checks_ok
+                    if fresh:
                         self._last_checks_ok = gate.checks_ok
                         self._last_verdict_t = now
                     if res.owner_present:
@@ -1147,14 +1162,7 @@ class GestureDaemon:
                     # owner_notify can route "he's right here" vs "he's home".
                     self.emit({"ev": EV_VISION_PRESENCE,
                                "p": {"owner": bool(gesture_state["owner"])}})
-                    if stranger.update(res.stranger_present, now,
-                                       uncertain=res.uncertain):
-                        gesture_state["stranger"] = True
-                        if self._locked:
-                            self._stranger_alert(
-                                frame, "approached the desk while you were away")
-                    else:
-                        gesture_state["stranger"] = False
+                    self._judge_stranger(stranger, same_pos, res, now, fresh, frame)
                 res = gate.last
                 owner_ok = (now - self._last_owner_t) <= self.OWNER_GRACE_S
                 if gate.available is False:

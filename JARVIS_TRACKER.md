@@ -3406,6 +3406,48 @@ the working tree was clean.
     fingers curled: the log must show one `click target=windows`, and no
     `grab`. Then hold two fingers a little above where they started for 5 s: the
     page must keep scrolling, and stop when the hand comes back.
+- **fix(gate): log SFace scores and add capped same-position grace.** Pre-reset
+  sprint batch 2, item h, from the 004205 run (defect 7).
+  - **What was wrong.** Three face checks failed in 4.5 s in Step 7 while
+    Kaustav sat alone at the desk (`H:491-494`), and gesture control was
+    released. The log did not say how near the scores were.
+  - **Kaustav's decision, 2026-12-25 (Option A).** One face that stays where
+    the owner's face just was may miss for up to 10 s and 5 checks in a row.
+    It trades some security for smoother control: someone who takes the seat
+    between two checks, with their face in the same place, keeps gesture
+    control for that long.
+  - **The fix.**
+    - Every face check logs its scores: `[FACE-GATE] score=0.312 need=0.363
+      faces=1 miss`.
+    - `SamePosGrace` is armed by a real match of a face that is alone in the
+      frame. It holds a miss only while there is one face, overlapping that
+      place by half or more. The place never follows a miss.
+    - A second face, a moved face, an empty seat, a failed check, the 10 s cap,
+      a sixth miss or a locked desk ends it until the next real match. The log
+      names the reason.
+    - The old evidence keeps counting underneath, so the check that ends the
+      grace confirms a stranger at once if there were three misses. Before the
+      third miss, the old 3-miss rule applies unchanged.
+    - `JARVIS_FACE_SAME_POS_GRACE_S=0` restores the strict rule.
+  - **Unchanged.** The grace never says "owner". Unlocking still needs a real
+    SFace match, and a locked desk is judged by the strict rule.
+  - **Cost.** The desk log gets a line for every check that sees a face, about
+    one a second.
+  - **Proof.** `test_same_pos_grace.py`, 32/32. Against HEAD it scores 16/32.
+  - **Affected harnesses, all green:** absence_gate 80, ambient_camera 15,
+    camera_owner 68, cursor_overlay 61, desk_fixes 93, enroll_face 40,
+    face_gate 21, face_unmirrored 28, gesture_camera 61, gesture_engine 91,
+    gesture_hold_gap 21, gesture_mirror 22, gesture_os_pointer 43,
+    gesture_owner_hold 20, governance 7, harness_integrity 4,
+    live_gate_session4 100, lockdown_exits 84, log_encoding 11,
+    nudge_subject 15, perception_proc 91, presence_grace 18, presence_probe 25,
+    review_batch5 72, runner_log_isolation 7, screen_context 59, self_cut 50,
+    shm_frame 35, single_source 27, soft_lock_exit 31, url_precondition 70,
+    vision_lazy 6.
+  - **UNPROVED LIVE.** Steer the pointer while looking down at the hand. The
+    log must show `same-position grace: miss n/5 held`, and no `owner hold
+    released: reason=stranger_confirmed`. Then have a second person lean in
+    during a miss: it must say `grace over: second face`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

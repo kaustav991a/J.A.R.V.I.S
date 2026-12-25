@@ -65,6 +65,7 @@ class GateResult:
     face_box: tuple | None = None    # (x, y, w, h) px of the largest face (G5.4 ROI seed)
     top_score: float = -1.0          # best cosine seen this pass, match or not
     uncertain: bool = False          # the non-owner face scored >= UNCERTAIN_FLOOR
+    owner_box: tuple | None = None   # (x, y, w, h) px of the face that matched the owner
 
 
 class StrangerConfirmer:
@@ -93,8 +94,11 @@ class StrangerConfirmer:
         self._last_t: float | None = None
 
     def update(self, stranger_present: bool, t: float,
-               uncertain: bool = False) -> bool:
-        """Feed one face check; returns True while a stranger is confirmed."""
+               uncertain: bool = False, hold: bool = False) -> bool:
+        """Feed one face check; returns True while a stranger is confirmed.
+
+        `hold` (SamePosGrace) withholds the verdict but not the evidence, so the
+        check on which the grace ends confirms at once."""
         if not stranger_present:
             self.evidence = 0.0
             self.confirmed = False
@@ -104,13 +108,100 @@ class StrangerConfirmer:
             self.evidence = 0.0          # stale streak — restart from this check
         self.evidence += self.uncertain_weight if uncertain else 1.0
         self._last_t = t
-        self.confirmed = self.evidence >= self.needed
+        self.confirmed = self.evidence >= self.needed and not hold
         return self.confirmed
 
     def reset(self) -> None:
         self.evidence = 0.0
         self.confirmed = False
         self._last_t = None
+
+
+SAME_POS_GRACE_S = 10.0
+SAME_POS_MISSES = 5
+SAME_POS_IOU = 0.5      # about a third of a face width sideways, at the same size
+
+
+def same_pos_grace_s() -> float:
+    """`JARVIS_FACE_SAME_POS_GRACE_S`, else 10 s. 0 (or less) = strict 3-miss mode."""
+    try:
+        return max(0.0, float(os.environ["JARVIS_FACE_SAME_POS_GRACE_S"]))
+    except (KeyError, ValueError):
+        return SAME_POS_GRACE_S
+
+
+def _iou(a, b) -> float:
+    """Overlap of two (x, y, w, h) boxes, 0..1."""
+    ix = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    iy = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    if ix <= 0 or iy <= 0:
+        return 0.0
+    return ix * iy / (a[2] * a[3] + b[2] * b[3] - ix * iy)
+
+
+class SamePosGrace:
+    """Withholds "stranger" while one face stays where the owner's face just was.
+
+    Kaustav's decision, 2026-12-25 (Option A), knowing it trades some security for
+    smoother control. Run 004205: three checks failed in 4.5 s while he sat alone
+    at the desk, and gesture control was released.
+
+    A real SFace match of a face that is alone in the frame arms it at that face's
+    box. From then on a miss is held only while ALL of these are true: exactly one
+    face, over the armed box (the box never follows a miss), at most `misses` in a
+    row, at most `grace_s` since the match, and the desk is not locked. The first
+    check that breaks one of them ends the grace until the next real match.
+
+    It never says "owner": GateResult.owner_present, the owner's last sighting and
+    the unlock are not touched, so unlocking still needs a real match.
+    """
+
+    def __init__(self, grace_s: float | None = None, misses: int = SAME_POS_MISSES,
+                 emit=None):
+        self.grace_s = same_pos_grace_s() if grace_s is None else float(grace_s)
+        self.misses = int(misses)
+        self._emit = emit or (lambda line: print(line, flush=True))
+        self._box: tuple | None = None
+        self._t = 0.0
+        self._n = 0
+
+    def update(self, res: GateResult, t: float, *, fresh: bool = True,
+               locked: bool = False) -> bool:
+        """Feed one face check; True = this miss is held."""
+        why = None
+        if locked:
+            why = "locked"
+        elif not fresh:
+            why = "check failed"            # `res` is an old verdict, not the present
+        elif res.faces > 1:
+            why = "second face"
+        elif not res.faces:
+            why = "no face"
+        if why is None and res.owner_present:
+            if self._n:
+                self._emit(f"[FACE-GATE] same-position grace: owner matched again "
+                           f"after {self._n} missed")
+            self._box, self._t, self._n = (res.owner_box if self.grace_s > 0 else None), t, 0
+            return False
+        if self._box is None:
+            return False
+        iou = _iou(self._box, res.face_box) if why is None else 0.0
+        if why is None and iou < SAME_POS_IOU:
+            why = f"face moved (overlap {iou:.2f})"
+        if why is None and t - self._t > self.grace_s:
+            why = f"{self.grace_s:g} s cap"
+        if why is None and self._n >= self.misses:
+            why = f"{self.misses}-miss cap"
+        if why is not None:
+            if self._n:
+                self._emit(f"[FACE-GATE] same-position grace over: {why}, after "
+                           f"{self._n} missed in {t - self._t:.1f} s")
+            self._box, self._n = None, 0
+            return False
+        self._n += 1
+        self._emit(f"[FACE-GATE] same-position grace: miss {self._n}/{self.misses} held, "
+                   f"{t - self._t:.1f} s since the match, overlap {iou:.2f}")
+        return True
 
 
 class AbsenceTracker:
@@ -276,6 +367,7 @@ class FaceGate:
                 res.any_face = True
                 res.face_box = tuple(float(v) for v in faces[0][:4])  # largest, (x,y,w,h) px
                 best_other = -1.0
+                scores = []
                 for f in faces[: self.max_faces]:
                     aligned = self._recognizer.alignCrop(frame_bgr, f)
                     feat = self._recognizer.feature(aligned).flatten()
@@ -284,7 +376,10 @@ class FaceGate:
                                            * (np.linalg.norm(o) or 1e-9))
                         for o in self._owner_feats))
                     res.top_score = max(res.top_score, score)
+                    scores.append(score)
                     if score >= self.threshold:
+                        if score > res.owner_score:
+                            res.owner_box = tuple(float(v) for v in f[:4])
                         res.owner_present = True
                         res.owner_score = max(res.owner_score, score)
                     else:
@@ -293,6 +388,11 @@ class FaceGate:
                 # a near-miss face is probably the owner off-axis, not an
                 # intruder — still not the owner, but weaker alert evidence.
                 res.uncertain = res.stranger_present and best_other >= self.uncertain_floor
+                # Run 004205 released control on three misses, and nothing said how
+                # near they were. Largest face first, as in `faces`.
+                print(f"[FACE-GATE] score={','.join(f'{s:.3f}' for s in scores)} "
+                      f"need={self.threshold:.3f} faces={res.faces} "
+                      f"{'owner' if res.owner_present else 'miss'}", flush=True)
             self.last = res
             self.checks_ok += 1     # a real verdict — see the note in __init__
             return res
