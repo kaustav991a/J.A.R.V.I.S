@@ -631,6 +631,11 @@ def _sanitize_for_speech(atype: str, result: str) -> str | None:
     Return a clean TTS-ready string, or None to stay silent.
     Never exposes raw diffs, file paths, PIDs, HWNDs, or diff markers.
     """
+    from modules.terminal_agent import listing_as_text
+    _listing = listing_as_text(result)      # the desk shows it on the HUD and never gets here
+    if _listing is not None:
+        return _listing
+
     r = result.lower()
 
     # ── Shared denial phrases (checked first for all action types) ────────────

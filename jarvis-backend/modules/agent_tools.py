@@ -1015,7 +1015,9 @@ def build_default_registry(get_tier: Callable[[str], str] | None = None) -> Tool
                "`workspace_read`. An empty result means nothing matched that "
                "name: say so rather than guessing at a path.",
                _obj({"name": {"type": "string",
-                              "description": "File name or fragment."}}))
+                              "description": "File name or fragment."}}),
+               # the name of one of his folders ("Desktop") gives a listing
+               format_output=format_directory_listing)
     r.register("system_status",
                "Current telemetry for the MACHINE: CPU, memory, disk, battery. "
                "This is the computer; for Kaustav's own heart rate, steps and "

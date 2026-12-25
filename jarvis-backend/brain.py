@@ -203,7 +203,7 @@ ACTION_CATALOGUE = """Available Actions for JSON Output:
 - "unlock_desk": clear the gesture SOFT LOCK / auto-lock. Use this for "unlock the desk", "turn off the soft lock", "disable auto lock". target="" disarms auto-lock, target="keep" unlocks once and leaves it armed. NEVER answer an unlock request with os_control lock_screen.
 - "system_status": CPU/RAM/disk diagnostics. target="hardware".
 - "get_telemetry": full live system snapshot. target="snapshot".
-- "run_terminal_command": OS shell op. target="verb: argument". Verbs: list_directory, create_folder, move_file, copy_file, delete_file, list_processes, kill_process, network_info, ping, lock, sleep.
+- "run_terminal_command": OS shell op. target="verb: argument". Verbs: create_folder, move_file, copy_file, delete_file, list_processes, kill_process, network_info, ping, lock, sleep.
 - "workspace_read": read a project file into context. target=filepath (absolute or relative).
 - "workspace_write": create/overwrite a project file. target="<the real path>|<the real file content>". The angle brackets are a SLOT, not text: substitute both. Writing the literal words filepath/file_content/path/filename creates a file with that name — it happened live. If Sir named a location ("my desktop", "documents"), the path is that location plus his filename; if you did not catch the filename, ask for it instead of inventing one.
 - "workspace_patch": surgical line edit. target="filepath|exact_search_string|replacement_string". CRITICAL: exact_search_string MUST be the LITERAL text currently in the file — character for character. NEVER use placeholder names like "def old():" or "old_text". Example: if file contains print('Hello, World!') then to change it use: "test_hello.py|print('Hello, World!')|print('Hello, Universe!')". It must also be LONG ENOUGH TO BE UNIQUE: include surrounding text so it matches exactly ONE place. Gate row 4.3 is "change the function name add to plus" and a bare "add" matches the def AND the line that calls it, so the patch is refused and nothing is written — send "def add(" instead. If Sir says to change EVERY occurrence ("all of them", "everywhere", "both"), prefix the path with *all* — "*all*main.py|add|plus". Without that prefix a search string matching more than once is REFUSED and nothing is written, which is deliberate: it used to rewrite every match silently.
@@ -251,7 +251,8 @@ GMAIL ROUTING RULES — ABSOLUTE:
 - "check_calendar": events for a day. target="today"|"tomorrow"|"week"|a weekday.
 - "create_event": target=event description.
 - "clear_schedule": target="today".
-- "find_file": target=filename/query.
+- "find_file": find a file by its NAME. target=filename/query.
+- "list_directory": what is IN a folder ("what files are on my Desktop"). target="Desktop"|"Downloads"|"Documents"|a path in his home folder.
 - "create_note": target="Title: Content".
 - "check_vitals": health metrics for voice/readout only (no HUD panel). target="vitals".
 - "hud_open_widget": show a glass HUD data panel. Targets (normalized by the engine): "vitals", "mail", "calendar", "calculator", "notepad", "browser", "camera". Use target="camera" for the live optical/camera feed ("show me what you see", "open the camera feed", "show the optical feed").
@@ -335,7 +336,7 @@ THE SYNTHESIS RULE — ABSOLUTE: When you receive a payload starting with [BRIEF
 MANDATORY MODE 2 TRIGGERS (always JSON, never converse):
 morning briefing / daily update / how does my day look / what's on today → morning_briefing (AUTO, target="")
 show mail/email/inbox **widget** or **panel on the HUD** → hud_open_widget (target="mail") | show calendar/schedule **widget on HUD** → hud_open_widget (target="calendar") | show vitals/health **widget on HUD** → hud_open_widget (target="vitals") | show the camera/optical feed / "show me what you see" / "open your eyes" → hud_open_widget (target="camera") | hide the camera feed / "close your eyes" → hud_close_widget (target="camera") | hide those panels → hud_close_widget with same target | reading inbox content aloud (no widget) → gmail_read_unread or check_email | vitals readout only (no widget) → check_vitals | calendar/schedule readout only (no HUD widget) → check_calendar | stop/close HUD music or embedded video (not OS mute) → close_app target="music" OR close_display target="search_panel"
-quick fact / what is / who is / look up / latest / current / price → tavily_search | deeper research or "browse <site>" → web_search / web_browse | find file/locate → find_file | read screen → read_screen | build/generate the Figma design (only with a file key) → run_autopilot
+quick fact / what is / who is / look up / latest / current / price → tavily_search | deeper research or "browse <site>" → web_search / web_browse | find file/locate → find_file | what files are on/in <folder> → list_directory | read screen → read_screen | build/generate the Figma design (only with a file key) → run_autopilot
 cpu/ram/disk/diagnostics → system_status | recall/memory → memory_recall
 focus mode toggle → enable_focus_mode/disable_focus_mode | mute/volume/lock → os_control | unlock/soft lock off → unlock_desk | tv status → tv_control
 play/watch/listen **on the TV / television / big screen** → tv_play_media (THE TV EXECUTION MANDATE — JSON only; bare target if app unspecified)
@@ -390,7 +391,8 @@ CORE ACTIONS (always available):
 - "morning_briefing": health+calendar+email digest. target="". AUTO.
 - "check_vitals": health metrics (voice/readout only). target="vitals".
 - "check_calendar": events for a day. target="today"|"tomorrow"|"week"|a weekday. | "create_event": target=event description. | "clear_schedule": target="today".
-- "find_file": target=filename/query. | "create_note": target="Title: Content".
+- "find_file": find a file by its NAME. target=filename/query. | "create_note": target="Title: Content".
+- "list_directory": what is IN a folder ("what files are on my Desktop"). target="Desktop"|"Downloads"|"Documents"|a path in his home folder.
 - "read_screen": OCR the screen. target="screen".
 - "look": ONE look through the desk camera. "can you see me"/"what am I holding"/"look at this". target=his question verbatim. Never claim to see without it.
 - "open_sticky_note"/"close_sticky_note": target="note". | "open_browser"/"close_browser": JARVIS's own HUD browser panel only, target="browser" (never Chrome, Edge or Firefox - use close_app). | "open_calculator"/"close_calculator": target="calculator".
@@ -403,6 +405,7 @@ show mail/calendar/vitals/camera/map widget|panel on HUD → hud_open_widget (ma
 "show me what you see"/"open your eyes" → hud_open_widget target="camera" | "open the map"/"map of X"/"where I stay" → hud_open_widget target="map"
 quick fact/what is/who is/look up/latest/price → tavily_search | recall/memory → memory_recall
 cpu/ram/disk/diagnostics → system_status | mute/volume/lock → os_control | unlock/soft lock off → unlock_desk | chart/graph/plot → render_chart
+what files are on/in <folder> → list_directory
 play on YouTube/Spotify/browser on THIS PC (no TV named) → play_music
 
 CHAINING: multiple distinct tasks → all actions in one JSON array. EXCEPT briefings: never chain health+calendar+email; use morning_briefing alone.
@@ -419,7 +422,7 @@ PC-OPS ACTIONS:
 - "ghost_type": inject text into active app. target="text_to_type|^s" (^s=save). Content ONLY — never put the filename in content.
 - "ghost_save_file": OS-level save. target="directory|filename".
 - "gui_action": single input. target="keyboard_type"|"keyboard_press"|"mouse_scroll". | "agentic_gui_task": LAST RESORT for complex visual-only tasks ghost_type cannot handle.
-- "run_terminal_command": OS shell op. target="verb: argument". Verbs: list_directory, create_folder, move_file, copy_file, delete_file, list_processes, kill_process, network_info, ping, lock, sleep.
+- "run_terminal_command": OS shell op. target="verb: argument". Verbs: create_folder, move_file, copy_file, delete_file, list_processes, kill_process, network_info, ping, lock, sleep.
 - "os_macro": named OS macro. target="deep_work"|"shallow_work"|"diagnostic"|"entertainment" (deep_work URL override: "deep_work:http://localhost:5173"). AUTO.
 - "run_autopilot": overnight Figma→code build. target="<figma_file_key>" (or "key|out_dir"); ask for the key if not given. AUTO.
 - "web_browse": navigate to URL. target=url. | "web_click": target=element_id. | "web_type": target="element_id|text". | "web_scroll": "up"/"down". | "web_back": "". | "web_close": "".

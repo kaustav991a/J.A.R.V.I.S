@@ -153,7 +153,8 @@ CODE / FILES (headless — never GUI)
 - workspace_read: target="filepath"
 - workspace_write: target="filepath|file_content"
 - workspace_patch: target="filepath|search|replace"
-- find_file: target="name"   - create_note: target="text"   - organize_downloads: target=""
+- find_file: target="name"   - list_directory: what is in a folder. target="Desktop|Downloads|Documents|path"
+- create_note: target="text"   - organize_downloads: target=""
 - run_autopilot: build a Figma design into code. target="figma_file_key"
 GITHUB
 - github_status / github_log / github_diff: target=""

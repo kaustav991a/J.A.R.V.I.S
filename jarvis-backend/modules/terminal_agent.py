@@ -73,6 +73,65 @@ _SAFE_CWD        = Path.home()       # working dir for all shell commands
 _MAX_OUTPUT_CHARS = 3000
 _DEFAULT_TIMEOUT  = 15               # seconds
 
+# ── His own folders, by the names he says ─────────────────────────────────────
+# Windows can keep them outside ~/<name>: on this desk OneDrive holds Desktop and
+# Documents, and ~/Desktop is an old folder with three files in it.
+_SHELL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+_SHELL_VALUES = {"desktop": "Desktop", "documents": "Personal", "pictures": "My Pictures",
+                 "downloads": "{374DE290-123F-4565-9164-39C4925E467B}"}
+# "Desktop", "my Downloads folder", "~/Documents", "C:\Users\<any name>\Desktop"
+# (the model guesses the user name), each with an optional path inside it.
+_USER_FOLDER_RE = re.compile(
+    r"(?:~/|[a-z]:/users/[^/]+/)?(?:(?:my|the|your)\s+)?(desktop|downloads|documents|pictures)"
+    r"(?:\s+(?:folder|directory))?(?:/(.*))?", re.IGNORECASE)
+
+
+def _shell_folder(name: str) -> Optional[Path]:
+    """Where Windows keeps this folder; None if it does not say."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _SHELL_KEY) as key:
+            return Path(os.path.expandvars(winreg.QueryValueEx(key, _SHELL_VALUES[name])[0]))
+    except (ImportError, OSError):
+        return None
+
+
+def user_folder(target: str, *, bare: bool = False) -> Optional[str]:
+    """The real path behind "Desktop", "my Downloads folder" or "Desktop/Projects".
+    None when `target` does not start with one of his folders. `bare`: also None
+    when it goes on into the folder, so a file name stays a file name."""
+    said = str(target or "").strip().strip("\"'").strip().replace("\\", "/").rstrip("/")
+    m = _USER_FOLDER_RE.fullmatch(said)
+    if m is None or (bare and m[2]):
+        return None
+    name = m[1].lower()
+    return str((_shell_folder(name) or _SAFE_CWD / name.capitalize()) / (m[2] or ""))
+
+
+def _is_protected_system_file(stat) -> bool:
+    """Hidden AND system, like desktop.ini: what Explorer never shows him."""
+    return getattr(stat, "st_file_attributes", 0) & 0x6 == 0x6
+
+
+_LISTED_AS_TEXT = 30
+
+
+def listing_as_text(result: str) -> Optional[str]:
+    """A `render_file_list` payload as lines of text, for a door with no HUD (his
+    phone). Newest first. None for any other result."""
+    if "render_file_list" not in (result or "")[:60]:
+        return None
+    try:
+        payload = json.loads(result)
+        rows = sorted(payload["data"], key=lambda e: e.get("modified") or 0, reverse=True)
+        head = f"{Path(payload['path']).name}: {payload['total']}, newest first."
+        lines = [e["name"] + ("/" if e.get("type") == "folder" else "") for e in rows[:_LISTED_AS_TEXT]]
+    except Exception:  # noqa: BLE001 -- not a listing after all
+        return None
+    if len(rows) > _LISTED_AS_TEXT:
+        lines.append(f"... and {len(rows) - _LISTED_AS_TEXT} more")
+    return "\n".join([head, *lines])
+
 
 class TerminalAgent:
     """
@@ -129,7 +188,7 @@ class TerminalAgent:
         The synthesis engine sees this as a ui_action and says 'displayed on screen'
         rather than reading the file list aloud.
         """
-        safe = self._resolve_safe_path(path)
+        safe = self._resolve_safe_path(user_folder(path) or path)
         if safe is None:
             return "Access denied: path is outside the permitted user directory."
 
@@ -144,6 +203,8 @@ class TerminalAgent:
             for item in sorted(target_path.iterdir(), key=lambda p: (p.is_file(), p.name.lower())):
                 try:
                     stat = item.stat()
+                    if _is_protected_system_file(stat):
+                        continue
                     entry = {
                         "name": item.name,
                         "type": "file" if item.is_file() else "folder",
@@ -154,9 +215,13 @@ class TerminalAgent:
                 except (PermissionError, OSError):
                     continue
 
+            files = sum(e["type"] == "file" for e in entries)
+            folders = len(entries) - files
             payload = {
                 "ui_action": "render_file_list",
                 "path": safe,
+                # before the data: the spoken summary sees only the first 1,200 characters
+                "total": f"{folders} folder{'s' * (folders != 1)}, {files} file{'s' * (files != 1)}",
                 "data": entries,
             }
             print(f"[TERMINAL AGENT] list_directory: {len(entries)} entries in '{safe}'", flush=True)

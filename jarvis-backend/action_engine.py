@@ -25,7 +25,7 @@ from modules.health_agent import HealthAgent
 from modules.os_agent import OSAgent
 from modules.human_gui_agent import HumanGUIAgent
 # Phase 2 – Invisible Fast-Lane tools
-from modules.terminal_agent import TerminalAgent
+from modules.terminal_agent import TerminalAgent, user_folder
 from modules.telemetry_agent import TelemetryAgent
 # Phase 3 – Code Specialist tools
 from modules.workspace_agent import WorkspaceAgent
@@ -1773,6 +1773,12 @@ class ActionEngine:
             return "I couldn't clear your schedule, sir."
     
     def _find_file(self, target: str) -> str:
+        # Run 170819: "what files are on my Desktop?" came here three times as
+        # find_file "Desktop" and he read out desktop.ini. A folder is listed.
+        folder = user_folder(target, bare=True)
+        if folder is not None:
+            print(f"[ACTION ENGINE] find_file {target!r} is a folder: listing it", flush=True)
+            return self.terminal_agent.list_directory(folder)
         try:
             agent = FileAgent()
             return agent.find_file(target)

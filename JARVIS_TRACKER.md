@@ -3612,6 +3612,42 @@ the working tree was clean.
   - **UNPROVED LIVE.** Ask an open question. Say "hey jarvis" as he starts: he
     must go on. Say "Jarvis, stop" two seconds in: he must go quiet. Then step
     away and let him say the whole "stepped away" line to an empty room.
+- **fix(files): "What files are on my Desktop?" lists the Desktop.** Blocker 2
+  of run 170819.
+  - **What was wrong.** The question failed 3 of 3 (`R:584`, `R:632`,
+    `R:730`). The model sent `find_file` "Desktop", a search by file name, and
+    he read out desktop.ini. The prompts offered `list_directory` only as a
+    verb of `run_terminal_command`, which governance blocks.
+  - **The fix.**
+    - Every prompt offers `list_directory` as an action of its own, and the
+      router retrieves it. The blocked command no longer offers to list.
+    - `find_file` for a bare "Desktop", "Downloads", "Documents" or "Pictures"
+      lists that folder. A file name is still searched for.
+    - On this desk Windows keeps Desktop and Documents in OneDrive. The names
+      now lead there: 12 files, where `~/Desktop` holds 3 old ones.
+    - The count comes before the names, because the spoken summary sees only
+      the first 1,200 characters. Hidden system files are left out.
+    - On his phone a listing is lines of text, the newest 30, not raw JSON.
+  - **Not covered.** `find_file` still searches `~/Desktop` and `~/Documents`,
+    not the OneDrive ones, so a search by name misses files there.
+  - **Proof.** `test_folder_listing.py`, 49/49 on a temporary home folder.
+    Against HEAD it scored 17/47. The real embedder, offline, ranks
+    `list_directory` first for four ways to ask.
+  - **Affected harnesses, all green:** agent_core 47, agent_errors 14,
+    agent_files 39, agent_governed 8, agent_metrics 22, agent_parallel 28,
+    agent_runner 50, agent_schema 27, agent_search 32, agent_skills 27,
+    agent_subagents 14, agent_tools 50, agent_trigger 52, agent_wave1 20,
+    agent_wave2 29, agent_wave3 22, agent_wave4 19, agent_wave5 20,
+    agent_wave6 24, agent_yield 15, answer_provenance 50, claims_guard 103,
+    conversational_truthfulness 151, desk_fixes 93, dry_engine 50,
+    gate_row_43 29, governance 7, live_gate_session2 168,
+    live_gate_session4 100, protected_paths 70, reference_compliance 32,
+    reply_effort 37, review_batch1 31, review_batch1_medium 114,
+    router_warm 18, shelf_preload 46, shell_safety 90, stall_monitor 20,
+    url_precondition 70.
+  - **UNPROVED LIVE.** Ask "What files are on my Desktop?". The panel must show
+    the files he sees on his Desktop, and the spoken count must be right. Then
+    ask to find a file by name.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
