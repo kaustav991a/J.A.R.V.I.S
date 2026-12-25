@@ -74,11 +74,18 @@ def _is_ack(text):
 
 ACKS = ["ok", "Ok.", "okay", "Okay!", "alright", "all right", "got it", "thanks",
         "thank you", "ok thanks", "okay, thank you", "thanks jarvis", "Jarvis, okay",
-        "got it, thanks", "ok ok", "perfect", "understood sir"]
+        "got it, thanks", "ok ok", "perfect", "understood sir",
+        # run 222558: three times "Yeah, thank you" went to the model
+        "yeah thank you", "Yeah, thank you.", "yeah thanks jarvis", "okay thanks", "oh okay",
+        "well, thank you", "yep, got it", "thank you so much", "thanks a lot sir", "ah, perfect"]
 NOT_ACKS = ["ok fix this error", "okay open chrome", "ok mute the tv", "ok mute",
             "yes", "no", "yeah", "sure", "okay what's the weather",
             "thanks, now open chrome", "okay google", "ok lock the screen",
-            "great, play some music", "fine, read my screen"]
+            "great, play some music", "fine, read my screen",
+            # "yeah okay" accepts an offer; "yes thank you" and "no thank you" answer one
+            "yeah okay", "yeah fine", "yeah alright", "yes thank you", "no thank you", "oh", "well", "so",
+            "yeah thank you, now open chrome", "yeah fix the error", "thank you note for my boss",
+            "yeah thanks what's the time"]
 
 
 # ── the acknowledgement lane ────────────────────────────────────────────────
@@ -201,6 +208,18 @@ def test_ok_after_a_screen_read_reads_nothing_and_asks_nobody():
           f"one short spoken line ({evs})")
     check(rig.mem.buf[-1]["role"] == "assistant" and "read_screen" not in rig.mem.buf[-1]["content"],
           "the last assistant turn is no longer the read_screen stub")
+
+
+def test_yeah_thank_you_asks_nobody():
+    rig, evs = _turn("Yeah, thank you.", AFTER_READ)
+    check(evs == [("sentence", fast_path.ACK_REPLY), ("final", fast_path.ACK_REPLY)],
+          f"'Yeah, thank you.' is one short line ({evs})")
+    check(rig.llm_calls == 0 and rig.classify_calls == 0,
+          f"with zero model calls ({rig.llm_calls} llm, {rig.classify_calls} classify)")
+    for asked in ("I found it, Sir. Shall I open it?",
+                  "[Executed: read_screen. Done.] A division by zero, Sir. Shall I show the fix?"):
+        rig, evs = _turn("yeah thank you", [{"role": "assistant", "content": asked}])
+        check(rig.llm_calls >= 1, f"after a question the model hears it ({asked!r}, {rig.llm_calls} calls)")
 
 
 def test_okay_answering_a_question_goes_to_the_model():

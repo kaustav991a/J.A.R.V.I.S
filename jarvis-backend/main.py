@@ -1022,6 +1022,15 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
 #   3. The consumer awaits speaker.speak_text() per sentence so playback does not
 #      interleave with a subsequent HTTP/command while earlier synthesis still runs.
 # =============================================================================
+def _remember_screen_answer(batched: list, answer: str, user: str) -> None:
+    """What he said about the screen, for the next turn: "show me the corrected line"
+    was answered "I didn't catch that" three times (WP-4.8 run 222558), because history
+    held only that the screen had been read."""
+    read = next((str(d) for at, d in batched if at == "read_screen"), None)
+    if read is not None:
+        memory.note_action_answer("read_screen", answer, read, user=user)
+
+
 async def _stream_synthesize_speak(
     original_query: str,
     raw_data: str,
@@ -2878,6 +2887,7 @@ async def run_remote_command(command_text: str, channel) -> None:
                 final_answer = await asyncio.to_thread(
                     synthesize_info, command_text, combined_raw, user
                 )
+                _remember_screen_answer(batched_data, final_answer, user)
             except Exception as e:
                 print(f"[REMOTE] Synthesis fault: {e}", flush=True)
                 final_answer = combined_raw
@@ -3730,6 +3740,7 @@ async def backdoor_command(req: BackdoorRequest):
                         command_text, combined_raw, active_user,
                         safe_send_all, has_web_search, sass_index=_sass
                     )
+                    _remember_screen_answer(batched_data, final_answer, active_user)
                     # Web-search results are already progressively sent inside the function.
                     # For non-web, a final authoritative send ensures the complete text is
                     # committed even if a per-sentence send was dropped.
@@ -4998,6 +5009,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                             command_text, combined_raw, active_user,
                                             safe_send, has_web_search, sass_index=_sass
                                         )
+                                        _remember_screen_answer(batched_data, final_answer, active_user)
                                         if not has_web_search:
                                             await safe_send({"status": "complete", "result": final_answer})
                                 except json.JSONDecodeError:

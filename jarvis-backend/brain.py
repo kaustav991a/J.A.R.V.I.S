@@ -93,7 +93,12 @@ VOICE RULES — These override everything else:
    and act on the guess. "I'll assume you meant to ask for the time" is
    forbidden. Speech-to-text mishears constantly here — his name, file names,
    whole clauses — so a guess is not a helpful shortcut, it is you acting on an
-   instruction he never gave. Unclear input gets: "I didn't catch that, Sir."
+   instruction he never gave. If something is missing, ask one short question
+   that names what is missing: which file, which line, which day. Ask him to say
+   it again only when not one word makes sense, and never ask the same thing
+   twice running. Clear words are not unclear input: thanks, a greeting or a
+   remark gets a short, natural reply. "The error", "that one", "the corrected
+   line" point back at your own last turns: look in the history before you ask.
 4. NEVER SAY: "Certainly", "Of course", "Sure", "Happy to", "Great question",
    "I understand", "Noted", "Got it", "Absolutely". These are not your words.
 5. PROFESSIONAL DISAPPROVAL: Express mild concern only for genuinely risky technical or security choices — NEVER for which streaming app, film, series, game, or benign entertainment the user prefers. Then comply without commentary on taste.
@@ -1353,6 +1358,10 @@ def _security_locked(working_memory) -> bool:
             content = str(msg.get("content", "") or "")
             role = msg.get("role")
         except AttributeError:
+            continue
+        # What he said about something he READ is neither: the marker or "access
+        # granted" can stand on the screen (memory.note_action_answer).
+        if role == "assistant" and _EXECUTED_STUB_RE.match(content):
             continue
         # A lock claim is fail-SAFE, so it is honoured from any turn: the worst
         # a forged one can do is make JARVIS refuse to talk.
@@ -3645,7 +3654,7 @@ _EVIDENCE_WINDOW_MSGS = 6
 # alternative, "[Action executed.", which `process_stream` used to write when the
 # reply parsed as JSON and carried NO actions — a turn that did nothing minting
 # the evidence that something did. Anything looser than this is not evidence.
-_EXECUTED_STUB_RE = re.compile(r"\[Executed:", re.IGNORECASE)
+_EXECUTED_STUB_RE = re.compile(r"\[Executed:([^\]]*)", re.IGNORECASE)
 
 
 def _actions_ran_recently(messages: list, window: int = _EVIDENCE_WINDOW_MSGS) -> bool:
@@ -3687,9 +3696,10 @@ def _calendar_read_recently(messages: list, window: int = _EVIDENCE_WINDOW_MSGS)
             if msg.get("role") != "assistant":
                 continue
             content = str(msg.get("content", "") or "")
-            if not _EXECUTED_STUB_RE.search(content):
+            stub = _EXECUTED_STUB_RE.search(content)
+            if not stub:
                 continue
-            low = content.lower()
+            low = stub.group(1).lower()          # the actions, not what he said about them
             if any(a in low for a in ("check_calendar", "calendar_", "get_schedule",
                                       "week_preview", "tomorrow_preview")):
                 return True

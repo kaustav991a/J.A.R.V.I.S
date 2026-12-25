@@ -3947,6 +3947,51 @@ the working tree was clean.
     voice_session 69, wake_kws 44, wake_tail_anchor 34.
   - **UNPROVED LIVE.** Ask an open question. Say "hey jarvis" three seconds in:
     he must go on. Say "Jarvis, stop": he must go quiet. Then the open palm.
+- **fix(brain): "show me the corrected line" has something to point at.**
+  Blocker 3 of run 222558.
+  - **What was wrong.** Six clear requests were answered "I didn't catch that,
+    Sir" (`V:2011`, `V:2042`, `V:2124`, `V:2569`, `V:2613`, `V:2655`). The model
+    wrote it each time.
+    - Of a screen read, history kept only `[Executed: read_screen. Done.]`. What
+      he had said about the error was gone.
+    - Prompt rule 3b gave the model that exact sentence for unclear input, and
+      each one went into the history for the next turn to copy. The copying is
+      an inference: the prompt is not logged.
+  - **The fix.**
+    - The spoken answer joins the line of the read, on the voice, typed and
+      phone doors. The model also sees the first 900 characters of what was on
+      the screen, because in this run he never spoke the code itself (`V:1897`,
+      `V:2071`).
+    - That text is marked as data. The lock check, the proof that an action
+      ran and the digest on disk never see it. Without that, `brain.py` open in
+      an editor could have locked him out of the conversation.
+    - A bare "I didn't catch that" is left out of the history the model gets.
+    - Rule 3b asks one short question about what is missing, and has no
+      sentence to copy. It still never guesses an intent (F-31).
+    - "Yeah, thank you" and "okay thanks" get "Very good, Sir." with no model.
+      "Yeah, okay" still goes to the model: that is how he accepts an offer.
+  - **Cost.** Screen text goes to the cloud model again on the next turns, up
+    to 12 messages. It went there once before.
+  - **Not covered.** A web search or a camera look has the same gap: history
+    keeps only that it ran.
+  - **Proof.** `test_screen_answer_memory.py`, 33/33: "fix the error" and then
+    "show me the corrected line" through the real voice loop and brain, with a
+    fake model. Against HEAD it scored 18/33. `test_fast_path_ack.py` 76/76,
+    65 before.
+  - **Affected harnesses, all green:** absence_lock 89, answer_provenance 50,
+    briefing_sources 44, claims_guard 103, conversational_truthfulness 151,
+    desk_fixes 93, empty_capture 57, face_gate 21, fast_path_ack 76,
+    folder_listing 49, intent_fallback 22, latency_paths 60, llm_failover 70,
+    loop_hygiene 28, memory_entry 32, partner_log_privacy 3,
+    perception_proc 91, review_batch2_medium 83, review_batch3 20,
+    schedule_claims 67, screen_context 59, screen_error_intent 92,
+    soft_lock_exit 31, speculative 63, store_paths 11, store_retirement 15,
+    stream_turn 52, turn_context_parallel 24, turn_latency_stages 45,
+    user_memory_isolation 21, voice_lock 57, voice_loop_owner 66,
+    voice_session 69, working_memory_lock 4, ws_hub 52.
+  - **UNPROVED LIVE.** The model's own wording can only be judged live. With an
+    error on the screen say "fix the error", "show me the corrected line" and
+    "yeah, thank you".
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

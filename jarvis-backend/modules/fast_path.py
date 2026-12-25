@@ -249,11 +249,15 @@ def screen_error_intent(user_text: str) -> bool:
 # saw "[Executed: read_screen. Done.]" as the last thing it had done, and ran
 # the read again. Only the WHOLE utterance counts. "ok fix this error", "okay
 # open chrome" and "ok mute the tv" are commands, and never match. Yes/no words
-# are left out on purpose: those answer questions.
-_ACK_WORD = (r"(?:ok(?:ay)?|okey|alright|all right|got it|thanks|thank you|cool|"
-             r"great|perfect|noted|understood|fine|nice)")
+# are left out on purpose: those answer questions. Run 222558: "yeah, thank you"
+# went to the model three times. A filler may come first now. After "yeah" the word
+# must be a thanks or a verdict: "yeah, okay" is how he accepts an offer.
+_ACK_THANKS = (r"(?:got it|thanks(?: (?:a lot|so much))?|thank you(?: (?:so|very) much)?|cool|"
+               r"great|perfect|noted|understood|nice)")
+_ACK_WORD = r"(?:ok(?:ay)?|okey|alright|all right|fine|" + _ACK_THANKS + ")"
+_ACK_FILLER = r"(?:(?:oh|ah|um|uh|well|right|so|and) ){0,2}(?:(?:yeah|yep) (?=" + _ACK_THANKS + r"\b))?"
 _BARE_ACK_RE = re.compile(
-    r"(?:(?:hey )?jarvis )?" + _ACK_WORD + r"(?: " + _ACK_WORD + r")?(?: (?:jarvis|sir))?")
+    r"(?:(?:hey )?jarvis )?" + _ACK_FILLER + _ACK_WORD + r"(?: " + _ACK_WORD + r")?(?: (?:jarvis|sir))?")
 ACK_REPLY = "Very good, Sir."
 
 
