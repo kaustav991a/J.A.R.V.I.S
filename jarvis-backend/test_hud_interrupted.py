@@ -71,7 +71,7 @@ for (const [name, steps] of Object.entries(runs)) {
     if (st) status = st;
     if (frame) { dispatchEvent(frame); sync(); }
     const s = getSnapshot();
-    return { pill: pillState(status, s.voice.interrupted).label, state: s.voice.state,
+    return { refused: s.lockRefused, pill: pillState(status, s.voice.interrupted).label, state: s.voice.state,
              away: s.awayLog && s.awayLog.map((l) => l.text), toasts: s.alerts.map((a) => a.title || a.message) };
   });
 }
@@ -162,6 +162,9 @@ def test_the_hud():
                     [7900, None, None], [200, None, None], [1880, None, None], [30, None, None]]
     runs["long_absence"] = ([[0, lock(True), None], [0, alert(AWAY), None]]
                             + [[1000, alert(f"news {i}"), None] for i in range(8)] + [[0, lock(False), None]])
+    no = {"ev": "hud.local.absence_lock", "p": {"locked": True, "refused": True}}
+    runs["refused"] = [[0, lock(True), None], [100, no, None], [4000, no, None], [4900, None, None], [200, None, None],
+                       [0, no, None], [0, lock(False), None]]
     runs["quiet_absence"] = [[0, lock(True), None], [0, lock(False), None], [10_100, None, None]]
     runs["gone_again"] = [[0, lock(True), None], [0, alert(AWAY), None], [0, lock(False), None],
                           [3000, lock(True), None], [8000, None, None]]
@@ -198,6 +201,9 @@ def test_the_hud():
     check(a[8]["toasts"] in ([], ["before he left"]), f"after 8 s they go ({a[8]['toasts']})")
     lines = r["long_absence"][-1]["away"]
     check(lines == [AWAY, "news 5", "news 6", "news 7"], f"a long absence: why it locked, and the last three ({lines})")
+    said_no = [s["refused"] for s in r["refused"]]
+    check(said_no == [False, True, True, True, False, True, False],
+          f"a refused voice stands on the lock screen for 5 s after the last one, and goes with the lock ({said_no})")
     check(r["quiet_absence"][1]["away"] == [] and r["quiet_absence"][2]["away"] is None, "a quiet absence still opens the panel")
     check(r["gone_again"][-1]["away"] is None, "gone again: the panel does not wait behind the lock")
     check(r["critical"][-1]["toasts"] == ["Intruder"], "a critical alert waits for him, as before")

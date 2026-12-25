@@ -1397,7 +1397,7 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
     from modules import absence_lock
     if absence_lock.refuses():
         print("[LOCK] brain: command refused, the desk is locked.", flush=True)
-        return absence_lock.SPOKEN
+        return absence_lock.SHOWN
     # 2026-12-22: only the owner's words go to the console. main.py:2372 already
     # withholds a partner's text (review finding C4); this line printed it anyway,
     # right underneath (desk-20261222-001004.log:171-172).
@@ -2407,8 +2407,8 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
     if absence_lock.refuses():
         if persist:
             print("[LOCK] brain: command refused, the desk is locked.", flush=True)
-            yield ("sentence", absence_lock.SPOKEN)
-        yield ("final", absence_lock.SPOKEN if persist else "")
+            yield ("refused", absence_lock.SHOWN)      # not a sentence: it is not spoken
+        yield ("final", "")
         return
 
     # ── 1. deterministic lane first ─────────────────────────────────────────

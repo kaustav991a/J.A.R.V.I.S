@@ -14,6 +14,9 @@ What must hold:
   * Neither can be left without a way back in: JARVIS_NEVER_LOCK or no configured code
     means no lock, and then he does not say that he locked anything.
   * His phone is not affected.
+  * A refused voice gets no answer. Run 222558: "hey jarvis" from off camera made him say
+    "The desk is locked, Sir" to an empty room, twice. The refusal is a log line and a notice
+    on the lock screen, at every site that refuses, and there is no chime either.
 
 Real: the monitor, the lock, main.py's routes and voice loop (lifted from the source), the
 brain's doors, and the HUD's own frame handler and store under Node. Not real: the camera,
@@ -58,7 +61,8 @@ except ImportError:                     # before the fix there is no lock to loo
 
 FRONTEND = rig.HERE.parent / "jarvis-frontend"
 MAIN = ast.parse((rig.HERE / "main.py").read_text(encoding="utf-8"))
-SPOKEN = getattr(absence_lock, "SPOKEN", "(there is no lock)")
+SHOWN = getattr(absence_lock, "SHOWN", "(there is no lock)")
+REFUSED = getattr(absence_lock, "REFUSED_FRAME", {"message": "(there is no such frame)"})
 _checks = 0
 _fails: list[str] = []
 
@@ -303,15 +307,24 @@ def talk(script, **over):
         return asyncio.run(rig.conversation(ear, script, **over)), len(ear.audio)
 
 
+def refusals(frames):
+    """How often the HUD was told that a voice was refused, and nothing it could read out."""
+    check(not any(f.get("status") == "speaking" for f in frames), f"no frame says he is speaking ({frames[-3:]})")
+    return sum(f == REFUSED for f in frames)
+
+
 def t_voice_is_refused():
     with Desk() as d:
         said, heard = talk([ASK, (rig.SILENCE, ""), "wake", ASK])
         check(said == [DONE, "Yes, sir?", DONE], f"at the desk, both turns land ({said})")
         d.leaves()
-        said, heard = talk(["wake", "wake", ASK])
-        check(said == [SPOKEN] * 3 and heard == 0,
-              f"locked: he says how to unlock, and nothing is recorded ({said}, {heard} sent to be transcribed)")
-        check("face" in SPOKEN.lower() or "camera" in SPOKEN.lower(), f"the refusal names the way in ({SPOKEN!r})")
+        frames = []
+        said, heard = talk(["wake", "wake", ASK], frames=frames)
+        check(said == [] and heard == 0,
+              f"locked: not a word, and nothing is recorded ({said}, {heard} sent to be transcribed)")
+        check(refusals(frames) == 3, f"each call is a notice on the HUD ({refusals(frames)} of 3)")
+        check(REFUSED.get("absence_lock") is True and REFUSED.get("refused") is True and "FACE" in SHOWN,
+              f"the notice keeps the lock and names the way in ({REFUSED})")
         d.seen("KAUSTAV")
         said, _ = talk([ASK])
         check(said == [DONE], f"he is back: voice works again ({said})")
@@ -326,11 +339,82 @@ def t_a_lock_that_comes_up_mid_sentence_holds():
             return real(cb)
 
         rig.recorder.listen_to_mic = listen
+        frames = []
         try:
-            said, _ = talk([ASK])
+            said, _ = talk([ASK], frames=frames)
         finally:
             rig.recorder.listen_to_mic = real
-        check(said == [SPOKEN], f"the turn already being heard is refused as well ({said})")
+        check(said == [] and refusals(frames) == 1,
+              f"the turn already being heard is refused as well, in silence ({said}, {refusals(frames)} notices)")
+
+
+def t_a_lock_that_comes_up_while_he_thinks_is_silent():
+    """The loop let the turn in, and then the brain refused it: streamed, and in one piece."""
+    for streamed in (True, False):
+        with Desk() as d:
+            async def stream_turn(*a, **k):
+                await asyncio.to_thread(d.leaves)
+                return {"mode": "refused"} if streamed else {"mode": "fallback"}
+
+            frames = []
+            ran = []
+
+            def whole(text, user):
+                ran.append(text)
+                return SHOWN
+            said, _ = talk([(rig.SPEECH, "what is the capital of france")], frames=frames,
+                           _stream_voice_turn=stream_turn, process_command=whole, speculator=None,
+                           action_parser=__import__("modules.action_parser", fromlist=["x"]),
+                           _is_simple_goodbye=lambda *a: False, _looks_complex=lambda *a: False)
+            check(said == [] and refusals(frames) == 1 and bool(ran) is not streamed,
+                  f"{'streamed' if streamed else 'one piece'}: silence and one notice ({said}, {refusals(frames)}, {ran})")
+
+
+def t_the_full_duplex_microphone_is_refused_in_silence():
+    """main.py's own _voice_reply and _fd_on_final, lifted out of the boot code."""
+    found = {n.name: n for n in ast.walk(MAIN) if getattr(n, "name", "") in ("_voice_reply", "_fd_on_final")}
+    said, frames, ran, log = [], [], [], io.StringIO()
+
+    async def speak_text(text, **kw):
+        said.append(text)
+
+    async def to_hud(frame):
+        frames.append(frame)
+
+    async def run_remote_command(text, channel):
+        ran.append(text)
+
+    async def go():
+        ns = {"speaker": types.SimpleNamespace(speak_text=speak_text), "send_ui_update": to_hud, "asyncio": asyncio,
+              "run_remote_command": run_remote_command, "_voice_channel": None, "_fd_loop": asyncio.get_running_loop()}
+        exec(compile(ast.Module(body=[found["_voice_reply"], found["_fd_on_final"]], type_ignores=[]), "main.py", "exec"), ns)
+        with contextlib.redirect_stdout(log):
+            await asyncio.to_thread(ns["_fd_on_final"], "open notepad")
+            await asyncio.sleep(0.05)
+            await ns["_voice_reply"](SHOWN)              # the brain refused what the microphone let in
+            await ns["_voice_reply"]("Notepad is open, Sir.")
+
+    with Desk() as d:
+        d.leaves()
+        asyncio.run(go())
+        check(said == ["Notepad is open, Sir."] and ran == [], f"refused twice, not a word of it ({said}, {ran})")
+        check(refusals(frames) == 2, f"two notices on the HUD ({frames})")
+        check("[LOCK] full-duplex command refused" in log.getvalue(), "and a line in the log")
+
+
+def t_the_chime_is_silent_too():
+    import wakeword
+    from modules import sfx_manager
+    saved, played = (wakeword._kws_wait, sfx_manager.play_sfx), []
+    wakeword._kws_wait = lambda *a, **k: ("hit", "hey jarvis")
+    sfx_manager.play_sfx = played.append
+    try:
+        with Desk() as d, contextlib.redirect_stdout(d.log):
+            check(wakeword.wait_for_jarvis() is True and played == ["wake"], f"at the desk his name chimes ({played})")
+            d.leaves()
+            check(wakeword.wait_for_jarvis() is True and played == ["wake"], f"at a locked desk it does not ({played})")
+    finally:
+        wakeword._kws_wait, sfx_manager.play_sfx = saved
 
 
 class Refused(BaseException):
@@ -395,13 +479,13 @@ def t_the_brain_refuses_too():
             mem.reset_mock()
             for text in ("mute", "unlock the desk", "what is on my screen"):
                 got = stream(text)
-                check(got == [("sentence", SPOKEN), ("final", SPOKEN)], f"locked, streamed: {text!r} ({got})")
+                check(got == [("refused", SHOWN), ("final", "")], f"locked, streamed: {text!r} ({got})")
             for text in ("mute", "this is mousumi"):
                 got = whole(text)
-                check(got == SPOKEN, f"locked, whole: {text!r} ({got!r})")
+                check(got == SHOWN, f"locked, whole: {text!r} ({got!r})")
             check(not mem.add_to_working_memory.called, "nothing is remembered of it")
             got = stream("mute", persist=False)
-            check(not any(e[0] in ("action", "sentence") for e in got), f"a speculative run is silent ({got})")
+            check(got == [("final", "")], f"a speculative run says nothing at all ({got})")
             if absence_lock is not None:
                 ran = []
 
@@ -411,7 +495,7 @@ def t_the_brain_refuses_too():
 
                 asyncio.run(phone())
                 check(any(e[0] == "action" for e in ran[0]), f"the same words from his phone run ({ran})")
-                check(stream("mute")[0][0] == "sentence", "...and the desk stays locked after it")
+                check(stream("mute")[0][0] == "refused", "...and the desk stays locked after it")
     finally:
         for n, v in saved.items():
             setattr(brain, n, v)
@@ -493,10 +577,11 @@ for (const [name, steps] of Object.entries(JSON.parse(readFileSync(0, "utf8"))))
   out[name] = steps.map((f) => {
     if (f.ev) dispatchEvent(f);
     else handler({ data: JSON.stringify(f) });
-    return [getSnapshot().absenceLock === true, ui.hasWokenUp, ui.status];
+    return [getSnapshot().absenceLock === true, ui.hasWokenUp, ui.status, getSnapshot().lockRefused === true];
   });
 }
 console.log(JSON.stringify(out));
+process.exit(0);                                    // the store's own timers may still run
 """
 
 
@@ -512,11 +597,10 @@ def t_the_hud_locks_and_opens_with_the_backend():
         post(c, d, "/api/unlock", code=CODE)
         by_code = d.frames[-1]
     awake = {"status": "online", "message": "SYSTEM ONLINE // STANDBY"}
-    refusal = {"status": "speaking", "message": SPOKEN}
     label = {"status": "security_locked", "message": "OPTICAL SENSORS ENGAGED"}
     gone = {"ev": "hud.local.disconnected"}
     runs = {"face": [awake, lock, unlock], "code": [awake, lock, by_code],
-            "called": [awake, lock, refusal, unlock], "session": [awake, lock, awake, unlock],
+            "called": [awake, lock, REFUSED, awake, unlock], "session": [awake, lock, awake, unlock],
             "asleep": [lock, unlock], "login": [awake, label, awake],
             "reload": [hello_locked, awake, unlock], "restart": [awake, lock, gone, hello_open]}
     node = shutil.which("node")
@@ -526,12 +610,14 @@ def t_the_hud_locks_and_opens_with_the_backend():
     p = subprocess.run([node, "--input-type=module", "-e", SCRIPT], cwd=FRONTEND, input=json.dumps(runs),
                        capture_output=True, text=True, encoding="utf-8", timeout=60)
     check(p.returncode == 0, f"the HUD's handler ran ({p.stderr[-400:]})")
-    got = json.loads(p.stdout) if p.returncode == 0 else {k: [[None] * 3] * 4 for k in runs}
+    got = json.loads(p.stdout) if p.returncode == 0 else {k: [[None] * 4] * 5 for k in runs}
     for name, why in (("face", "his face opens the HUD again, awake"), ("code", "so does his code")):
-        check([s[0] for s in got[name]] == [False, True, False] and got[name][-1] == [False, True, "online"],
+        check([s[0] for s in got[name]] == [False, True, False] and got[name][-1] == [False, True, "online", False],
               f"{why} ({got[name]})")
-    check(got["called"][2][0] is True, f"'the desk is locked, Sir' does not lift it ({got['called']})")
-    check(got["called"][-1] == [False, True, "online"], f"...and the HUD still wakes after it ({got['called']})")
+    check(got["called"][2][0] is True and got["called"][3][0] is True, f"a refused voice does not lift it ({got['called']})")
+    check([s[3] for s in got["called"]] == [False, False, True, True, False],
+          f"...the lock screen says that it was refused ({got['called']})")
+    check(got["called"][-1][:3] == [False, True, "online"], f"...and the HUD still wakes after it ({got['called']})")
     check([s[0] for s in got["session"]] == [False, True, True, False], f"nor does an ordinary status ({got['session']})")
     check([s[0] for s in got["asleep"]] == [True, False], f"a HUD that was asleep locks too ({got['asleep']})")
     check([s[0] for s in got["login"]] == [False] * 3, f"the login's own screen is not this lock ({got['login']})")
@@ -552,6 +638,7 @@ def t_the_hud_shows_only_the_code_while_locked():
     screen = FRONTEND / "src" / "components" / "AbsenceLock.jsx"
     text = screen.read_text(encoding="utf-8") if screen.exists() else ""
     check('type="password"' in text and "/api/unlock" in text, "the code is typed unseen, and goes to /api/unlock")
+    check("s.lockRefused" in text and "Voice command refused." in text, "a refused voice is told so there")
     check("inert={locked}" in text, "what is behind it cannot be reached with Tab either")
 
 

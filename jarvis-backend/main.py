@@ -851,6 +851,7 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
     Returns {"mode": ..., ...}:
       "action"   - the raw reply, to go through the existing governed dispatch
       "spoken"   - sentences were spoken; "text" is what was actually said
+      "refused"  - the desk is locked; nothing was spoken, and nothing is to be
       "fallback" - the stream failed before the first sentence; use process_command
     """
     import time as _time
@@ -965,6 +966,10 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
         await _drain_producer()
         await _publish_latency("fallback")   # the one-shot reply that follows is not timed here
         return {"mode": "fallback"}
+    if first_ev[0] == "refused":             # the desk locked after this turn was let in
+        await _drain_producer()
+        await _publish_latency("fallback")
+        return {"mode": "refused"}
     if first_ev[0] == "action":
         stamps.setdefault("action_ms", round((_time.monotonic() - endpoint_t) * 1000, 1))
         await _drain_producer()
@@ -1609,6 +1614,10 @@ async def lifespan(app: FastAPI):
             from modules.session_manager import CallbackChannel as _CbCh
 
             async def _voice_reply(text):
+                from modules import absence_lock
+                if text == absence_lock.SHOWN:         # a refusal is shown, not spoken
+                    await send_ui_update(dict(absence_lock.REFUSED_FRAME))
+                    return
                 await speaker.speak_text(text)
 
             _voice_channel = _CbCh("voice:fullduplex", _voice_reply,
@@ -1621,7 +1630,7 @@ async def lifespan(app: FastAPI):
                 from modules import absence_lock
                 if absence_lock.LOCK.up:
                     print("[LOCK] full-duplex command refused: the desk is locked.", flush=True)
-                    asyncio.run_coroutine_threadsafe(_voice_reply(absence_lock.SPOKEN), _fd_loop)
+                    asyncio.run_coroutine_threadsafe(_voice_reply(absence_lock.SHOWN), _fd_loop)
                     return
                 asyncio.run_coroutine_threadsafe(
                     run_remote_command(text.strip(), _voice_channel), _fd_loop)
@@ -3435,6 +3444,8 @@ async def backdoor_command(req: BackdoorRequest):
                 # Fall through to the standard pipeline on any planner error.
 
         llm_response = await asyncio.to_thread(process_command, command_text, active_user)
+        if llm_response == absence_lock.SHOWN:   # the lock came up after the check above
+            return _refused_while_locked("typed command") or {"status": "refused"}
 
         # Unified parse spine — one tolerant extractor for every dispatch path
         # (fences, prose, bare/singular/array shapes, trailing commas, truncation).
@@ -4310,13 +4321,13 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 
             from modules import absence_lock
             if jarvis_called and absence_lock.LOCK.up:
-                # Nobody is at the desk, so whoever calls is not asked what they want.
-                # Nothing is recorded or transcribed; words already caught are dropped.
+                # Nobody is at the desk, so whoever calls is not asked what they want,
+                # and gets no answer: the lock screen says how to unlock. Nothing is
+                # recorded or transcribed; words already caught are dropped.
                 pop_pending_utterance()
                 first_run = False
                 print("[LOCK] voice refused: the desk is locked.", flush=True)
-                await safe_send({"status": "speaking", "message": absence_lock.SPOKEN})
-                await speaker.speak_text(absence_lock.SPOKEN)
+                await safe_send(dict(absence_lock.REFUSED_FRAME))
                 continue
 
             if jarvis_called:
@@ -4449,8 +4460,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                         # The lock came up while this turn was being heard.
                         if absence_lock.LOCK.up:
                             print("[LOCK] voice command refused: the desk is locked.", flush=True)
-                            await safe_send({"status": "speaking", "message": absence_lock.SPOKEN})
-                            await speaker.speak_text(absence_lock.SPOKEN)
+                            await safe_send(dict(absence_lock.REFUSED_FRAME))
                             break
 
                         # ── Phase 6: GOVERNANCE CONFIRMATION INTERCEPT (voice / WS path) ──
@@ -4727,8 +4737,13 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             elif _turn["mode"] == "spoken":
                                 _streamed_spoken = _turn["text"] or ""
                                 llm_response = _streamed_spoken
+                            elif _turn["mode"] == "refused":
+                                llm_response = absence_lock.SHOWN
                             else:
                                 llm_response = await asyncio.to_thread(process_command, command_text, active_user)
+                            if llm_response == absence_lock.SHOWN:     # the lock came up after the check above
+                                await safe_send(dict(absence_lock.REFUSED_FRAME))
+                                break
 
                             # Unified parse spine — one tolerant extractor for
                             # every dispatch path (fences, prose, bare/singular/

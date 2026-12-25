@@ -248,6 +248,19 @@ def wait_for_wake_word(should_abort=None):
             
     return None 
 
+def _chime_when_called() -> None:
+    """The sound that says he heard his name. Not at a locked desk: there the call is
+    refused, and nobody who is meant to hear it is there."""
+    try:
+        from modules import absence_lock
+        if absence_lock.LOCK.up:
+            return
+        from modules.sfx_manager import play_sfx
+        play_sfx("wake")
+    except Exception:
+        pass
+
+
 def wait_for_jarvis():
     """STAGE 2: Passive Background Listening"""
     _k = _kws_wait(lambda p: p != "wake up")
@@ -258,11 +271,7 @@ def wait_for_jarvis():
                 print(f"[WAKE] Listen requested by {val} (mic button).", flush=True)
             else:
                 print("\n[JARVIS CALLED]", flush=True)
-            try:
-                from modules.sfx_manager import play_sfx
-                play_sfx("wake")
-            except Exception:
-                pass
+            _chime_when_called()
             return True
         return False
 
@@ -299,11 +308,7 @@ def wait_for_jarvis():
                 clicked = listen_request.consume()
                 if clicked:
                     print(f"[WAKE] Listen requested by {clicked} (mic button).", flush=True)
-                    try:
-                        from modules.sfx_manager import play_sfx
-                        play_sfx("wake")
-                    except Exception:
-                        pass
+                    _chime_when_called()
                     return True
 
                 try:
@@ -334,11 +339,7 @@ def wait_for_jarvis():
                     
                     if any(alias in text for alias in jarvis_aliases):
                         print("\n[JARVIS CALLED]", flush=True)
-                        try:
-                            from modules.sfx_manager import play_sfx
-                            play_sfx("wake")
-                        except Exception:
-                            pass
+                        _chime_when_called()
                         return True
                     
                 except sr.WaitTimeoutError:

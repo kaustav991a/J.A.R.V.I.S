@@ -21,6 +21,8 @@ export const MAX_AGENT_STEPS = 40;
 export const INTERRUPTED_MS = 1500;
 /** After an unlock SYSTEM_LOG stays up this long, with what was logged meanwhile. */
 export const AFTER_UNLOCK_MS = 10000;
+/** The lock screen says for this long that it refused a voice. He says nothing. */
+export const REFUSED_MS = 5000;
 
 /** Frames that update a ref slice and never enter the reducer snapshot. */
 const HIGH_RATE = new Set(["gesture.cursor", "voice.level", "speech.level"]);
@@ -55,6 +57,7 @@ export function initialState() {
     agent: { steps: [], confirm: null },
     absenceLock: false,     // the backend's lock while he is away (modules/absence_lock.py)
     lockSeq: 0,             // `seq` when it came up
+    lockRefused: false,     // it has just refused a voice command
     awayLog: null,          // just unlocked: his spoken lines and alerts of the absence
   };
 }
@@ -95,7 +98,7 @@ function withLock(state, locked) {
   if (locked) return { ...state, absenceLock: true, lockSeq: state.seq, awayLog: null };
   const lines = state.syslog.filter((l) => l.source === "alert" && l.id > state.lockSeq);
   // the first is why it locked, the last ones are the news
-  return { ...state, absenceLock: false, awayLog: lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines };
+  return { ...state, absenceLock: false, lockRefused: false, awayLog: lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines };
 }
 
 function toolKey(frame, p) {
@@ -318,8 +321,11 @@ export function reducer(state, frame, now = Date.now()) {
     // The lock and unlock frames carry no `ev`; App.jsx translates them. Losing the
     // backend does not open the desk: only an unlock or the next hello does.
     case "hud.local.absence_lock":
-      return withLock(state, p.locked === true);
-    // dispatchEvent sends these two itself, INTERRUPTED_MS and AFTER_UNLOCK_MS later
+      return p.locked === true && p.refused === true
+        ? { ...withLock(state, true), lockRefused: true } : withLock(state, p.locked === true);
+    // dispatchEvent sends these three itself, when their time is up
+    case "hud.local.refused_over":
+      return state.lockRefused ? { ...state, lockRefused: false } : state;
     case "hud.local.interrupted_over":
       return state.voice.interrupted
         ? { ...state, voice: { ...state.voice, interrupted: false } } : state;
@@ -385,7 +391,7 @@ export const getCursor = () => cursor;
 export const subscribeLevels = levelsChannel.subscribe;
 export const getLevels = () => levels;
 
-// Two things stay on screen for a while after the frame that brought them. The store
+// Three things stay on screen for a while after the frame that brought them. The store
 // notifies once per animation frame, so a state that is replaced at once is never drawn.
 const holds = {};
 function hold(ev, ms) {
@@ -419,6 +425,7 @@ export function dispatchEvent(frame, now = Date.now()) {
     if (next.voice.interrupted && (!before.voice.interrupted || next.voice.state === "INTERRUPTED")) {
       hold("hud.local.interrupted_over", INTERRUPTED_MS);
     }
+    if (frame.ev === "hud.local.absence_lock" && next.lockRefused) hold("hud.local.refused_over", REFUSED_MS);
     if (next.awayLog && next.awayLog !== before.awayLog) hold("hud.local.away_log_over", AFTER_UNLOCK_MS);
     snapshotChannel.notify();
   }

@@ -319,7 +319,7 @@ function App() {
       // --- The absence lock: the backend raises it and the backend lifts it. Read before
       // every gate below, because it must also hold on a HUD that was asleep when he left.
       if (data.absence_lock === true) {
-        dispatchEvent({ ev: "hud.local.absence_lock", p: { locked: true } });
+        dispatchEvent({ ev: "hud.local.absence_lock", p: { locked: true, refused: data.refused === true } });
       } else if (data.unlock === true) {
         // "The desk is locked, Sir" is a session frame, and session frames supersede a
         // proactive lock (below). The unlock must still wake the HUD after one.

@@ -4102,6 +4102,38 @@ the working tree was clean.
     voice_session 69, wake_kws 44, wake_tail_anchor 34.
   - **UNPROVED LIVE.** Stop him by palm and by voice and read the pill. Leave
     until the desk locks, come back, and read SYSTEM_LOG within 10 s.
+- **fix(lock): a locked desk refuses a voice in silence.** Blocker 6 of run
+  222558.
+  - **What was wrong.** "hey jarvis" from off camera made him say "The desk is
+    locked, Sir. Let the camera see you, or type your code." twice, to an empty
+    room. Three sites in `main.py` spoke it, and so did a refusal by the brain.
+  - **The fix.**
+    - The wake word, the turn that was being heard when the lock came up, and
+      the full-duplex microphone: a log line and a frame for the HUD, no speech.
+    - The brain's refusal is no longer a sentence. If the lock comes up while he
+      thinks, that turn is silent too.
+    - His name does not chime at a locked desk.
+    - The lock screen says "Voice command refused." for 5 s.
+    - The spoken line is gone from the code, so no door can say it.
+      "Welcome back" is as it was.
+  - **Cost.** Somebody at the desk whom the camera does not see hears nothing.
+    The way in is on the screen only.
+  - **Proof.** `test_absence_lock.py`, 108/108: the real voice loop, brain and
+    full-duplex callbacks. Its 21 new or changed checks fail on HEAD. The built
+    page in headless Chrome shows the notice, and drops it again.
+  - **Affected harnesses, all green:** absence_gate 80, admin_override 34,
+    barge_in 108, calendar_target_threads 19, claims_guard 103, code_writer 39,
+    desk_fixes 93, empty_capture 57, fast_path_ack 76, hud_daemon_log 27,
+    hud_interrupted 37, hud_source_states 67, latency_paths 60,
+    listen_request 12, live_gate_session2 168, live_gate_session4 100,
+    lockdown_exits 84, orchestrator 59, owner_notify 20, presence_grace 18,
+    proactive_return 29, proactive_rules 134, reply_effort 37,
+    return_greeting 22, screen_error_intent 92, speculative 63,
+    speech_engine 124, stream_turn 53, turn_latency_stages 45,
+    user_memory_isolation 21, voice_loop_owner 66, voice_session 69,
+    wake_kws 44.
+  - **UNPROVED LIVE.** Lock the desk, say "hey jarvis" from off camera twice:
+    no sound, two `[LOCK] voice refused` lines, the notice on the screen.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

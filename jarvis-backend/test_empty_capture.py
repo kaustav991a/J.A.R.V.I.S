@@ -446,11 +446,11 @@ def _names(code):
 LOOP = _turn_loop()
 
 
-async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False, **over):
+async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False, frames=None, **over):
     """Run the real loop from the boot. `script` is one entry per capture, (what the
     microphone gets, transcript), or "wake" for his name. Returns what J.A.R.V.I.S. said
     after the boot. tail=True: each of his lines is still ringing when a capture opens.
-    `over` replaces names the loop looks up."""
+    `frames` collects what the HUD is sent. `over` replaces names the loop looks up."""
     said, todo = [], list(script)
 
     async def speak_text(text, **kw):
@@ -459,7 +459,8 @@ async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False,
             he_went_quiet(0.05)
 
     async def nothing(*a, **k):
-        return None
+        if frames is not None and a and isinstance(a[0], dict):
+            frames.append(a[0])
 
     class Aio:
         sleep = staticmethod(lambda _s=0, *a: asyncio.sleep(0))

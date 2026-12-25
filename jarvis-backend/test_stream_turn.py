@@ -333,6 +333,16 @@ def t_bridge():
     res, sp = asyncio.run(case_fail())
     check("bridge: failure before first sentence -> fallback", res["mode"] == "fallback" and sp.calls == 0)
 
+    def locked(text, user, *, cancel):
+        yield ("refused", "DESK LOCKED")
+        yield ("final", "")
+
+    async def case_locked():
+        ns, sp = _load_bridge(locked, _plain_speak)
+        return await ns["_stream_voice_turn"]("x", "KAUSTAV", send), sp
+    res, sp = asyncio.run(case_locked())
+    check("bridge: a locked desk is neither spoken nor retried", res == {"mode": "refused"} and sp.calls == 0)
+
     seen = {}
 
     def endless(text, user, *, cancel):

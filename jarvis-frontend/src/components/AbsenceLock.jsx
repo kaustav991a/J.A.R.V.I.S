@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { API_BASE } from "../api";
+import { useHudStore } from "../hudStore";
 import "./AbsenceLock.scss";
 
 /**
@@ -8,11 +9,14 @@ import "./AbsenceLock.scss";
  * It never decides that the desk is open. The backend's unlock frame takes it away.
  */
 export default function AbsenceLock({ active, onNotLocked }) {
+  const refused = useHudStore((s) => s.lockRefused);
   if (!active) return null;
   return (
     <div className="absence-lock" role="dialog" aria-modal="true" aria-label="Desk locked">
       <h1 className="absence-lock__title">DESK LOCKED</h1>
-      <p className="absence-lock__hint">Let the camera see you, or type your unlock code.</p>
+      <p className="absence-lock__hint" role="status">
+        {refused && "Voice command refused. "}Let the camera see you, or type your unlock code.
+      </p>
       <UnlockForm onNotLocked={onNotLocked} />
     </div>
   );

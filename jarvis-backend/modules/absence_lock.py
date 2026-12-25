@@ -43,12 +43,16 @@ CODE_ENV = "JARVIS_UNLOCK_CODE"
 MAX_WRONG = 5
 WRONG_WINDOW_S = 60.0
 
-SPOKEN = "The desk is locked, Sir. Let the camera see you, or type your code."
+#: The refusal. Shown, never spoken: nobody is at the desk, and a voice off camera
+#: made him talk to an empty room (WP-4.8 run 222558). The brain returns this text
+#: for a turn it refuses, so a caller that would speak a reply must look for it.
 SHOWN = "DESK LOCKED // SHOW YOUR FACE OR TYPE THE UNLOCK CODE"
 
 #: `absence_lock` is what the HUD locks on. The status alone is also the login screen's.
 LOCK_FRAME = {"status": "security_locked", "message": "USER ABSENT. UI LOCKED.",
               "is_proactive": True, "absence_lock": True}
+#: The same lock, for a HUD that should say a voice command was just refused.
+REFUSED_FRAME = {**LOCK_FRAME, "message": SHOWN, "refused": True}
 
 
 def _env_code() -> str:
