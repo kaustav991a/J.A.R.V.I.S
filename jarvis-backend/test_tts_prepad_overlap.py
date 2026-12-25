@@ -87,8 +87,20 @@ def _fake_pygame(log: _Log):
     playing = {"until": 0.0}
 
     class _Channel:
-        def play(self, sound):
+        sound = None
+
+        def play(self, sound, loops=0, maxtime=0):
             log.tones.append(time.monotonic())
+            self.sound = sound
+
+        def get_sound(self):
+            return self.sound
+
+        def stop(self):
+            self.sound = None
+
+        def fadeout(self, ms):
+            self.sound = None
 
     def music_play():
         now = time.monotonic()
@@ -192,14 +204,14 @@ def test_a_fast_clip_still_gets_the_full_wake_up():
           f"the first word waits out the rest of the tone ({wake})")
 
 
-def test_a_speaker_that_just_talked_gets_no_tone():
+def test_a_speaker_that_just_talked_waits_for_no_tone():
     first = "Straight after the last reply."
     with rig({first: 0.10}) as (log, out):
         out._last_audio = time.monotonic()
         _speak([first])
     gap = (log.plays[0] - log.synth_done[first]) if log.plays else None
-    check(log.tones == [], f"no tone when the speaker is awake ({len(log.tones)})")
-    check(gap is not None and gap < 0.08, f"and no wait ({gap})")
+    check(len(log.tones) == 1, f"the tone keeps an awake speaker awake (test_tts_awake_tone) ({len(log.tones)})")
+    check(gap is not None and gap < 0.08, f"and nothing waits for it ({gap})")
 
 
 def test_the_second_clip_gets_no_tone():
@@ -219,7 +231,7 @@ def test_prepad_off_plays_no_tone():
 
 def test_a_stale_early_tone_falls_back_to_the_serial_wake_up():
     with rig({}) as (log, out):
-        out._prepad_end = time.monotonic() - 3.0      # begun, then 3 s of silence
+        out._prepad_end = time.monotonic() - 3.0      # begun, over, then 3 s of silence
         out._last_audio = 0.0
         t0 = time.monotonic()
         out._prepad()

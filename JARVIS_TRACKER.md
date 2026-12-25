@@ -3992,6 +3992,42 @@ the working tree was clean.
   - **UNPROVED LIVE.** The model's own wording can only be judged live. With an
     error on the screen say "fix the error", "show me the corrected line" and
     "yeah, thank you".
+- **fix(tts): the wake-up tone lasts until his first word.** Blocker 2 of run
+  222558. Kaustav has not run the `JARVIS_TTS_PREPAD_MS=1000` test, and chose to
+  have this built unproved.
+  - **What was wrong.** The first word of nearly every reply was lost. A 150 ms
+    tone wakes the Bluetooth speaker. It played when the voice was asked for
+    (`06089da`), and then came digital silence until the voice arrived: 623 to
+    2688 ms in this run, 737 at the median. Kaustav does hear the "Yes" of
+    "Yes, sir?", which is cached, so there the word follows the tone at once.
+    That the speaker sleeps again so soon is a suspicion. The silence is
+    measured.
+  - **The fix.**
+    - The tone plays from the request to the first word and fades out under it.
+      The 150 ms minimum stays, because "Yes" is heard with it.
+    - It also fills the wait for a later sentence that is late, and for a reply
+      that follows another. Nothing waits for it there.
+    - A stop, a voice that never comes and a 20 s limit end it.
+    - New log line `speaker kept awake tone_ms=...` before the first word.
+  - **Proof.** `test_tts_awake_tone.py`, 35/35, measured in the samples SDL
+    writes: with the voice 0.9 s away the silence before the word went from
+    766 ms to under 20. Against HEAD it scored 27/35. The word itself is not
+    later, `tts_net_ms` is unchanged, and the tone is not in the echo
+    canceller's reference, which still has each block before SDL.
+  - **Seen on the way.** `test_tts_streaming.py` failed one check twice in a
+    row, "the reference ends where the sound did", which compares with the
+    clock. The next three full runs and 24 of 24 repeats of that check passed,
+    on the old code as well. So it is a timing check that a busy machine can
+    fail.
+  - **Affected harnesses, all green:** absence_gate 80, absence_lock 89,
+    barge_in 108, capture_threshold 27, empty_capture 57, latency_paths 60,
+    live_gate_session2 168, proactive_rules 134, self_cut 53, speaker_errors 5,
+    speculative 63, speech_engine 124, stall_monitor 20, stream_turn 52,
+    tts_net_split 24, tts_prepad_overlap 21, tts_streaming 32,
+    turn_latency_stages 45, voice_session 69, wake_tail_anchor 34.
+  - **UNPROVED LIVE.** Ask three questions and listen for the first word. If it
+    is still lost, the tone is not the cause: set `JARVIS_TTS_PREPAD_MS=1000`,
+    and then look at `00c8193`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

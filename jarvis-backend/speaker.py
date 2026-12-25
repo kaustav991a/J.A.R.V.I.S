@@ -270,13 +270,24 @@ class _PygameOutput:
     # A Bluetooth speaker powers its amplifier down after a few seconds of
     # silence and takes 100-200 ms to come back, which swallows the first word
     # of a sentence. After an idle gap, a quiet sub-audible tone is played for
-    # `jarvis_tts_prepad_ms` first. Pure digital silence would not do it: the
-    # mixer already sends that, and it is exactly what puts the speaker to sleep.
+    # at least `jarvis_tts_prepad_ms` first. Pure digital silence would not do it:
+    # the mixer already sends that, and it is exactly what puts the speaker to sleep.
+    #
+    # WP-4.8 run 222558: the tone played its 150 ms when the voice was asked for,
+    # and 0.6 to 2.7 s of silence followed until the voice came. The first word of
+    # nearly every reply was lost, but not the "Yes" of a cached "Yes, sir?", which
+    # follows the tone at once. So the tone now lasts until the clip starts.
     _PREPAD_IDLE_S = 2.0
+    #: the tone fades out under the clip, which begins with some silence of its own
+    _TONE_FADE_MS = 300
+    #: the cloud hangs: stop holding the speaker awake for it
+    _TONE_MAX_MS = 20_000
 
     def __init__(self) -> None:
         self._last_audio = 0.0          # time.monotonic() when speech last played
-        self._prepad_end = 0.0          # when a tone begin_prepad started ends; 0 = none
+        self._prepad_end = 0.0          # before this the speaker is not awake yet; 0 = it is
+        self._tone = None               # (channel, sound) of the tone, while it is held
+        self._tone_t = 0.0              # when it began
 
     def _prepad_ms(self) -> int:
         try:
@@ -288,62 +299,68 @@ class _PygameOutput:
     def _idle(self, now: float) -> bool:
         return now - self._last_audio >= self._PREPAD_IDLE_S
 
-    def _play_tone(self, ms: int) -> bool:
-        """Start the sub-audible tone without waiting for it. False if it cannot play."""
+    def _start_tone(self) -> bool:
+        """Start the sub-audible tone; end_prepad() ends it. False if it cannot play."""
         try:
             import numpy as np
             freq, size, channels = pygame.mixer.get_init()
             if abs(size) != 16:
                 return False
-            n = int(freq * ms / 1000)
-            tone = (np.sin(2 * np.pi * 30.0 * np.arange(n) / freq) * 40).astype(np.int16)   # ~-58 dBFS, 30 Hz
-            buf = np.repeat(tone[:, None], channels, axis=1).tobytes()
-            pygame.mixer.find_channel(True).play(pygame.mixer.Sound(buffer=buf))
+            tone = (np.sin(2 * np.pi * 30.0 * np.arange(freq) / freq) * 40).astype(np.int16)   # ~-58 dBFS, 30 Hz
+            sound = pygame.mixer.Sound(buffer=np.repeat(tone[:, None], channels, axis=1).tobytes())
+            ch = pygame.mixer.find_channel(True)
+            ch.play(sound, loops=-1, maxtime=self._TONE_MAX_MS)      # one second: 30 whole waves, no seam
+            self._tone, self._tone_t = (ch, sound), time.monotonic()
             return True
         except Exception as e:  # noqa: BLE001 -- a failed pre-pad must never cost the sentence
             _slog.warn("speaker pre-pad failed", err=f"{type(e).__name__}: {e}")
             return False
 
+    def _tone_on(self) -> bool:
+        tone = self._tone
+        return tone is not None and tone[0].get_sound() is tone[1]
+
     def begin_prepad(self) -> None:
-        """Wake a sleeping speaker while the first clip is still synthesising.
+        """Wake the speaker while a clip is still synthesising, and keep it awake.
 
         WP-4.8 run 000541: the tone played only once the clip was ready, then
-        slept its 150 ms before the first word. first_audio - first_sentence -
-        tts_synth was 151-152 ms on every stream turn. Started here it plays
-        inside the synthesis, and start() waits only for what is left of it.
+        slept its 150 ms before the first word. Started here it plays inside the
+        synthesis, and start() waits only for what is left of the 150 ms. A speaker
+        that just talked is awake: the tone keeps it so, and nothing waits for it.
         Never blocks; called from the event loop.
         """
         ms = self._prepad_ms()
-        if ms <= 0 or not pygame.mixer.get_init():
+        if ms <= 0 or not pygame.mixer.get_init() or self._tone_on():
             return
         now = time.monotonic()
-        if not self._idle(now):
-            return                      # he was just talking: the speaker is awake
-        if self._play_tone(ms):
-            self._prepad_end = now + ms / 1000.0
+        if self._start_tone():
+            self._prepad_end = now + ms / 1000.0 if self._idle(now) else 0.0
+
+    def end_prepad(self, fade_ms: int = 0) -> None:
+        """End the tone: the clip has started, or there will be none."""
+        tone, on = self._tone, self._tone_on()
+        self._tone, self._prepad_end = None, 0.0
+        if on:
+            tone[0].fadeout(fade_ms) if fade_ms else tone[0].stop()
 
     def _prepad(self) -> None:
-        early, self._prepad_end = self._prepad_end, 0.0
-        now = time.monotonic()
-        if early and now - early < self._PREPAD_IDLE_S:
-            # begin_prepad already woke it: wait out only the rest of that tone,
-            # which is nothing once synthesis took longer than the tone.
-            if early > now:
-                time.sleep(early - now)
-            return
-        ms = self._prepad_ms()
-        if ms <= 0 or not pygame.mixer.get_init():
-            return
-        if not self._idle(now):
-            return                      # he was just talking: the speaker is awake
-        if self._play_tone(ms):
-            time.sleep(ms / 1000.0)
+        """The last step before a clip: the speaker is awake, or is woken now."""
+        if not self._tone_on():
+            if not self._idle(time.monotonic()):
+                return                  # he was just talking: the speaker is awake
+            self.begin_prepad()
+        rest = self._prepad_end - time.monotonic()
+        if rest > 0:
+            time.sleep(rest)
+        if self._tone_on():
+            _slog.info("speaker kept awake", tone_ms=round((time.monotonic() - self._tone_t) * 1000))
 
     def start(self, clip: _Clip) -> None:
         self._prepad()
         pygame.mixer.music.load(io.BytesIO(clip.mp3), getattr(clip, "fmt", "mp3"))
         pygame.mixer.music.play()
         self._last_audio = time.monotonic()
+        self.end_prepad(self._TONE_FADE_MS)
 
     def start_live(self, live: "_LiveAudio") -> None:
         """Play a clip that is still arriving. SDL pulls the samples (_LiveWav)."""
@@ -351,6 +368,7 @@ class _PygameOutput:
         pygame.mixer.music.load(_LiveWav(live), "wav")
         pygame.mixer.music.play()
         self._last_audio = time.monotonic()
+        self.end_prepad(self._TONE_FADE_MS)
 
     def busy(self) -> bool:
         playing = bool(pygame.mixer.music.get_busy())
@@ -360,6 +378,7 @@ class _PygameOutput:
 
     def stop(self) -> None:
         if pygame.mixer.get_init():
+            self.end_prepad()
             pygame.mixer.music.stop()
 
     def play_effect(self, sound) -> None:
@@ -374,11 +393,11 @@ def _get_output():
     return _output
 
 
-def _begin_prepad() -> None:
-    """Wake a sleeping speaker while the first clip synthesises (begin_prepad).
-    An output without it (a test fake) is left alone; a fault never costs speech."""
+def _prepad_step(name: str) -> None:
+    """"begin_prepad" keeps the speaker awake while a clip synthesises, "end_prepad" lets
+    it go. An output without them (a test fake) is left alone; a fault never costs speech."""
     try:
-        fn = getattr(_get_output(), "begin_prepad", None)
+        fn = getattr(_get_output(), name, None)
         if fn is not None:
             fn()
     except Exception:  # noqa: BLE001
@@ -1335,7 +1354,7 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
             # outside a turn (turn_timing drops it). The pre-pad tone plays
             # during that synthesis instead of after it.
             first_synth[0] = False
-            _begin_prepad()
+            _prepad_step("begin_prepad")
             aw = _turn_timing.timed(aw, "tts_synth_ms")
         t = asyncio.ensure_future(aw)
         synth_tasks.append(t)
@@ -1397,6 +1416,8 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
                     raise _Interrupted()
                 continue
             _, item, task = entry
+            if not task.done():
+                _prepad_step("begin_prepad")          # the next sentence is late as well
             try:
                 clip = await _interruptible(task, u)
             except _Interrupted:
@@ -1425,6 +1446,7 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
     except _Interrupted:
         pass
     finally:
+        _prepad_step("end_prepad")                    # stopped, or the voice never came
         prod.cancel()
         downloads = []
         for t in synth_tasks:
