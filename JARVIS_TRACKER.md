@@ -3713,6 +3713,27 @@ the working tree was clean.
   - **UNPROVED LIVE.** After a normal run, `watchdog.log` should have no
     `/health probe failed` line past the boot. If it has one, read its reason
     and the `[STALL` block in the desk log.
+- **fix(hud): his spoken lines appear once in SYSTEM_LOG.** From Kaustav's
+  notes on run 170819.
+  - **What was wrong.** A spoken line reaches the HUD as a message, with its
+    first 80 characters as the title, because an alert must have a title
+    (`background_monitor.py`, `orchestrator.py`, `overwatch_agent.py`). The
+    log joined the two: "Welcome back, Sir. // Welcome back, Sir.".
+  - **The fix.** In `hudStore.js`, where every producer passes.
+    - The same text, whatever its case or spacing, is shown once.
+    - A long line differed from its title only by the cut at 80 characters, so
+      it would have stayed doubled. That title goes, the whole line stays.
+    - A title that says something else still joins with " // ". The toasts
+      follow the same rule.
+  - **Proof.** `test_hud_daemon_log.py`, 27/27 with the real store in Node.
+    With the new checks it scored 17/27 on HEAD. ESLint on `App.jsx` and
+    `hudStore.js`: 6 errors before and after, none in the store. The HUD build
+    passes, and `dist` has it.
+  - **Affected harnesses, all green:** frontend_api_base 11, gesture_click 12,
+    hud_assets 22, hud_source_states 67, launcher 38, lockdown_exits 84,
+    proactive_return 29, review_batch5 72, ws_hub 52.
+  - **UNPROVED LIVE.** Leave the desk and come back. SYSTEM_LOG must show the
+    greeting once.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

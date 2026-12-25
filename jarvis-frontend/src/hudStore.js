@@ -63,6 +63,24 @@ function pushLog(state, ts, level, source, text) {
   };
 }
 
+const squash = (s) => s.trim().replace(/\s+/g, " ").toLowerCase();
+
+/**
+ * An alert's title and message, without saying one line twice. A spoken line arrives
+ * as the message with its first 80 characters as the title (the contract wants a
+ * title), so the log read "<line> // <line>" and the toast repeated it. The same text
+ * keeps the title; a title that is only the cut-off start of its message goes.
+ */
+const TITLE_CUT = 80;
+function alertText(a) {
+  const title = String(a.title || "");
+  const message = String(a.message || "");
+  const t = squash(title), m = squash(message);
+  if (t === m) return { title, message: "" };
+  if (title.length >= TITLE_CUT && m.startsWith(t)) return { title: "", message };
+  return { title, message };
+}
+
 function toolKey(frame, p) {
   return p.call_id || p.id || p.trace_id || frame.corr || null;
 }
@@ -250,12 +268,12 @@ export function reducer(state, frame, now = Date.now()) {
       const level = a.level === "warn" || a.level === "critical" ? a.level : "info";
       const id = state.seq + 1;
       const alert = {
-        id, ts, corr, level, title: a.title || "", message: a.message || "",
+        id, ts, corr, level, ...alertText(a),
         speak: !!a.speak, dismissAfterS: typeof a.dismiss_after_s === "number" ? a.dismiss_after_s : null,
       };
       const lvl = alert.level === "critical" ? "error" : alert.level === "warn" ? "warn" : "info";
       const log = pushLog({ ...state, seq: id }, ts, lvl, "alert",
-        `${alert.title}${alert.message ? ` // ${alert.message}` : ""}`.trim());
+        [alert.title, alert.message].map((s) => s.trim()).filter(Boolean).join(" // "));
       return { ...state, ...log, alerts: cap([...state.alerts, alert], MAX_ALERTS) };
     }
 

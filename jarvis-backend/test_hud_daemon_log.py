@@ -1,6 +1,6 @@
 import modules.utf8_stdout  # noqa: F401  -- must be first
 """
-test_hud_daemon_log.py - SYSTEM_LOG gets a line when a daemon CHANGES state.
+test_hud_daemon_log.py - SYSTEM_LOG gets a line when a daemon CHANGES state, once.
 
 WHY THIS EXISTS
 ---------------
@@ -13,6 +13,10 @@ and a line that did mean something was typed over within 2 s.
 
 The beat has to stay: the gauges read fps and state from it. So the reducer
 keeps every beat in `daemons` and logs only a state that differs from the last.
+
+Run 170819, the same day: his spoken lines came out twice, "<line> // <line>". Every
+producer of a spoken line sends it as the message and its first 80 characters as the
+title, because the contract wants a title, and the log joined the two.
 
 This runs the real src/hudStore.js under Node, on frames built from the real
 DaemonHealth contract. No browser, no socket, no network, no .env.
@@ -39,7 +43,7 @@ _config.Settings.model_config["env_file"] = None
 _config.get_settings.cache_clear()
 
 from modules.contracts import (AlertPayload, DaemonHealth, Ev, SensorDaemon, Source,  # noqa: E402
-                               make_event)
+                               StimulusPayload, make_event)
 
 FRONTEND = HERE.parent / "jarvis-frontend"
 # Feeds each list of frames to a fresh store, and counts what App.jsx would type:
@@ -62,6 +66,7 @@ for (const [name, frames] of Object.entries(JSON.parse(readFileSync(0, "utf8")))
   });
   const ids = s.syslog.map((l) => l.id);
   out[name] = { lines: s.syslog.map((l) => l.text), typed, fps, everyFrameLanded,
+                alerts: s.alerts.map((a) => [a.title, a.message]),
                 daemons: s.daemons, uniqueIds: new Set(ids).size === ids.length };
 }
 console.log(JSON.stringify(out));
@@ -85,6 +90,18 @@ def beat(name, state="running", **kw):
 
 def alert(title):
     return make_event(Ev.SYS_ALERT, Source.SYSTEM, AlertPayload(level="info", title=title)).to_wire()
+
+
+def spoken(text, ev=Ev.SYS_ALERT, level="info"):
+    """As background_monitor._say, orchestrator._show and overwatch build it."""
+    hud = AlertPayload(level=level, title=text[:80], message=text)
+    p = hud if ev == Ev.SYS_ALERT else StimulusPayload(kind="reminder", say=text, hud=hud)
+    return make_event(ev, Source.SYSTEM, p).to_wire()
+
+
+def named(title, message, level="warn"):
+    return make_event(Ev.SYS_ALERT, Source.SYSTEM,
+                      AlertPayload(level=level, title=title, message=message)).to_wire()
 
 
 def tool(ev, **p):
@@ -159,6 +176,41 @@ def test_the_log():
           f"the older frame shapes follow the same rule ({r['typed']})")
 
 
+SHORT = "Welcome back, Sir."
+LONG = ("Sir, CPU at 97% has been critical for 60 seconds. The heaviest process is chrome.exe, "
+        "and it has been for a while.")
+
+
+def test_a_line_is_never_said_twice():
+    out = replay({
+        "short": [spoken(SHORT)],
+        "short_stimulus": [spoken(SHORT, Ev.STIMULUS)],
+        "long": [spoken(LONG)],
+        "long_stimulus": [spoken(LONG, Ev.STIMULUS, "critical")],
+        "case_and_space": [named("Microphone  lost ", "MICROPHONE lost")],
+        "distinct": [named("Microphone lost", "The rear panel input stopped answering.")],
+        "prefix": [named("Battery", "Battery at 10%, Sir.")],
+        "title_only": [alert("Disk is almost full")],
+        "message_only": [named("", "Only a message")],
+    })
+    if out is None:
+        return
+    for name, text in (("short", SHORT), ("short_stimulus", SHORT), ("long", LONG), ("long_stimulus", LONG)):
+        check(out[name]["lines"] == [text], f"{name}: the line once and whole ({out[name]['lines']})")
+        toast = " ".join(x for x in out[name]["alerts"][0] if x)
+        check(toast == text, f"{name}: the toast says it once too ({toast!r})")
+    check(out["case_and_space"]["lines"] == ["Microphone  lost"],
+          f"case and spacing do not make two lines of one ({out['case_and_space']['lines']})")
+    check(out["distinct"]["lines"] == ["Microphone lost // The rear panel input stopped answering."]
+          and out["distinct"]["alerts"] == [["Microphone lost", "The rear panel input stopped answering."]],
+          f"a title and a message that differ still join ({out['distinct']['lines']})")
+    check(out["prefix"]["lines"] == ["Battery // Battery at 10%, Sir."],
+          f"a short title that starts its message is a real title ({out['prefix']['lines']})")
+    check(out["title_only"]["lines"] == ["Disk is almost full"], "a title alone is a line")
+    check(out["message_only"]["lines"] == ["Only a message"],
+          f"so is a message alone, with no stray slashes ({out['message_only']['lines']})")
+
+
 def test_the_panel_retypes_only_on_a_new_line():
     src = (FRONTEND / "src" / "App.jsx").read_text(encoding="utf-8")
     check("if (last && last.id > lastLogId.current) {" in src,
@@ -166,7 +218,7 @@ def test_the_panel_retypes_only_on_a_new_line():
 
 
 if __name__ == "__main__":
-    for _fn in (test_the_log, test_the_panel_retypes_only_on_a_new_line):
+    for _fn in (test_the_log, test_a_line_is_never_said_twice, test_the_panel_retypes_only_on_a_new_line):
         try:
             _fn()
         except Exception:
