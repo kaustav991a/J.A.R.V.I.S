@@ -4361,6 +4361,60 @@ the working tree was clean.
     user_memory_isolation 21, voice_lock 57.
   - **UNPROVED LIVE.** With an error in PowerShell: "I said fix the error", then
     "show me the corrected line", then "yeah ok thanks".
+- **WP-4.8 live run 122215 (2026-12-26, 12:22 to 14:49, 22 turns).** The first
+  run with the three fixes for run 011449 live (HEAD `0c2ed99`). The log is
+  `jarvis-backend/logs/desk-20261226-122215.log`, cited as `N:` by `grep -n`
+  line. Two and a half hours, one start, 0 restarts, 0 tracebacks, a clean
+  shutdown (`N:7295-7312`). What Kaustav saw or heard is marked as his. WP-4.8
+  stays open and `feat/cloud-gateway` is not ready to push: one blocker.
+  - **PROVED PASS LIVE:**
+    - **`2028a33` camera.** 0 lines `HUD feed owner started`, 0 reopen loops,
+      3120 face checks (2457 of them him), gestures up to `N:7271`. The restart
+      after 30 s without a frame was never needed, so it is not exercised.
+  - **PASS, item by item:**
+    - **D `f8f9047`.** 5 of 5 taskbar icons opened (Kaustav), 0 right-clicks
+      nobody asked for.
+    - **F `60ec7c8`.** 13 locks and 13 unlocks by face. 11 voice calls refused
+      without a sound (`N:1839` to `N:6647`). Kaustav heard nothing. He did not
+      see "Voice command refused." on the lock screen.
+    - **E `2f43b8a`.** The palm stop cut him off and Kaustav saw INTERRUPTED
+      (`N:2739`). He saw no " // " in SYSTEM_LOG.
+    - **`0c2ed99`.** "Show me the corrected line" read the screen again and gave
+      `print(10 / 1)` (`N:5201`, `N:5218`). "Yeah ok thanks" got "Very good,
+      Sir." without a model for the answer (`N:3494`).
+    - **`ab4b505`, in part.** A bare "jarvis" did not stop him (`N:2446`). Three
+      real stops counted, `left_db` -0.8, -1.1 and -0.4 (`N:2567`, `N:2652`,
+      `N:3179`). Two stops out of his own voice were ignored, -15.9 and -16.3
+      (`N:637`, `N:3120`). Two long answers ran to their end.
+  - **NOT PROVED:**
+    - "I said" and "I told you to fix the error": the speech recogniser wrote
+      other words every time (`N:3248`, `N:5097`, `N:6483`).
+    - The corrected line of a typed command such as `python -c "1/0"`. The
+      question to the vision model asks for code in an editor or a traceback
+      (`N:3453`).
+  - **PUSH BLOCKER: he cut himself off once (`ab4b505`).** "I notice you've
+    stepped away" ended after 23 characters on a "jarvis stop" with `left_db`
+    -5.3 (`N:6625`, `N:6628`). Kaustav was out of view and says he said nothing.
+    By the JSONL times it came 1.9 s after his first sound. The report of the
+    run said "about 1 s", which was wrong.
+  - **SETTLE BEFORE THE PUSH: the right-click on purpose.** Kaustav saw a menu,
+    the log has no right-click at all. Four long holds ended as "fingers came
+    apart" (`N:5389`, `N:5392`, `N:5409`, `N:5429`).
+  - **Speed against run 011449, median of all turns with a voice:**
+    - first_audio 4542 ms (was 3462), first_sentence 2872 (2012), first_token
+      2722 (1936), tts_net 1654 (1489), classify_intent 860 (787).
+    - The log has 22 Groq rate limits. The worst answer took 80 s, on a slow
+      backup model (`N:6468`).
+  - **AFTER THE PUSH (none of these blocks it):**
+    - False wakes: 13 of the 23 wakes while unlocked led to no request. Some
+      were a cough, some were calls with nothing said after them.
+    - A false stranger alarm: it was Kaustav (`N:4984`), after about 30 face
+      scores under the limit.
+    - The calendar contradicted itself: a film at 4:05 PM, then no appointments
+      (`N:6211`, `N:6255`).
+    - One sentence was spoken twice (`N:619-620`).
+    - The weather key stands in the log in plain text (`N:3050`). Do not share
+      this log. The fix is a commit of its own, below.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
