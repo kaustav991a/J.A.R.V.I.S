@@ -1,26 +1,22 @@
 // GESTURE CONTROL // FIELD MANUAL — slide-in panel (ChatPanel-family styling)
-$cyan: #00ffcc;
-$cyan-dim: rgba(0, 255, 204, 0.1);
-$panel-bg: rgba(6, 10, 14, 0.88);
-$accent-red: #ff3366;
-$gold: #ffd700;
+@use "../styles/tokens" as *;
+$cyan-dim: rgba($cyan, 0.1);
 
 .gesture-guide {
   position: fixed;
   top: 72px;
   right: 18px;
   bottom: 96px;
-  width: 340px;
+  width: 380px;
   z-index: 60;
   display: flex;
   flex-direction: column;
-  background: $panel-bg;
+  background: $surface-raised;
   border: 1px solid rgba(0, 255, 204, 0.25);
   border-radius: 10px;
   box-shadow: 0 0 24px rgba(0, 255, 204, 0.08), inset 0 0 40px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(10px) saturate(1.2);
   overflow: hidden;
-  font-family: "Poppins", sans-serif;
+  font-family: var(--font-body);
 
   &__header {
     display: flex;
@@ -34,9 +30,10 @@ $gold: #ffd700;
     display: flex;
     align-items: center;
     gap: 8px;
-    font-family: "Orbitron", sans-serif;
-    font-size: 0.62rem;
-    letter-spacing: 0.14em;
+    font-family: var(--font-display);
+    font-size: var(--text-xs);
+    letter-spacing: 0.04em;
+    white-space: nowrap;
     color: $cyan;
   }
 
@@ -58,7 +55,7 @@ $gold: #ffd700;
     height: 22px;
     line-height: 1;
     cursor: pointer;
-    font-size: 0.7rem;
+    font-size: var(--text-xs);
     &:hover {
       background: $cyan-dim;
     }
@@ -66,9 +63,9 @@ $gold: #ffd700;
 
   &__status {
     padding: 8px 12px;
-    font-family: "Orbitron", sans-serif;
-    font-size: 0.55rem;
-    letter-spacing: 0.1em;
+    font-family: var(--font-display);
+    font-size: var(--text-micro);
+    letter-spacing: 0.04em;
     color: rgba(0, 255, 204, 0.75);
     border-bottom: 1px solid rgba(0, 255, 204, 0.12);
     background: rgba(0, 255, 204, 0.04);
@@ -78,7 +75,7 @@ $gold: #ffd700;
       background: rgba(0, 255, 204, 0.09);
     }
     &.is-denied {
-      color: $accent-red;
+      color: $crimson;
       background: rgba(255, 51, 102, 0.08);
     }
     &.is-locked {
@@ -121,7 +118,7 @@ $gold: #ffd700;
 
   &__foot {
     margin: 6px 2px 0;
-    font-size: 0.62rem;
+    font-size: var(--text-xs);
     line-height: 1.5;
     color: rgba(180, 220, 214, 0.55);
   }
@@ -163,14 +160,14 @@ $gold: #ffd700;
     display: flex;
     align-items: center;
     gap: 8px;
-    font-family: "Orbitron", sans-serif;
-    font-size: 0.6rem;
+    font-family: var(--font-display);
+    font-size: var(--text-xs);
     letter-spacing: 0.14em;
     color: $cyan;
   }
 
   &__seen {
-    font-size: 0.5rem;
+    font-size: var(--text-micro);
     padding: 1px 5px;
     border-radius: 3px;
     background: $cyan;
@@ -180,14 +177,14 @@ $gold: #ffd700;
 
   &__line {
     margin: 3px 0 0;
-    font-size: 0.68rem;
+    font-size: var(--text-xs);
     line-height: 1.45;
     color: #d8fff7;
   }
 
   &__sub {
     margin: 2px 0 0;
-    font-size: 0.6rem;
+    font-size: var(--text-xs);
     line-height: 1.4;
     color: rgba(180, 220, 214, 0.6);
   }
@@ -201,4 +198,9 @@ $gold: #ffd700;
   50% {
     opacity: 0.45;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gesture-guide__dot,
+  .gesture-card__seen { animation: none; }
 }

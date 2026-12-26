@@ -26,20 +26,23 @@
 
   .scan-line {
     position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 6px;
-    background: #00ffcc;
-    box-shadow: 0 0 20px #00ffcc, 0 0 40px #00ffcc;
+    inset: 0; // full height, so the sweep is a transform
     animation: sweep 1.5s ease-in-out infinite;
+
+    &::before {
+      content: "";
+      display: block;
+      height: 6px;
+      background: #00ffcc;
+      box-shadow: 0 0 20px #00ffcc, 0 0 40px #00ffcc;
+    }
   }
 
   .scan-status-text {
     position: absolute;
     bottom: 20%;
     color: #00ffcc;
-    font-family: "Courier New", Courier, monospace;
+    font-family: var(--font-mono);
     font-size: 24px;
     font-weight: bold;
     letter-spacing: 4px;
@@ -66,10 +69,10 @@
   }
 
   @keyframes sweep {
-    0% { top: 0%; opacity: 0; }
+    0% { transform: translateY(0); opacity: 0; }
     10% { opacity: 1; }
     90% { opacity: 1; }
-    100% { top: 100%; opacity: 0; }
+    100% { transform: translateY(100%); opacity: 0; }
   }
 
   @keyframes pulseGrid {
@@ -87,5 +90,14 @@
     50% { transform: scaleX(1); opacity: 1; transform-origin: left; }
     50.1% { transform-origin: right; }
     100% { transform: scaleX(0); opacity: 0; transform-origin: right; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .screen-scan-overlay {
+    .scan-grid { animation: none; }
+    .scan-status-text { animation: none; }
+    .scan-line,
+    .scan-data-stream { display: none; }   // both are nothing but their movement
   }
 }

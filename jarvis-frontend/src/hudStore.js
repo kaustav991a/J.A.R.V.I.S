@@ -23,6 +23,8 @@ export const INTERRUPTED_MS = 1500;
 export const AFTER_UNLOCK_MS = 10000;
 /** The lock screen says for this long that it refused a voice. He says nothing. */
 export const REFUSED_MS = 5000;
+/** The last caption stays up this long once its speaker has finished. */
+export const CAPTION_HOLD_MS = 2500;
 
 /** Frames that update a ref slice and never enter the reducer snapshot. */
 const HIGH_RATE = new Set(["gesture.cursor", "voice.level", "speech.level"]);
@@ -39,9 +41,13 @@ export function initialState() {
     voice: {
       state: "OFFLINE", prev: null, user: null, reason: "", status: null,
       partial: "", final: "", latency: null,
+      working: false,       // a turn is being worked on
       interrupted: false,   // he was just cut off; the pill says so for INTERRUPTED_MS
     },
     speech: { speaking: false, utteranceId: null, text: "", interrupted: false },
+    // The one line on screen: {who: "jarvis"|"user", text, provisional, ending} or null.
+    // Whoever spoke last has it. `ending` = finished, going in CAPTION_HOLD_MS.
+    caption: null,
     gesture: null,          // last gesture.state payload (+ legacy shape) or null
     intent: null,           // last gesture.intent
     vision: {
@@ -54,7 +60,8 @@ export function initialState() {
     alerts: [],             // bounded, newest last
     tools: [],              // bounded tool activity, newest last
     syslog: [],             // bounded, real sys.* / tool.* lines only
-    agent: { steps: [], confirm: null },
+    // `live` is the step of the turn in progress. `steps` outlives the turn, for the trace.
+    agent: { steps: [], confirm: null, live: null },
     absenceLock: false,     // the backend's lock while he is away (modules/absence_lock.py)
     lockSeq: 0,             // `seq` when it came up
     lockRefused: false,     // it has just refused a voice command
@@ -92,10 +99,34 @@ function alertText(a) {
   return { title, message };
 }
 
+/** Nothing said while the desk is locked is kept for the screen that comes back. */
+function withCaption(state, caption) {
+  const next = state.absenceLock ? null : caption;
+  return state.caption === next ? state : { ...state, caption: next };
+}
+
+const endCaption = (c) => (c && !c.ending ? { ...c, ending: true } : c);
+
+/**
+ * Is a turn being worked on? A voice turn says so with `p.state`, a typed command only
+ * with its legacy `status`. Task and widget statuses use the same event and say nothing
+ * about the turn: null.
+ */
+const WORKING = new Set(["THINKING", "EXECUTING", "processing_llm", "executing", "searching"]);
+const NOT_WORKING = new Set([
+  "online", "offline", "listening", "speaking", "interrupted", "booting", "waking",
+  "security_locked", "security_listening", "security_override",
+]);
+function isWorking(voiceState, status) {
+  if (voiceState) return WORKING.has(voiceState);
+  if (WORKING.has(status)) return true;
+  return NOT_WORKING.has(status) ? false : null;
+}
+
 /** The absence lock comes up or goes down. Going down collects what it covered. */
 function withLock(state, locked) {
   if (state.absenceLock === locked) return state;
-  if (locked) return { ...state, absenceLock: true, lockSeq: state.seq, awayLog: null };
+  if (locked) return { ...state, absenceLock: true, lockSeq: state.seq, awayLog: null, caption: null };
   const lines = state.syslog.filter((l) => l.source === "alert" && l.id > state.lockSeq);
   // the first is why it locked, the last ones are the news
   return { ...state, absenceLock: false, lockRefused: false, awayLog: lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines };
@@ -146,42 +177,75 @@ export function reducer(state, frame, now = Date.now()) {
       return next;
     }
 
-    case "voice.state":
+    case "voice.state": {
+      const status = (p.legacy && p.legacy.status) || frame.status || null;
+      const told = isWorking(p.state, status);
+      const working = told ?? state.voice.working;
+      const moved = working !== state.voice.working;
+      let caption = state.caption;
+      if (caption?.who === "user" && told !== null) {   // speech.* owns the other speaker's
+        caption = told ? endCaption(caption) : null;    // being worked on, or an old subject
+      }
       return {
         ...state,
+        caption,
+        agent: moved && state.agent.live ? { ...state.agent, live: null } : state.agent,
         voice: {
           ...state.voice,
           state: p.state || state.voice.state,
+          working,
           prev: p.prev ?? state.voice.state,
           user: p.user ?? null,
           reason: p.reason || "",
-          status: (p.legacy && p.legacy.status) || frame.status || null,
+          status,
           // a fresh turn starts with a clean partial transcript
           partial: p.state === "LISTENING" ? "" : state.voice.partial,
           interrupted: p.state === "INTERRUPTED" || state.voice.interrupted,
         },
       };
-    case "voice.partial":
-      return { ...state, voice: { ...state.voice, partial: p.text || "" } };
+    }
+    case "voice.partial": {
+      // The recogniser repeats itself every 20 ms of audio: only a change is a change.
+      const text = p.text || "";
+      const provisional = p.provisional === true;   // he paused, and may go on
+      const c = state.caption;
+      const shown = c?.who === "user" && !c.ending && c.text === text && c.provisional === provisional;
+      if (text === state.voice.partial && (shown || !text || state.absenceLock)) return state;
+      const caption = text ? { who: "user", text, provisional, ending: false } : c?.who === "user" ? null : c;
+      return { ...withCaption(state, caption), voice: { ...state.voice, partial: text } };
+    }
     case "voice.final":
-      return { ...state, voice: { ...state.voice, final: p.text || "", partial: "" } };
+      return {
+        ...state,
+        caption: state.caption?.who === "user" ? endCaption(state.caption) : state.caption,
+        voice: { ...state.voice, final: p.text || "", partial: "" },
+      };
     case "voice.latency":
       return { ...state, voice: { ...state.voice, latency: p } };
     case "voice.wake":
       return state;
 
     case "speech.start":
+      // `text` is the whole reply here. The caption waits for the sentence he is saying.
       return {
         ...state,
+        caption: null,
         voice: state.voice.interrupted ? { ...state.voice, interrupted: false } : state.voice,
         speech: { speaking: true, utteranceId: p.utterance_id ?? null, text: p.text || "", interrupted: false },
       };
     case "speech.sentence":
-      return { ...state, speech: { ...state.speech, speaking: true, text: p.text || state.speech.text } };
+      return {
+        ...withCaption(state, p.text ? { who: "jarvis", text: p.text, provisional: false, ending: false } : state.caption),
+        speech: { ...state.speech, speaking: true, text: p.text || state.speech.text },
+      };
     case "speech.end":
-      return { ...state, speech: { ...state.speech, speaking: false } };
+      return {
+        ...state,
+        caption: state.caption?.who === "jarvis" ? endCaption(state.caption) : state.caption,
+        speech: { ...state.speech, speaking: false },
+      };
     case "speech.interrupted":
-      return { ...state, speech: { ...state.speech, speaking: false, interrupted: true } };
+      return { ...state, caption: null, speech: { ...state.speech, speaking: false, interrupted: true } };
 
     case "gesture.state":
       return { ...state, gesture: { ...p, type: "gesture_state", _rxAt: now } };
@@ -255,14 +319,15 @@ export function reducer(state, frame, now = Date.now()) {
     case "agent.step": {
       const prev = state.agent.steps;
       const fresh = prev.length && prev[0].goal !== p.goal ? [] : prev;
-      const steps = cap([...fresh, { ...p, type: "agent_step" }], MAX_AGENT_STEPS);
+      const live = { ...p, type: "agent_step" };
+      const steps = cap([...fresh, live], MAX_AGENT_STEPS);
       const closes = p.event === "answer" || p.event === "cap" || p.event === "provider_failed";
-      return { ...state, agent: { steps, confirm: closes ? null : state.agent.confirm } };
+      return { ...state, agent: { steps, confirm: closes ? null : state.agent.confirm, live } };
     }
     case "agent.parked": {
       const prev = state.agent.steps;
-      const steps = cap([...prev, { ...p, type: "agent_parked", event: "parked", goal: prev[0]?.goal }], MAX_AGENT_STEPS);
-      return { ...state, agent: { steps, confirm: null } };
+      const live = { ...p, type: "agent_parked", event: "parked", goal: prev[0]?.goal };
+      return { ...state, agent: { steps: cap([...prev, live], MAX_AGENT_STEPS), confirm: null, live } };
     }
     case "agent.confirm":
       // the same event reports the resolution, so a resolved prompt clears
@@ -323,7 +388,9 @@ export function reducer(state, frame, now = Date.now()) {
     case "hud.local.absence_lock":
       return p.locked === true && p.refused === true
         ? { ...withLock(state, true), lockRefused: true } : withLock(state, p.locked === true);
-    // dispatchEvent sends these three itself, when their time is up
+    // dispatchEvent sends these four itself, when their time is up
+    case "hud.local.caption_over":
+      return state.caption?.ending ? { ...state, caption: null } : state;
     case "hud.local.refused_over":
       return state.lockRefused ? { ...state, lockRefused: false } : state;
     case "hud.local.interrupted_over":
@@ -336,7 +403,9 @@ export function reducer(state, frame, now = Date.now()) {
         ...state,
         link: { hello: false, schema: null },
         gesture: null,
-        voice: { ...state.voice, state: "OFFLINE", status: "offline", interrupted: false },
+        caption: null,
+        agent: state.agent.live ? { ...state.agent, live: null } : state.agent,
+        voice: { ...state.voice, state: "OFFLINE", status: "offline", working: false, interrupted: false },
         speech: { ...state.speech, speaking: false },
       };
     default:
@@ -391,7 +460,7 @@ export const getCursor = () => cursor;
 export const subscribeLevels = levelsChannel.subscribe;
 export const getLevels = () => levels;
 
-// Three things stay on screen for a while after the frame that brought them. The store
+// Four things stay on screen for a while after the frame that brought them. The store
 // notifies once per animation frame, so a state that is replaced at once is never drawn.
 const holds = {};
 function hold(ev, ms) {
@@ -427,6 +496,7 @@ export function dispatchEvent(frame, now = Date.now()) {
     }
     if (frame.ev === "hud.local.absence_lock" && next.lockRefused) hold("hud.local.refused_over", REFUSED_MS);
     if (next.awayLog && next.awayLog !== before.awayLog) hold("hud.local.away_log_over", AFTER_UNLOCK_MS);
+    if (next.caption?.ending && !before.caption?.ending) hold("hud.local.caption_over", CAPTION_HOLD_MS);
     snapshotChannel.notify();
   }
 }

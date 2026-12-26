@@ -1,6 +1,10 @@
 import React, { useEffect, useRef } from "react";
 import gsap from "gsap";
 
+const prefersReducedMotion = () =>
+  typeof window !== "undefined" && window.matchMedia &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 const HudReticle = React.memo(function HudReticle() {
   const ring1Ref = useRef(null);
   const ring2Ref = useRef(null);
@@ -15,7 +19,7 @@ const HudReticle = React.memo(function HudReticle() {
     // on unmount, so every open/close of a view carrying the reticle left three
     // more immortal tweens animating detached elements. The ticker cost grows
     // for the whole session and the nodes can never be collected.
-    const tweens = [
+    const tweens = prefersReducedMotion() ? [] : [
       gsap.to(ring1Ref.current, {
         rotation: 360,
         duration: 10,

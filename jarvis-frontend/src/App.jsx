@@ -21,6 +21,7 @@ import IdentityPrompt from "./components/IdentityPrompt";
 import FaceScanOverlay from "./components/FaceScanOverlay";
 import FaceAuthOverlay from "./components/FaceAuthOverlay";
 import UplinkOverlay from "./components/UplinkOverlay";
+import LiveCaptions from "./components/LiveCaptions";
 import LockdownOverlay from "./components/LockdownOverlay";
 import AbsenceLock, { LockVeil } from "./components/AbsenceLock";
 import ScreenScanOverlay from "./components/ScreenScanOverlay";
@@ -35,7 +36,7 @@ import MicIndicator from "./components/MicIndicator";
 import TaskHud from "./components/TaskHud";
 import TelemetryGauges from "./components/TelemetryGauges";
 import ToolActivity from "./components/ToolActivity";
-import { API_BASE, WS_BASE, API_HOST } from "./api";
+import { API_BASE, WS_BASE } from "./api";
 import { jarvisBus } from "./bus";
 import { dispatchEvent, getSnapshot, useHudStore } from "./hudStore";
 import "./App.scss";
@@ -234,7 +235,7 @@ function App() {
   /** True when WebSocket cannot reach the API (usually uvicorn not running on :8000). */
   const [backendUnreachable, setBackendUnreachable] = useState(false);
 
-  /** Structured HUD payloads: { ui_action, data } from backend (not chat / system log). */
+  /** Structured HUD payloads: { ui_action, data, title?, chart_type? } from backend (not chat / system log). */
   const [overlayData, setOverlayData] = useState(null);
 
   // --- COMM TRANSCRIPT (chat panel) — default hidden, toggled by command/button ---
@@ -331,6 +332,8 @@ function App() {
       if (data.ui_action) {
         setOverlayData({
           ui_action: data.ui_action,
+          title: data.title,
+          chart_type: data.chart_type,
           data: Array.isArray(data.data) ? data.data : [],
         });
         return;
@@ -859,7 +862,6 @@ function App() {
             onComplete={() => setBootActive(false)}
           />
           <ScreenScanOverlay isActive={isScreenScanning} />
-          <UplinkOverlay isActive={status === "processing_llm" || status === "searching"} />
           <LockdownOverlay isActive={isLockdown} />
           <IntroductionCeremony isActive={isCeremonyActive} onComplete={() => setIsCeremonyActive(false)} />
 
@@ -907,7 +909,7 @@ function App() {
             <div className="hud-core-visual">
               <HudReticle />
               <div style={{ zIndex: 10, position: "relative" }}>
-                <Visualizer status={status} />
+                <Visualizer status={status} paused={absenceLocked || activeTab === 1} />
               </div>
             </div>
             {(hudPhase === "standby" || hudPhase === "modular") && <MinimalHudClock />}
@@ -1168,19 +1170,23 @@ function App() {
           <ToolActivity />     reads useHudStore(s => s.tools)
           <AlertToasts />      reads useHudStore(s => s.alerts)
           Only the alert count is surfaced until those components exist. */}
-      <TelemetryGauges />
+      {/* They step aside while a stage (map, camera, media) has the screen, and stay mounted. */}
+      <div className={`telemetry-slot ${activeTab === 1 ? "telemetry-gauges--hidden" : ""}`}>
+        <TelemetryGauges />
+      </div>
       <ToolActivity />
       <AlertToasts />
+
+      {/* What he is doing, and what is being said: private, so behind the veil. */}
+      <div className="hud-lower-band">
+        <UplinkOverlay status={status} />
+        <LiveCaptions />
+      </div>
       </LockVeil>
 
       {backendUnreachable && (
         <div className="backend-offline-banner" role="status">
-          <strong>API unreachable</strong> ({API_HOST}). Start the backend from{' '}
-          <code className="backend-offline-banner__code">jarvis-backend</code>:{' '}
-          <code className="backend-offline-banner__code">
-            venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
-          </code>
-          <span className="backend-offline-banner__note"> Then reload this page.</span>
+          CORE OFFLINE // ATTEMPTING RECONNECTION
         </div>
       )}
       <LockVeil locked={absenceLocked}>

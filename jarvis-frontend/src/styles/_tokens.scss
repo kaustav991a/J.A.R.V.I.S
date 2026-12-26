@@ -1,0 +1,87 @@
+// HUD design tokens: the one place a colour, size or font stack is decided.
+//
+// Every token exists twice. The SCSS variable is for compile-time work such as
+// rgba($cyan, 0.3); the CSS custom property is for everything else, and needs no
+// import. The properties are emitted by the `css-vars` mixin, not by @use, so a
+// component can @use this file without printing :root into the bundle again.
+// App.scss includes the mixin once, and main.jsx loads App.scss for every view.
+
+// ── State colour temperatures ───────────────────────────────────────────────
+$cyan: #00ffcc;     // idle, speaking, everything that is simply J.A.R.V.I.S.
+$ice: #38d9ff;      // listening
+$amber: #ffb020;    // thinking, executing, warnings
+$crimson: #ff3366;  // lockdown, errors
+$gold: #ffd700;     // ceremony, auth
+
+// ── Surfaces ────────────────────────────────────────────────────────────────
+$canvas: #050505;                        // the pitch-black cinema screen
+$surface: rgba(4, 12, 16, 0.82);         // a panel over the grid
+$surface-raised: rgba(4, 12, 16, 0.92);  // a panel over the orb or over other text
+$surface-inset: rgba($cyan, 0.04);       // a row or cell inside a panel
+$border-subtle: rgba($cyan, 0.16);
+$border-strong: rgba($cyan, 0.36);
+
+// Glass blur. The budget is TWO live surfaces in a window, 12px at most: each one
+// re-filters its backdrop on every frame the orb draws behind it. In use now: the
+// DataOverlay panel (full HUD), and the root of the notch and sidecar windows.
+// Everything else gets its depth from $surface.
+$blur-glass: blur(12px);
+
+// ── Spacing: --space-N is N x 8px ───────────────────────────────────────────
+$space-unit: 8px;
+
+// ── Type ────────────────────────────────────────────────────────────────────
+// Orbitron and Poppins are the only faces that ship (fonts.css). Naming any other
+// web font here means a silent fallback.
+$font-display: "Orbitron", "Segoe UI", system-ui, sans-serif;  // headers, telemetry
+$font-body: "Poppins", "Segoe UI", system-ui, sans-serif;      // prose, chat, captions
+$font-mono: Consolas, "Cascadia Mono", "Courier New", ui-monospace, monospace;
+
+// Floors: text he reads is never below $text-xs, a telemetry label never below
+// $text-micro. The root is 18px above 1024px wide (index.css), 16px below that.
+$text-micro: 0.6875rem;
+$text-xs: 0.75rem;
+$text-sm: 0.875rem;
+$text-md: 1rem;
+$text-lg: 1.25rem;
+$text-xl: 1.5rem;
+$text-2xl: 2rem;
+
+// ── Motion ──────────────────────────────────────────────────────────────────
+$ease-hud: cubic-bezier(0.16, 1, 0.3, 1);  // mirrors HUD_EASE in App.jsx
+
+@mixin css-vars {
+  :root {
+    --jarvis-cyan: #{$cyan};
+    --jarvis-ice: #{$ice};
+    --jarvis-amber: #{$amber};
+    --jarvis-crimson: #{$crimson};
+    --jarvis-gold: #{$gold};
+
+    --canvas: #{$canvas};
+    --surface: #{$surface};
+    --surface-raised: #{$surface-raised};
+    --surface-inset: #{$surface-inset};
+    --border-subtle: #{$border-subtle};
+    --border-strong: #{$border-strong};
+    --blur-glass: #{$blur-glass};
+
+    @for $i from 1 through 8 {
+      --space-#{$i}: #{$i * $space-unit};
+    }
+
+    --font-display: #{$font-display};
+    --font-body: #{$font-body};
+    --font-mono: #{$font-mono};
+
+    --text-micro: #{$text-micro};
+    --text-xs: #{$text-xs};
+    --text-sm: #{$text-sm};
+    --text-md: #{$text-md};
+    --text-lg: #{$text-lg};
+    --text-xl: #{$text-xl};
+    --text-2xl: #{$text-2xl};
+
+    --ease-hud: #{$ease-hud};
+  }
+}

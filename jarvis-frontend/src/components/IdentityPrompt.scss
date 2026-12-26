@@ -11,7 +11,6 @@
   justify-content: center;
   gap: 22px;
   background: $login-scrim;
-  backdrop-filter: blur(2px);
   pointer-events: none; // identification is answered by voice, not a click
   color: $login-cyan;
   animation: ident-fade-in 0.45s $login-ease both;

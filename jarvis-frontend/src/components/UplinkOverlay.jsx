@@ -1,60 +1,65 @@
-import React, { useState, useEffect } from "react";
+import React from "react";
+import { useHudStore } from "../hudStore";
 import "./UplinkOverlay.scss";
 
-export default function UplinkOverlay({ isActive }) {
-  const [logs, setLogs] = useState([]);
+// What he is doing right now, in one line below the core. Every word here comes from
+// the backend: the `status` of the turn, or the last agent.step of it. AgentTrace keeps
+// the history; this shows only the newest step, and nothing once the turn is over.
 
-  useEffect(() => {
-    if (!isActive) {
-      setLogs([]);
-      return;
-    }
+const STATUS_LABEL = {
+  processing_llm: "ANALYZING REQUEST...",
+  executing: "EXECUTING...",
+  searching: "SEARCHING...",
+};
 
-    const possibleLogs = [
-      "ESTABLISHING SECURE CONNECTION...",
-      "BYPASSING LOCAL FIREWALLS...",
-      "ROUTING VIA SATELLITE UPLINK...",
-      "ACCESSING GLOBAL DATABASES...",
-      "CROSS-REFERENCING ENCRYPTED ARCHIVES...",
-      "DECRYPTING PACKET DATA...",
-      "ANALYZING SEMANTIC PATTERNS...",
-      "SYNTHESIZING RESPONSE MATRIX..."
-    ];
+// `detail` is only for events whose ready-made `message` says nothing: the narrator
+// (agent_runner.make_narrator) sends the bare event name for the last two.
+// `over` = nothing is running any more, so the pulse stops.
+const STEPS = {
+  model_turn: { label: "THINKING", tone: "work", detail: (d) => (d.step ? `step ${d.step}` : "") },
+  tool_start: { label: "TOOL", tone: "work" },
+  tool_ok: { label: "RESULT", tone: "ok" },
+  tool_error: { label: "TOOL FAILED", tone: "bad" },
+  answer: { label: "ANSWER READY", tone: "ok", detail: () => "", over: true },
+  denied: { label: "REFUSED", tone: "bad" },
+  repair: { label: "CORRECTING", tone: "work" },
+  compacted: { label: "TRIMMING CONTEXT", tone: "work" },
+  cap: { label: "STOPPED", tone: "bad", over: true },
+  provider_failed: { label: "MODEL UNREACHABLE", tone: "bad", over: true },
+  parked: { label: "WAITING ON YOUR PHONE", tone: "ask", over: true },
+  tool_search: { label: "FINDING A TOOL", tone: "work", detail: (d) => d.query || "" },
+  skill_loaded: { label: "SKILL LOADED", tone: "ok", detail: (d) => d.name || "" },
+};
 
-    let i = 0;
-    const interval = setInterval(() => {
-      if (i < possibleLogs.length) {
-        const ts = new Date().toISOString().substring(11, 23);
-        setLogs((prev) => [...prev, { text: possibleLogs[i], ts }]);
-        i++;
-      } else {
-        clearInterval(interval);
-      }
-    }, 600);
+function describe(step) {
+  const event = String(step.event || "");
+  const helper = event.startsWith("sub:");   // a sub-agent, inside one step of the run
+  const kind = helper ? event.slice(4) : event;
+  const style = STEPS[kind];
+  if (!style) return { label: "WORKING", tone: "work", detail: step.message || "" };
+  if (!style.detail) return { ...style, detail: step.message || "" };
+  const detail = String(style.detail(step.detail || {}));
+  if (!helper) return { ...style, detail };
+  // a helper's answer is a result for him, not the answer
+  if (kind === "answer") return { label: "HELPER DONE", tone: "ok", detail: "" };
+  return { ...style, detail: `Helper: ${detail}` };
+}
 
-    return () => clearInterval(interval);
-  }, [isActive]);
+export default function UplinkOverlay({ status }) {
+  const step = useHudStore((s) => s.agent.live);
+  const asking = useHudStore((s) => s.agent.confirm !== null);
 
-  if (!isActive) return null;
+  if (!STATUS_LABEL[status]) return null;
+
+  let line = { label: STATUS_LABEL[status], tone: "work", detail: "" };
+  if (asking) line = { label: "AWAITING YOUR APPROVAL", tone: "ask", detail: "", over: true };
+  else if (step) line = describe(step);
 
   return (
-    <div className="uplink-overlay">
-      <div className="uplink-globe">
-        <div className="globe-wireframe"></div>
-        <div className="globe-equator"></div>
-        <div className="radar-sweep"></div>
-      </div>
-      <div className="uplink-terminal">
-        <div className="terminal-header">GLOBAL UPLINK ACTIVE</div>
-        <div className="terminal-logs">
-          {logs.map((log, index) => (
-            <div key={index} className="log-line">
-              <span className="timestamp">[{log.ts}]</span> {log.text}
-            </div>
-          ))}
-          <div className="log-line blinking-cursor">_</div>
-        </div>
-      </div>
+    <div className={`uplink-ribbon is-${line.tone}`} role="status">
+      <span className="uplink-ribbon__label">{line.label}</span>
+      {line.detail && <span className="uplink-ribbon__detail">{line.detail}</span>}
+      {!line.over && <i className="uplink-ribbon__pulse" aria-hidden />}
     </div>
   );
 }

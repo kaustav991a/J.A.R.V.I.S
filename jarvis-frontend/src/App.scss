@@ -1,27 +1,23 @@
 /* ==========================================================================
-   1. VARIABLES & THEME
+   1. DESIGN TOKENS
    ========================================================================== */
-$cyan: #00ffcc;
-$cyan-dim: rgba(0, 255, 204, 0.1);
-/* Phase 8.3: pitch-black cinema canvas */
-$bg-dark: #050505;
-$panel-bg: rgba(6, 10, 14, 0.82);
-$accent-red: #ff3366;
+@use "./styles/tokens" as *;
+@include css-vars;
 
 /* ==========================================================================
    2. BASE STYLES & BACKGROUND
    ========================================================================== */
 body {
   margin: 0;
-  background-color: $bg-dark;
+  background-color: $canvas;
   color: $cyan;
-  font-family: "Orbitron", sans-serif;
+  font-family: $font-display;
   overflow: hidden;
 }
 
 #root {
   min-height: 100vh;
-  background: $bg-dark;
+  background: $canvas;
 }
 
 .dashboard-container {
@@ -51,7 +47,7 @@ body {
     linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
     linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
   background-size: 56px 56px;
-  transition: opacity 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity 0.6s $ease-hud;
 }
 
 .dashboard-container__main {
@@ -93,9 +89,7 @@ body {
 
   &.widget-glass-modular {
     background-image: none !important;
-    background: rgba(8, 12, 18, 0.42) !important;
-    backdrop-filter: blur(22px) saturate(145%);
-    -webkit-backdrop-filter: blur(22px) saturate(145%);
+    background: $surface-raised !important;
     border: 1px solid rgba(64, 200, 255, 0.35) !important;
     box-shadow:
       0 0 0 1px rgba(0, 255, 204, 0.08),
@@ -108,7 +102,7 @@ body {
 
   &.widget-modular-spawn {
     .widget-content {
-      animation: contentFadeIn 0.4s cubic-bezier(0.16, 1, 0.3, 1) 0.06s both;
+      animation: contentFadeIn 0.4s $ease-hud 0.06s both;
     }
   }
 
@@ -211,7 +205,7 @@ body {
     transform: translateX(-50%);
     background: $cyan;
     color: black;
-    font-size: 0.6rem;
+    font-size: $text-micro;
     font-weight: bold;
     padding: 3px 10px;
     border-radius: 4px;
@@ -233,7 +227,7 @@ body {
    3.5 HOLOGRAPHIC APP WIDGETS (Calc, Notepad, Browser)
    ========================================================================== */
 .holographic-ui {
-  font-family: "Orbitron", sans-serif;
+  font-family: $font-display;
   color: #fff;
   display: flex;
   flex-direction: column;
@@ -252,7 +246,7 @@ body {
     font-size: 0.8rem;
     color: rgba(0, 255, 204, 0.6);
     min-height: 1rem;
-    font-family: monospace;
+    font-family: $font-mono;
     letter-spacing: 1px;
   }
   .calc-display {
@@ -275,7 +269,7 @@ body {
       cursor: pointer;
       color: rgba(255, 255, 255, 0.9);
       transition: all 0.2s;
-      font-family: "Orbitron", sans-serif;
+      font-family: $font-display;
       &:hover {
         background: rgba(0, 255, 204, 0.2);
         box-shadow: 0 0 10px rgba(0, 255, 204, 0.3);
@@ -308,7 +302,7 @@ body {
     color: #00ffcc;
     outline: none;
     padding: 15px;
-    font-family: monospace;
+    font-family: $font-mono;
     line-height: 1.5;
     box-sizing: border-box;
     &::placeholder {
@@ -349,7 +343,7 @@ body {
     background: transparent;
     border: none;
     color: #fff;
-    font-family: monospace;
+    font-family: $font-mono;
     font-size: 0.8rem;
     outline: none;
     &::placeholder {
@@ -392,7 +386,7 @@ body {
     text-align: center;
     background: #000;
     color: #ffb020;
-    font-family: monospace;
+    font-family: $font-mono;
 
     &__title {
       font-size: 0.95rem;
@@ -404,12 +398,12 @@ body {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-size: 0.72rem;
+      font-size: $text-xs;
       color: rgba(255, 255, 255, 0.55);
     }
     &__note {
       margin: 0;
-      font-size: 0.72rem;
+      font-size: $text-xs;
       color: rgba(255, 255, 255, 0.45);
     }
     &__btn {
@@ -422,7 +416,7 @@ body {
       border: 1px solid rgba(255, 176, 32, 0.5);
       border-radius: 8px;
       color: #ffcf7a;
-      font-family: monospace;
+      font-family: $font-mono;
       font-size: 0.75rem;
       letter-spacing: 0.12em;
       cursor: pointer;
@@ -449,7 +443,7 @@ body {
   }
   .coords {
     margin-top: 15px;
-    font-size: 0.7rem;
+    font-size: $text-xs;
     color: rgba($cyan, 0.6);
     background: rgba($cyan, 0.05);
     padding: 5px;
@@ -462,7 +456,7 @@ body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 15px;
-  font-size: 0.7rem;
+  font-size: $text-xs;
   .status-item {
     display: flex;
     align-items: center;
@@ -476,14 +470,14 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  font-family: 'Orbitron', monospace;
+  font-family: $font-display;
 }
 
 .telemetry-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 0.7rem;
+  font-size: $text-xs;
 }
 
 .telemetry-label {
@@ -493,7 +487,7 @@ body {
   min-width: 65px;
   color: rgba(255, 255, 255, 0.7);
   letter-spacing: 1px;
-  font-size: 0.65rem;
+  font-size: $text-micro;
 }
 
 .telemetry-bar-track {
@@ -516,15 +510,15 @@ body {
   min-width: 55px;
   text-align: right;
   color: rgba(255, 255, 255, 0.9);
-  font-size: 0.65rem;
+  font-size: $text-micro;
   letter-spacing: 0.5px;
-  font-family: monospace;
+  font-family: $font-mono;
 }
 
 .telemetry-status {
   margin-left: auto;
   font-weight: bold;
-  font-size: 0.7rem;
+  font-size: $text-xs;
   letter-spacing: 2px;
   text-shadow: 0 0 8px currentColor;
 }
@@ -541,7 +535,7 @@ body {
 }
 
 .email-widget {
-  font-family: 'Orbitron', monospace;
+  font-family: $font-display;
   
   .email-header {
     display: flex;
@@ -556,7 +550,7 @@ body {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 0.65rem;
+    font-size: $text-micro;
     letter-spacing: 1.5px;
     color: rgba(255, 255, 255, 0.8);
     
@@ -597,7 +591,7 @@ body {
   }
   
   .email-empty {
-    font-size: 0.7rem;
+    font-size: $text-xs;
     color: rgba(255, 255, 255, 0.3);
     text-align: center;
     padding: 10px 0;
@@ -614,14 +608,15 @@ body {
     }
     
     .email-sender {
-      font-size: 0.65rem;
+      font-size: $text-xs;
       color: $cyan;
       letter-spacing: 0.5px;
       margin-bottom: 2px;
     }
     
     .email-subject {
-      font-size: 0.6rem;
+      font-family: $font-body;
+      font-size: $text-xs;
       color: rgba(255, 255, 255, 0.5);
       white-space: nowrap;
       overflow: hidden;
@@ -643,7 +638,7 @@ body {
 }
 
 .calendar-widget {
-  font-family: 'Orbitron', monospace;
+  font-family: $font-display;
   
   .calendar-header {
     display: flex;
@@ -658,7 +653,7 @@ body {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 0.7rem;
+    font-size: $text-xs;
     color: rgba(255, 255, 255, 0.8);
     letter-spacing: 1px;
   }
@@ -695,7 +690,7 @@ body {
     align-items: center;
     justify-content: center;
     gap: 8px;
-    font-size: 0.7rem;
+    font-size: $text-xs;
     color: rgba(255, 255, 255, 0.3);
     padding: 12px 0;
   }
@@ -717,14 +712,15 @@ body {
     }
     
     .event-time {
-      font-size: 0.6rem;
+      font-size: $text-micro;
       color: $cyan;
       min-width: 60px;
       letter-spacing: 0.5px;
     }
     
     .event-summary {
-      font-size: 0.65rem;
+      font-family: $font-body;
+      font-size: $text-xs;
       color: rgba(255, 255, 255, 0.7);
       white-space: nowrap;
       overflow: hidden;
@@ -745,7 +741,7 @@ body {
 }
 
 .health-widget {
-  font-family: 'Orbitron', monospace;
+  font-family: $font-display;
 
   .health-header {
     display: flex;
@@ -760,7 +756,7 @@ body {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 0.7rem;
+    font-size: $text-xs;
     color: rgba(255, 255, 255, 0.8);
     letter-spacing: 1px;
   }
@@ -788,7 +784,7 @@ body {
 
   .health-stats {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
     margin-bottom: 15px;
   }
@@ -799,9 +795,10 @@ body {
     border-radius: 4px;
     padding: 10px;
     display: flex;
-    align-items: center;
-    gap: 12px;
-    
+    flex-direction: column; /* beside the icon, a five-digit step count is cut off */
+    align-items: flex-start;
+    gap: 6px;
+
     .stat-icon {
       display: flex;
       align-items: center;
@@ -828,14 +825,14 @@ body {
         text-shadow: 0 0 5px rgba(255, 255, 255, 0.3);
         
         .stat-unit {
-          font-size: 0.55rem;
+          font-size: $text-micro;
           color: rgba(255, 255, 255, 0.5);
           margin-left: 2px;
         }
       }
 
       .stat-label {
-        font-size: 0.5rem;
+        font-size: $text-micro;
         color: $cyan;
         letter-spacing: 1px;
         margin-top: 2px;
@@ -847,7 +844,7 @@ body {
     margin-top: 5px;
 
     .progress-label {
-      font-size: 0.55rem;
+      font-size: $text-micro;
       color: rgba(255, 255, 255, 0.6);
       letter-spacing: 1px;
       margin-bottom: 5px;
@@ -877,7 +874,7 @@ body {
   li {
     display: flex;
     justify-content: space-between;
-    font-size: 0.7rem;
+    font-size: $text-xs;
     color: rgba(255, 255, 255, 0.6);
     margin-bottom: 12px;
     letter-spacing: 1px;
@@ -906,7 +903,7 @@ body {
       text-shadow: 0 0 10px $cyan;
     }
     p {
-      font-size: 0.7rem;
+      font-size: $text-xs;
       margin: 0 0 20px 0;
       color: rgba(255, 255, 255, 0.6);
     }
@@ -929,7 +926,7 @@ body {
     border-top: 1px solid rgba($cyan, 0.2);
     padding-top: 15px;
     span {
-      font-size: 0.6rem;
+      font-size: $text-micro;
       color: rgba($cyan, 0.6);
       letter-spacing: 1px;
     }
@@ -966,9 +963,21 @@ body {
     justify-content: center;
     align-items: center;
     flex-shrink: 0;
+
+    /* The lit state of the ring. Standby fades it in and out. */
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -1px; /* over the border */
+      border-radius: 50%;
+      border: 1px dashed rgba($cyan, 0.28);
+      box-shadow: 0 0 36px rgba($cyan, 0.12), inset 0 0 28px rgba($cyan, 0.1);
+      opacity: 0;
+      pointer-events: none;
+    }
   }
 
-  &.hud-core-pulse-standby .hud-core-visual {
+  &.hud-core-pulse-standby .hud-core-visual::after {
     animation: hudStandbyCorePulse 3.2s ease-in-out infinite;
   }
 }
@@ -976,12 +985,10 @@ body {
 @keyframes hudStandbyCorePulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba($cyan, 0), inset 0 0 24px rgba($cyan, 0.06);
-    border-color: rgba($cyan, 0.12);
+    opacity: 0;
   }
   50% {
-    box-shadow: 0 0 36px rgba($cyan, 0.12), inset 0 0 28px rgba($cyan, 0.1);
-    border-color: rgba($cyan, 0.28);
+    opacity: 1;
   }
 }
 
@@ -990,8 +997,8 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  font-family: "Orbitron", "Segoe UI", system-ui, sans-serif;
-  font-size: 0.68rem;
+  font-family: $font-display;
+  font-size: $text-xs;
   font-weight: 500;
   letter-spacing: 0.38em;
   color: rgba($cyan, 0.78);
@@ -1004,20 +1011,16 @@ body {
   }
 
   .hud-minimal-clock__date {
-    font-size: 0.52rem;
+    font-size: $text-micro;
     letter-spacing: 0.22em;
     color: rgba(255, 255, 255, 0.38);
   }
 
   &.hud-minimal-clock--immersive {
     margin-top: 8px;
-    font-size: 0.55rem;
+    font-size: $text-micro;
     letter-spacing: 0.2em;
     opacity: 0.9;
-
-    .hud-minimal-clock__date {
-      font-size: 0.48rem;
-    }
   }
 }
 
@@ -1067,7 +1070,7 @@ body {
   padding: 10px 15px;
 
   .log-header {
-    font-size: 0.65rem;
+    font-size: $text-micro;
     color: rgba($cyan, 0.8);
     letter-spacing: 2px;
     border-bottom: 1px solid rgba($cyan, 0.2);
@@ -1080,8 +1083,9 @@ body {
     .pulse-dot {
       width: 6px;
       height: 6px;
-      background: $accent-red;
+      background: $crimson;
       border-radius: 50%;
+      box-shadow: 0 0 5px $crimson;
       animation: pulse 2s infinite;
     }
 
@@ -1102,7 +1106,7 @@ body {
     align-items: center;
     gap: 10px;
     .speaker-tag {
-      color: $accent-red;
+      color: $crimson;
       font-size: 0.8rem;
     }
     .cursor-block {
@@ -1155,18 +1159,16 @@ body {
   left: 50%;
   transform: translateX(-50%);
   width: 500px;
-  background: rgba(4, 18, 28, 0.7);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: $surface;
   border: 1px solid rgba($cyan, 0.4);
-  border-top: 4px solid $accent-red;
+  border-top: 4px solid $crimson;
   border-radius: 4px 4px 15px 15px;
   padding: 20px;
   box-shadow:
     0 10px 30px rgba(0, 0, 0, 0.6),
     inset 0 0 20px rgba($cyan, 0.1);
   z-index: 50;
-  transition: all 0.6s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: all 0.6s $ease-hud;
 
   &.panel-closed {
     opacity: 0;
@@ -1181,10 +1183,10 @@ body {
 
   .panel-header {
     font-size: 0.75rem;
-    color: $accent-red;
+    color: $crimson;
     letter-spacing: 3px;
     margin-bottom: 15px;
-    border-bottom: 1px dashed rgba($accent-red, 0.4);
+    border-bottom: 1px dashed rgba($crimson, 0.4);
     padding-bottom: 8px;
     text-align: center;
   }
@@ -1232,9 +1234,7 @@ body {
   max-height: calc(100vh - 180px);
   display: flex;
   flex-direction: column;
-  background: rgba(4, 18, 28, 0.55);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  background: $surface;
   border: 1px solid rgba($cyan, 0.35);
   border-radius: 16px;
   box-shadow:
@@ -1253,10 +1253,10 @@ body {
 .immersive-main-canvas__header {
   flex-shrink: 0;
   font-size: 0.75rem;
-  color: $accent-red;
+  color: $crimson;
   letter-spacing: 3px;
   padding: 16px 22px 12px;
-  border-bottom: 1px dashed rgba($accent-red, 0.35);
+  border-bottom: 1px dashed rgba($crimson, 0.35);
   text-align: center;
   text-transform: uppercase;
 }
@@ -1288,6 +1288,7 @@ body {
   }
 
   .search-text {
+    font-family: $font-body;
     font-size: 0.88rem;
     line-height: 1.65;
     color: rgba(255, 255, 255, 0.92);
@@ -1337,7 +1338,7 @@ body {
   display: flex;
   width: 100%;
   height: 100%;
-  transition: transform 0.55s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 0.55s $ease-hud;
   will-change: transform;
 }
 
@@ -1370,8 +1371,8 @@ body {
   font-size: 0.8rem;
   letter-spacing: 0.28em;
   text-transform: uppercase;
-  color: $accent-red;
-  text-shadow: 0 0 10px rgba($accent-red, 0.4);
+  color: $crimson;
+  text-shadow: 0 0 10px rgba($crimson, 0.4);
 
   &.activity-stage__title--cyan {
     color: $cyan;
@@ -1383,8 +1384,8 @@ body {
   background: rgba(4, 18, 28, 0.6);
   border: 1px solid rgba($cyan, 0.35);
   color: rgba(255, 255, 255, 0.85);
-  font-family: "Orbitron", sans-serif;
-  font-size: 0.65rem;
+  font-family: $font-display;
+  font-size: $text-xs;
   letter-spacing: 0.18em;
   padding: 6px 14px;
   border-radius: 6px;
@@ -1407,9 +1408,7 @@ body {
   justify-content: center;
   border: 1px solid rgba($cyan, 0.22);
   border-radius: 16px;
-  background: rgba(4, 18, 28, 0.4);
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  background: $surface;
   box-shadow: 0 24px 80px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   overflow: hidden;
   padding: 18px;
@@ -1452,10 +1451,8 @@ body {
   gap: 14px;
   padding: 8px 16px;
   border-radius: 999px;
-  background: rgba(4, 18, 28, 0.55);
+  background: $surface;
   border: 1px solid rgba($cyan, 0.25);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   z-index: 60;
 }
 
@@ -1516,10 +1513,10 @@ body {
 }
 
 .widget-awake.widget-modular-spawn {
-  animation: widgetModularSpawn 0.45s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: widgetModularSpawn 0.45s $ease-hud both;
   .widget-content {
     opacity: 1;
-    animation: contentFadeIn 0.4s cubic-bezier(0.16, 1, 0.3, 1) 0.06s both;
+    animation: contentFadeIn 0.4s $ease-hud 0.06s both;
   }
 }
 
@@ -1531,7 +1528,7 @@ body {
 
 .slide-up {
   opacity: 0;
-  animation: terminalSlideUp 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: terminalSlideUp 0.8s $ease-hud forwards;
 }
 
 /* Keyframes */
@@ -1556,13 +1553,17 @@ body {
 }
 
 @keyframes widgetModularSpawn {
+  /* `translate` and `scale`, not `transform`: react-draggable keeps the widget's
+     position in an inline transform, and an animated one would replace it. */
   0% {
     opacity: 0;
-    filter: blur(12px);
+    translate: 0 12px;
+    scale: 0.98;
   }
   100% {
     opacity: 1;
-    filter: blur(0);
+    translate: none;
+    scale: none;
   }
 }
 
@@ -1592,7 +1593,6 @@ body {
   }
   50% {
     opacity: 1;
-    box-shadow: 0 0 5px $accent-red;
   }
 }
 
@@ -1629,11 +1629,10 @@ body {
   opacity: 0.8;
 }
 
-/* Vignette / Glowing Border */
+/* Vignette / Glowing Border: painted once, only its opacity moves. */
 @keyframes vignettePulse {
-  0% { opacity: 0.5; }
+  0%, 100% { opacity: 0.6; }
   50% { opacity: 1; }
-  100% { opacity: 0.5; }
 }
 
 .dashboard-container::after {
@@ -1642,45 +1641,56 @@ body {
   top: 0; left: 0; right: 0; bottom: 0;
   pointer-events: none;
   z-index: 1;
-  box-shadow: inset 0 0 160px rgba(0, 255, 204, 0.25);
+  background: radial-gradient(ellipse farthest-corner at center, transparent 58%, rgba($cyan, 0.035) 72%, rgba($cyan, 0.13) 100%);
+  opacity: 0.8; /* what reduced motion is left with */
   animation: vignettePulse 8s ease-in-out infinite;
 }
 
 /* Backend not running — explains ERR_CONNECTION_REFUSED */
 .backend-offline-banner {
   position: fixed;
-  bottom: 88px;
-  left: 20px;
-  right: 20px;
-  max-width: min(920px, 95vw);
+  bottom: 96px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 1001;
-  padding: 12px 16px;
-  font-family: "Orbitron", system-ui, sans-serif;
-  font-size: 0.72rem;
-  line-height: 1.5;
-  color: #fca5a5;
-  background: rgba(30, 10, 10, 0.92);
-  border: 1px solid rgba(252, 165, 165, 0.5);
+  max-width: calc(100vw - 32px);
+  padding: 10px 20px;
+  font: 600 #{$text-xs}/1.5 #{$font-display};
+  letter-spacing: 0.14em;
+  text-align: center;
+  color: color-mix(in srgb, $crimson 60%, #fff);
+  background: $surface-raised;
+  border: 1px solid rgba($crimson, 0.5);
   border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
 
-  strong {
-    color: #fecaca;
+/* The ribbon and the captions: centred between the clock and the tab dots, clear of
+   the panels in both corners. */
+.hud-lower-band {
+  position: fixed;
+  bottom: 96px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 56; /* above the gauges (52), below the agent trace (58) */
+  width: clamp(320px, 100vw - 900px, 860px);
+  display: grid;
+  grid-template-rows: auto auto;
+  place-items: start center; /* a one-line caption is as tall as one line */
+  gap: 8px;
+  pointer-events: none;
+
+  .live-captions { grid-row: 2; }
+  .uplink-ribbon { grid-row: 1; }
+
+  /* Room for two lines, so the ribbon does not jump when a caption comes. */
+  @media (min-height: 900px) {
+    grid-template-rows: auto 5rem;
   }
 
-  .backend-offline-banner__code {
-    display: inline;
-    font-family: ui-monospace, Consolas, monospace;
-    font-size: 0.65rem;
-    color: #fde68a;
-    word-break: break-all;
-  }
-
-  .backend-offline-banner__note {
-    display: block;
-    margin-top: 6px;
-    color: rgba(252, 211, 211, 0.85);
-    font-size: 0.68rem;
+  /* A low window has room for one of them: what is being said. */
+  @media (max-height: 859px) {
+    &:has(.live-captions) .uplink-ribbon { display: none; }
   }
 }
 
@@ -1697,17 +1707,15 @@ body {
   gap: 10px 12px;
   max-width: min(640px, calc(100vw - 40px));
   padding: 12px 16px;
-  background: rgba(6, 8, 12, 0.72);
+  background: $surface-raised; /* it opens over the telemetry gauges */
   border: 1px solid rgba(80, 200, 255, 0.28);
   border-radius: 6px;
   box-shadow:
     0 0 0 1px rgba(0, 255, 204, 0.06),
     0 12px 40px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
 
   .hud-command-terminal__prompt {
-    font-family: ui-monospace, "Cascadia Mono", monospace;
+    font-family: $font-mono;
     color: rgba($cyan, 0.55);
     font-size: 0.9rem;
     user-select: none;
@@ -1720,7 +1728,7 @@ body {
     border: none;
     border-bottom: 1px solid rgba($cyan, 0.22);
     color: rgba(220, 255, 250, 0.95);
-    font-family: ui-monospace, "Cascadia Mono", monospace;
+    font-family: $font-mono;
     font-size: 0.78rem;
     letter-spacing: 0.06em;
     outline: none;
@@ -1734,7 +1742,7 @@ body {
       color: rgba($cyan, 0.28);
       font-style: normal;
       text-transform: uppercase;
-      font-size: 0.65rem;
+      font-size: $text-micro;
       letter-spacing: 0.14em;
     }
   }
@@ -1744,9 +1752,9 @@ body {
     border: 1px solid rgba($cyan, 0.45);
     color: $cyan;
     cursor: pointer;
-    font-family: "Orbitron", sans-serif;
+    font-family: $font-display;
     padding: 7px 16px;
-    font-size: 0.65rem;
+    font-size: $text-xs;
     letter-spacing: 0.2em;
     text-transform: uppercase;
     border-radius: 4px;
@@ -1783,8 +1791,8 @@ body {
     border: 1px solid rgba(100, 200, 255, 0.25);
     color: rgba(180, 240, 255, 0.7);
     cursor: pointer;
-    font-family: "Orbitron", sans-serif;
-    font-size: 0.58rem;
+    font-family: $font-display;
+    font-size: $text-micro;
     letter-spacing: 0.18em;
     padding: 5px 12px;
     border-radius: 4px;
@@ -1805,10 +1813,6 @@ body {
 /* ==========================================================================
    9. INTRODUCTION CEREMONY OVERLAY
    ========================================================================== */
-$gold: #ffd700;
-$gold-dim: rgba(255, 215, 0, 0.15);
-$gold-glow: rgba(255, 215, 0, 0.6);
-
 .ceremony-overlay {
   position: fixed;
   inset: 0;
@@ -1842,7 +1846,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
   background: radial-gradient(circle, $gold 0%, rgba(0, 255, 204, 0.8) 60%, transparent 100%);
   opacity: 0;
   animation: particleFloat linear infinite;
-  box-shadow: 0 0 6px $gold-glow, 0 0 12px rgba(0, 255, 204, 0.3);
+  box-shadow: 0 0 6px rgba($gold, 0.6), 0 0 12px rgba(0, 255, 204, 0.3);
 }
 
 @keyframes particleFloat {
@@ -1884,7 +1888,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
   width: 100px;
   height: 100px;
   border-color: $gold;
-  box-shadow: 0 0 30px $gold-glow, inset 0 0 30px $gold-glow;
+  box-shadow: 0 0 30px rgba($gold, 0.6), inset 0 0 30px rgba($gold, 0.6);
   animation: reactorPulse1 2s ease-out forwards;
 }
 
@@ -1911,7 +1915,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
   height: 20px;
   border-radius: 50%;
   background: $gold;
-  box-shadow: 0 0 40px $gold, 0 0 80px $gold-glow, 0 0 120px rgba(0, 255, 204, 0.3);
+  box-shadow: 0 0 40px $gold, 0 0 80px rgba($gold, 0.6), 0 0 120px rgba(0, 255, 204, 0.3);
   animation: coreGlow 2s ease-in-out infinite alternate;
 }
 
@@ -1937,15 +1941,15 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 }
 
 @keyframes coreGlow {
-  0% { box-shadow: 0 0 30px $gold, 0 0 60px $gold-glow; }
-  100% { box-shadow: 0 0 50px $gold, 0 0 100px $gold-glow, 0 0 150px rgba(0, 255, 204, 0.2); }
+  0% { opacity: 0.7; transform: scale(0.9); }
+  100% { opacity: 1; transform: scale(1.1); }
 }
 
 /* --- Protocol Text --- */
 .ceremony-protocol-text {
   position: relative;
   z-index: 2;
-  font-family: "Orbitron", sans-serif;
+  font-family: $font-display;
   font-size: 0.75rem;
   letter-spacing: 6px;
   color: rgba(0, 255, 204, 0.9);
@@ -1957,38 +1961,38 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 
   .protocol-diamond {
     color: $gold;
-    font-size: 0.6rem;
-    text-shadow: 0 0 8px $gold-glow;
+    font-size: $text-micro;
+    text-shadow: 0 0 8px rgba($gold, 0.6);
   }
 }
 
 @keyframes protocolReveal {
-  0% { opacity: 0; transform: translateY(10px); letter-spacing: 12px; }
-  100% { opacity: 1; transform: translateY(0); letter-spacing: 6px; }
+  0% { opacity: 0; transform: translateY(10px); }
+  100% { opacity: 1; transform: translateY(0); }
 }
 
 /* --- Divider --- */
 .ceremony-divider {
   position: relative;
   z-index: 2;
-  width: 0;
+  width: min(600px, 70vw);
   height: 1px;
   background: linear-gradient(90deg, transparent, $gold, $cyan, $gold, transparent);
   margin-bottom: 40px;
-  animation: dividerExpand 0.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  box-shadow: 0 0 15px $gold-glow;
+  animation: dividerExpand 0.8s $ease-hud forwards;
+  box-shadow: 0 0 15px rgba($gold, 0.6);
 }
 
 @keyframes dividerExpand {
-  0% { width: 0; }
-  100% { width: min(600px, 70vw); }
+  0% { transform: scaleX(0); }
+  100% { transform: scaleX(1); }
 }
 
 /* --- WELCOME Text --- */
 .ceremony-welcome {
   position: relative;
   z-index: 2;
-  font-family: "Orbitron", sans-serif;
+  font-family: $font-display;
   font-size: clamp(2.5rem, 6vw, 4.5rem);
   font-weight: 700;
   color: #fff;
@@ -1999,35 +2003,30 @@ $gold-glow: rgba(255, 215, 0, 0.6);
     0 0 80px rgba(0, 255, 204, 0.2);
   margin-bottom: 15px;
   min-height: 1.2em;
-  animation: textGlowPulse 3s ease-in-out infinite alternate;
+  animation: ceremonyTextPulse 3s ease-in-out infinite alternate;
 }
 
 /* --- Name Text --- */
 .ceremony-name {
   position: relative;
   z-index: 2;
-  font-family: "Orbitron", sans-serif;
+  font-family: $font-display;
   font-size: clamp(1.5rem, 3.5vw, 2.5rem);
   font-weight: 700;
   color: $gold;
   letter-spacing: 8px;
   text-shadow: 
-    0 0 20px $gold-glow,
+    0 0 20px rgba($gold, 0.6),
     0 0 40px rgba(255, 215, 0, 0.3),
     0 0 80px rgba(255, 215, 0, 0.15);
   margin-bottom: 40px;
   min-height: 1.2em;
-  animation: textGoldPulse 4s ease-in-out infinite alternate;
+  animation: ceremonyTextPulse 4s ease-in-out infinite alternate;
 }
 
-@keyframes textGlowPulse {
-  0% { text-shadow: 0 0 20px rgba(0, 255, 204, 0.8), 0 0 40px rgba(0, 255, 204, 0.4); }
-  100% { text-shadow: 0 0 30px rgba(0, 255, 204, 1), 0 0 60px rgba(0, 255, 204, 0.6), 0 0 100px rgba(0, 255, 204, 0.3); }
-}
-
-@keyframes textGoldPulse {
-  0% { text-shadow: 0 0 20px $gold-glow, 0 0 40px rgba(255, 215, 0, 0.3); }
-  100% { text-shadow: 0 0 30px $gold, 0 0 60px $gold-glow, 0 0 100px rgba(255, 215, 0, 0.2); }
+@keyframes ceremonyTextPulse {
+  0% { opacity: 0.82; }
+  100% { opacity: 1; }
 }
 
 /* --- Typewriter Cursor --- */
@@ -2064,7 +2063,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
   
   .archived-text {
     color: #00ffcc;
-    font-family: monospace;
+    font-family: $font-mono;
     font-size: 1.2rem;
     font-weight: bold;
     z-index: 2;
@@ -2078,7 +2077,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
     span {
       position: absolute;
       color: #00ffcc;
-      font-family: monospace;
+      font-family: $font-mono;
       font-size: 14px;
       animation: rainDrop 1s linear infinite;
       opacity: 0.5;
@@ -2105,7 +2104,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 
   .comm-text {
     color: #00ffcc;
-    font-family: "Orbitron", sans-serif;
+    font-family: $font-display;
     font-size: 1rem;
     letter-spacing: 2px;
     margin-top: 20px;
@@ -2117,8 +2116,8 @@ $gold-glow: rgba(255, 215, 0, 0.6);
     gap: 4px;
     .bar {
       width: 6px;
-      height: 20px;
-      background: #ff3366;
+      height: 60px;
+      background: $crimson;
       animation: wave 0.8s infinite ease-in-out alternate;
       &:nth-child(1) { animation-delay: -0.4s; }
       &:nth-child(2) { animation-delay: -0.2s; }
@@ -2145,8 +2144,8 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 }
 
 @keyframes wave {
-  0% { height: 10px; }
-  100% { height: 60px; box-shadow: 0 0 10px #ff3366; }
+  0% { transform: scaleY(0.17); }
+  100% { transform: scaleY(1); }
 }
 
 @keyframes staticFlicker {
@@ -2165,22 +2164,18 @@ $gold-glow: rgba(255, 215, 0, 0.6);
   0% {
     transform: scale(1, 1);
     opacity: 1;
-    filter: brightness(1);
   }
   40% {
     transform: scale(1, 0.005);
     opacity: 1;
-    filter: brightness(2);
   }
   70% {
     transform: scale(0.005, 0.005);
     opacity: 1;
-    filter: brightness(3);
   }
   100% {
     transform: scale(0, 0);
     opacity: 0;
-    filter: brightness(0);
   }
 }
 
@@ -2188,7 +2183,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 .ceremony-subtitle {
   position: relative;
   z-index: 2;
-  font-family: "Orbitron", sans-serif;
+  font-family: $font-display;
   font-size: 0.85rem;
   color: rgba(255, 255, 255, 0.7);
   letter-spacing: 2px;
@@ -2219,14 +2214,14 @@ $gold-glow: rgba(255, 215, 0, 0.6);
     top: 40px; left: 40px;
     border-top: 2px solid $gold;
     border-left: 2px solid $gold;
-    box-shadow: -5px -5px 15px $gold-dim;
+    box-shadow: -5px -5px 15px rgba($gold, 0.15);
     animation-delay: 0s;
   }
   &.corner-tr {
     top: 40px; right: 40px;
     border-top: 2px solid $gold;
     border-right: 2px solid $gold;
-    box-shadow: 5px -5px 15px $gold-dim;
+    box-shadow: 5px -5px 15px rgba($gold, 0.15);
     animation-delay: 0.1s;
   }
   &.corner-bl {
@@ -2253,6 +2248,7 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 /* --- Scan Line --- */
 .ceremony-scanline {
   position: absolute;
+  top: -2px;
   left: 0;
   width: 100%;
   height: 2px;
@@ -2260,15 +2256,15 @@ $gold-glow: rgba(255, 215, 0, 0.6);
   opacity: 0.4;
   z-index: 3;
   animation: scanSweep 4s ease-in-out infinite;
-  box-shadow: 0 0 20px $gold-glow, 0 0 40px rgba(0, 255, 204, 0.2);
+  box-shadow: 0 0 20px rgba($gold, 0.6), 0 0 40px rgba(0, 255, 204, 0.2);
 }
 
 @keyframes scanSweep {
-  0% { top: -2px; }
-  50% { top: 100%; }
-  50.01% { top: -2px; opacity: 0; }
+  0% { transform: translateY(0); }
+  50% { transform: translateY(100vh); }
+  50.01% { transform: translateY(0); opacity: 0; }
   55% { opacity: 0.4; }
-  100% { top: 100%; }
+  100% { transform: translateY(100vh); }
 }
 
 /* --- Overlay Transitions --- */
@@ -2280,4 +2276,42 @@ $gold-glow: rgba(255, 215, 0, 0.6);
 @keyframes ceremonyFadeOut {
   0% { opacity: 1; }
   100% { opacity: 0; }
+}
+
+/* ==========================================================================
+   10. REDUCED MOTION
+   Every infinite animation in this file, stopped. One-shot entrances stay: they
+   carry elements from opacity 0 to where they belong.
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+  .dashboard-container::after,
+  .hud-core-pulse-standby .hud-core-visual::after,
+  .system-log-horizontal .pulse-dot,
+  .system-log-horizontal .spinner-dot,
+  .system-log-horizontal .cursor-block,
+  .email-widget .unread-count,
+  .email-widget .spin,
+  .calendar-widget .spin,
+  .health-widget .spin,
+  .health-widget .pulse-heart,
+  .ceremony-particle,
+  .reactor-ring-3,
+  .reactor-core,
+  .ceremony-welcome,
+  .ceremony-name,
+  .ceremony-cursor,
+  .ceremony-scanline,
+  .archiving-overlay .archived-text,
+  .archiving-overlay .matrix-rain span,
+  .comm-link-overlay .comm-text,
+  .comm-link-overlay .waveform .bar,
+  .comm-link-overlay .glitch-overlay {
+    animation: none !important;
+  }
+
+  /* These two only make sense while they move. */
+  .ceremony-scanline,
+  .archiving-overlay .matrix-rain {
+    display: none;
+  }
 }

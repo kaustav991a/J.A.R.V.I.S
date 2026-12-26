@@ -15,8 +15,8 @@
   padding: 6px 16px 6px 4px;
   box-sizing: border-box;
   background: rgba(4, 12, 24, 0.72);
-  backdrop-filter: blur(18px) saturate(1.4);
-  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  backdrop-filter: blur(12px) saturate(1.4);
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
   border: 1px solid rgba(0, 255, 204, 0.12);
   border-radius: 0 0 28px 28px;
   overflow: hidden;
@@ -71,7 +71,17 @@
   box-shadow:
     0 4px 30px rgba(160, 120, 255, 0.2),
     inset 0 0 12px rgba(160, 120, 255, 0.05);
-  animation: notch-pulse-think 1.6s ease-in-out infinite;
+
+  /* a second border over the first; only its opacity moves */
+  &::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border: 1px solid rgba(160, 120, 255, 0.6);
+    border-radius: inherit;
+    pointer-events: none;
+    animation: notch-pulse-think 1.6s ease-in-out infinite;
+  }
 }
 
 .notch--offline {
@@ -80,8 +90,8 @@
 }
 
 @keyframes notch-pulse-think {
-  0%, 100% { border-color: rgba(160, 120, 255, 0.3); }
-  50%      { border-color: rgba(160, 120, 255, 0.6); }
+  0%, 100% { opacity: 0; }
+  50%      { opacity: 1; }
 }
 
 /* ── Visualizer orb (scaled down to pill height) ───────────────────────── */
@@ -146,8 +156,8 @@
 }
 
 .notch-label {
-  font-family: 'Orbitron', sans-serif;
-  font-size: 10px;
+  font-family: var(--font-display);
+  font-size: var(--text-micro);
   font-weight: 700;
   letter-spacing: 2px;
   color: rgba(0, 255, 204, 0.85);
@@ -196,4 +206,9 @@
     outline: 2px solid rgba(0, 255, 204, 0.8);
     outline-offset: 2px;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notch-status-dot { animation: none; }
+  .notch--thinking::after { animation: none; }
 }

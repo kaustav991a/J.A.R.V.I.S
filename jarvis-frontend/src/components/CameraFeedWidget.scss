@@ -4,7 +4,7 @@
   width: 460px;
   max-width: 90vw;
   color: #00ffcc;
-  font-family: "Rajdhani", "Orbitron", sans-serif;
+  font-family: var(--font-display);
 
   .cam-viewport {
     position: relative;
@@ -62,20 +62,25 @@
   }
 
   .cam-scanline {
+    // as tall as the picture, so moving by 100% carries the line across it
     position: absolute;
-    left: 0;
-    right: 0;
-    height: 2px;
-    background: linear-gradient(90deg, transparent, rgba(0, 255, 204, 0.55), transparent);
+    inset: 0;
     animation: cam-scan 4s linear infinite;
     pointer-events: none;
+
+    &::before {
+      content: "";
+      display: block;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, rgba(0, 255, 204, 0.55), transparent);
+    }
   }
 
   @keyframes cam-scan {
-    0% { top: 0%; opacity: 0; }
+    0% { transform: translateY(0); opacity: 0; }
     10% { opacity: 1; }
     90% { opacity: 1; }
-    100% { top: 100%; opacity: 0; }
+    100% { transform: translateY(100%); opacity: 0; }
   }
 
   .cam-live-tag {
@@ -85,7 +90,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: var(--text-xs);
     font-weight: 700;
     letter-spacing: 1px;
     color: #00ffcc;
@@ -119,7 +124,7 @@
     );
     .cam-lost-glyph { font-size: 34px; }
     .cam-lost-sub {
-      font-size: 11px;
+      font-size: var(--text-xs);
       font-weight: 400;
       letter-spacing: 0.5px;
       color: rgba(255, 51, 102, 0.7);
@@ -146,7 +151,7 @@
     align-items: center;
     gap: 8px;
     padding: 8px 10px;
-    font-size: 12px;
+    font-size: var(--text-xs);
     letter-spacing: 0.5px;
     border: 1px solid rgba(0, 255, 204, 0.2);
     border-top: none;
@@ -154,5 +159,13 @@
     b { color: #fff; font-weight: 700; }
     .cam-stat-on { color: #00ffcc; }
     .cam-stat-off { color: #ff3366; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .camera-feed-ui {
+    .cam-scanline { display: none; }   // at rest it is a line across the picture
+    .cam-live-dot,
+    .cam-intruder-banner { animation: none; }
   }
 }

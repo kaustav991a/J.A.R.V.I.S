@@ -1,6 +1,5 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
-import tailwindcss from '@tailwindcss/vite'
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -10,5 +9,5 @@ export default defineConfig({
   // resolves correctly under any subpath, and under `file://` too if the shell
   // ever needs to fall back to loading off disk.
   base: './',
-  plugins: [react(), tailwindcss()],
+  plugins: [react()],
 })

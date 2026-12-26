@@ -1,4 +1,4 @@
-$cyan: #00ffcc;
+@use "../styles/tokens" as *;
 
 .map-feed-ui {
   display: flex;
@@ -58,7 +58,7 @@ $cyan: #00ffcc;
   gap: 16px;
   padding: 8px 14px;
   margin-top: 8px;
-  font-size: 0.7rem;
+  font-size: var(--text-xs);
   letter-spacing: 0.12em;
   color: rgba(255, 255, 255, 0.78);
   border: 1px solid rgba($cyan, 0.18);

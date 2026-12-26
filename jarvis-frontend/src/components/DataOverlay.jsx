@@ -1,14 +1,11 @@
 import { memo, useEffect, useRef } from "react";
 import { motion } from "framer-motion";
 import { X } from "lucide-react";
+import "./DataOverlay.scss";
 
-/**
- * Iron Man–style HUD panel for structured backend payloads:
- * { ui_action: 'render_file_list' | 'render_process_list', data: [...] }
- *
- * @param {{ ui_action: string, data: unknown[] } | null} data
- * @param {() => void} onClose
- */
+const TICK_CHARS = 6;
+const TICK_CHAR_W = 6.7; // one 11px monospace character, in viewBox units
+
 /**
  * Inline-SVG chart for `render_chart` payloads — no external chart lib (CSP-safe).
  * points: [{ label, value }, ...]; type: 'bar' | 'line' | 'pie'.
@@ -18,22 +15,21 @@ function HudChart({ type = "bar", points = [] }) {
     .map((p) => ({ label: String(p?.label ?? ""), value: Number(p?.value) || 0 }))
     .slice(0, 24);
   if (!data.length) {
-    return <p className="px-2 font-mono text-xs text-cyan-300/50">No data to plot.</p>;
+    return <p className="data-chart__empty">No data to plot.</p>;
   }
   const W = 380;
   const H = 220;
   const max = Math.max(...data.map((d) => d.value), 1);
-  const CYAN = "#22d3ee";
 
   if (type === "pie") {
-    const total = data.reduce((s, d) => s + Math.max(d.value, 0), 0) || 1;
-    let acc = 0;
+    const sum = (list) => list.reduce((s, d) => s + Math.max(d.value, 0), 0);
+    const total = sum(data) || 1;
     const cx = 110, cy = 110, r = 90;
     const slices = data.map((d, i) => {
       const frac = Math.max(d.value, 0) / total;
-      const a0 = acc * 2 * Math.PI - Math.PI / 2;
-      acc += frac;
-      const a1 = acc * 2 * Math.PI - Math.PI / 2;
+      const before = sum(data.slice(0, i)) / total;
+      const a0 = before * 2 * Math.PI - Math.PI / 2;
+      const a1 = (before + frac) * 2 * Math.PI - Math.PI / 2;
       const large = frac > 0.5 ? 1 : 0;
       const x0 = cx + r * Math.cos(a0), y0 = cy + r * Math.sin(a0);
       const x1 = cx + r * Math.cos(a1), y1 = cy + r * Math.sin(a1);
@@ -44,13 +40,13 @@ function HudChart({ type = "bar", points = [] }) {
       );
     });
     return (
-      <div className="px-1">
-        <svg viewBox="0 0 220 220" className="mx-auto block w-[70%]">{slices}</svg>
-        <ul className="mt-3 space-y-1">
+      <div className="data-chart">
+        <svg viewBox="0 0 220 220" className="data-chart__svg data-chart__svg--pie">{slices}</svg>
+        <ul className="data-chart__legend">
           {data.map((d, i) => (
-            <li key={i} className="flex justify-between font-mono text-xs text-cyan-100/85">
-              <span className="truncate">{d.label}</span>
-              <span className="tabular-nums text-cyan-300/75">{d.value}</span>
+            <li key={i} className="data-row">
+              <span className="data-row__name">{d.label}</span>
+              <span className="data-row__value">{d.value}</span>
             </li>
           ))}
         </ul>
@@ -62,14 +58,14 @@ function HudChart({ type = "bar", points = [] }) {
     const stepX = W / Math.max(data.length - 1, 1);
     const pts = data.map((d, i) => `${i * stepX},${H - (d.value / max) * (H - 30) - 10}`);
     return (
-      <div className="px-1">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
-          <polyline fill="none" stroke={CYAN} strokeWidth="2" points={pts.join(" ")} />
+      <div className="data-chart">
+        <svg viewBox={`0 0 ${W} ${H}`} className="data-chart__svg">
+          <polyline className="data-chart__line" points={pts.join(" ")} />
           {data.map((d, i) => (
-            <circle key={i} cx={i * stepX} cy={H - (d.value / max) * (H - 30) - 10} r="3" fill={CYAN} />
+            <circle key={i} className="data-chart__point" cx={i * stepX} cy={H - (d.value / max) * (H - 30) - 10} r="3" />
           ))}
         </svg>
-        <div className="mt-1 flex justify-between font-mono text-[9px] text-cyan-300/50">
+        <div className="data-chart__ends">
           <span>{data[0].label}</span><span>{data[data.length - 1].label}</span>
         </div>
       </div>
@@ -78,19 +74,25 @@ function HudChart({ type = "bar", points = [] }) {
 
   // bar (default)
   const bw = W / data.length;
+  // Readable labels are wider than a crowded bar: label every nth one then, rather
+  // than print them over each other. Every bar still names itself on hover.
+  const longest = Math.min(TICK_CHARS, Math.max(...data.map((d) => d.label.length)));
+  const every = Math.max(1, Math.ceil((longest * TICK_CHAR_W + 4) / bw));
   return (
-    <div className="px-1">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
+    <div className="data-chart">
+      <svg viewBox={`0 0 ${W} ${H}`} className="data-chart__svg">
         {data.map((d, i) => {
           const h = (d.value / max) * (H - 34);
           return (
             <g key={i}>
-              <rect x={i * bw + bw * 0.15} y={H - h - 18} width={bw * 0.7} height={h}
-                fill={CYAN} opacity="0.8" rx="2" />
-              <text x={i * bw + bw / 2} y={H - 4} textAnchor="middle"
-                fill="#7dd3fc" fontSize="8" fontFamily="monospace">
-                {d.label.length > 6 ? d.label.slice(0, 6) : d.label}
-              </text>
+              <title>{`${d.label}: ${d.value}`}</title>
+              <rect className="data-chart__bar" x={i * bw + bw * 0.15} y={H - h - 18}
+                width={bw * 0.7} height={h} rx="2" />
+              {i % every === 0 && (
+                <text className="data-chart__tick" x={i * bw + bw / 2} y={H - 4}>
+                  {d.label.slice(0, TICK_CHARS)}
+                </text>
+              )}
             </g>
           );
         })}
@@ -99,6 +101,13 @@ function HudChart({ type = "bar", points = [] }) {
   );
 }
 
+/**
+ * Iron Man–style HUD panel for structured backend payloads:
+ * { ui_action: 'render_file_list' | 'render_process_list', data: [...] }
+ *
+ * @param {{ ui_action: string, data: unknown[] } | null} data
+ * @param {() => void} onClose
+ */
 function DataOverlay({ data, onClose }) {
   const closeRef = useRef(null);
   const isOpen = !!(data && data.ui_action);
@@ -149,7 +158,7 @@ function DataOverlay({ data, onClose }) {
 
   return (
     <motion.div
-      className="fixed inset-0 z-[180] flex justify-end bg-black/55 backdrop-blur-[2px]"
+      className="data-overlay"
       role="presentation"
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
@@ -161,25 +170,18 @@ function DataOverlay({ data, onClose }) {
         role="dialog"
         aria-modal="true"
         aria-labelledby="data-overlay-title"
-        className="pointer-events-auto mt-[max(4vh,1rem)] mb-[max(4vh,1rem)] mr-[max(2vw,0.75rem)] flex h-[min(92vh,calc(100%-2rem))] w-[min(100%,420px)] max-w-[92vw] flex-col rounded-l-xl border border-cyan-400/35 bg-black/80 shadow-[0_0_60px_-12px_rgba(34,211,238,0.35)] backdrop-blur-xl"
+        className="data-overlay__panel"
         initial={{ x: "100%" }}
         animate={{ x: 0 }}
         exit={{ x: "100%" }}
         transition={{ type: "spring", damping: 30, stiffness: 320 }}
         onClick={(e) => e.stopPropagation()}
       >
-        <header className="flex shrink-0 items-start justify-between gap-3 border-b border-cyan-500/25 px-5 py-4">
+        <header className="data-overlay__header">
           <div>
-            <p className="font-mono text-[10px] tracking-[0.35em] text-cyan-400/70">
-              {subtitle}
-            </p>
-            <h2
-              id="data-overlay-title"
-              className="mt-1 font-mono text-lg font-semibold tracking-[0.12em] text-cyan-100"
-            >
-              {title}
-            </h2>
-            <p className="mt-1 font-mono text-[11px] text-cyan-300/45">
+            <p className="data-overlay__subtitle">{subtitle}</p>
+            <h2 id="data-overlay-title" className="data-overlay__title">{title}</h2>
+            <p className="data-overlay__count">
               {rows.length} record{rows.length === 1 ? "" : "s"}
             </p>
           </div>
@@ -187,31 +189,27 @@ function DataOverlay({ data, onClose }) {
             ref={closeRef}
             type="button"
             onClick={onClose}
-            className="rounded-md border border-cyan-400/30 bg-cyan-400/10 p-2 text-cyan-200 transition hover:bg-cyan-400/20 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/80"
+            className="data-overlay__close"
             aria-label="Dismiss data overlay (Escape)"
           >
-            <X className="h-4 w-4" strokeWidth={2.25} />
+            <X strokeWidth={2.25} />
           </button>
         </header>
 
-        <div className="scrollbar-data-overlay min-h-0 flex-1 overflow-y-auto px-3 py-3">
+        <div className="data-overlay__body">
           {isChart && <HudChart type={data.chart_type} points={rows} />}
           {!isChart && (
-          <ul className="space-y-2 pr-1">
+          <ul className="data-overlay__list">
             {data.ui_action === "render_file_list" &&
               rows.map((item, index) => (
                 <li
                   key={item?.name ? `${item.name}-${index}` : `file-${index}`}
-                  className="rounded-lg border border-cyan-500/15 bg-cyan-400/5 px-3 py-2.5 font-mono text-sm text-cyan-50/95"
+                  className="data-row"
                 >
-                  <div className="flex items-baseline justify-between gap-3">
-                    <span className="min-w-0 flex-1 truncate text-cyan-100" title={String(item?.name ?? "")}>
-                      {String(item?.name ?? "—")}
-                    </span>
-                    <span className="shrink-0 text-xs tabular-nums text-cyan-300/75">
-                      {String(item?.size ?? "—")}
-                    </span>
-                  </div>
+                  <span className="data-row__name" title={String(item?.name ?? "")}>
+                    {String(item?.name ?? "—")}
+                  </span>
+                  <span className="data-row__value">{String(item?.size ?? "—")}</span>
                 </li>
               ))}
 
@@ -223,29 +221,19 @@ function DataOverlay({ data, onClose }) {
                       ? `${item.process_name}-${index}`
                       : `proc-${index}`
                   }
-                  className="rounded-lg border border-cyan-500/15 bg-cyan-400/5 px-3 py-2.5 font-mono text-sm text-cyan-50/95"
+                  className="data-row"
                 >
-                  <div className="flex items-baseline justify-between gap-3">
-                    <span
-                      className="min-w-0 flex-1 truncate text-cyan-100"
-                      title={String(item?.process_name ?? "")}
-                    >
-                      {String(item?.process_name ?? "—")}
-                    </span>
-                    <span className="shrink-0 text-xs tabular-nums text-cyan-300/75">
-                      {String(item?.memory ?? "—")}
-                    </span>
-                  </div>
+                  <span className="data-row__name" title={String(item?.process_name ?? "")}>
+                    {String(item?.process_name ?? "—")}
+                  </span>
+                  <span className="data-row__value">{String(item?.memory ?? "—")}</span>
                 </li>
               ))}
 
             {data.ui_action !== "render_file_list" &&
               data.ui_action !== "render_process_list" &&
               rows.map((item, index) => (
-                <li
-                  key={`raw-${index}`}
-                  className="rounded-lg border border-amber-400/20 bg-amber-400/5 px-3 py-2 font-mono text-xs text-amber-100/90"
-                >
+                <li key={`raw-${index}`} className="data-row data-row--raw">
                   {typeof item === "object" && item !== null
                     ? JSON.stringify(item)
                     : String(item)}
@@ -255,11 +243,7 @@ function DataOverlay({ data, onClose }) {
           )}
         </div>
 
-        <footer className="shrink-0 border-t border-cyan-500/20 px-5 py-3">
-          <p className="font-mono text-[10px] tracking-widest text-cyan-400/40">
-            J.A.R.V.I.S. // SECURE CHANNEL
-          </p>
-        </footer>
+        <footer className="data-overlay__footer">J.A.R.V.I.S. // SECURE CHANNEL</footer>
       </motion.aside>
     </motion.div>
   );

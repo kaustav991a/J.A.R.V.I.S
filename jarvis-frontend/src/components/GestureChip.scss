@@ -1,8 +1,5 @@
 // GESTURE STATUS CHIP — compact always-on HUD pill (GestureGuide-family styling)
-$cyan: #00ffcc;
-$accent-red: #ff3366;
-$gold: #ffd700;
-$panel-bg: rgba(6, 10, 14, 0.88);
+@use "../styles/tokens" as *;
 
 .gesture-chip {
   position: fixed;
@@ -14,13 +11,12 @@ $panel-bg: rgba(6, 10, 14, 0.88);
   gap: 7px;
   padding: 5px 10px;
   border-radius: 999px;
-  background: $panel-bg;
+  background: $surface-raised;
   border: 1px solid rgba(0, 255, 204, 0.28);
-  backdrop-filter: blur(10px) saturate(1.2);
   box-shadow: 0 0 16px rgba(0, 0, 0, 0.45);
   cursor: pointer;
-  font-family: "Orbitron", sans-serif;
-  font-size: 0.55rem;
+  font-family: var(--font-display);
+  font-size: var(--text-micro);
   letter-spacing: 0.12em;
   color: rgba(0, 255, 204, 0.85);
   line-height: 1;
@@ -47,7 +43,7 @@ $panel-bg: rgba(6, 10, 14, 0.88);
     margin-left: 1px;
     border-left: 1px solid rgba(255, 255, 255, 0.15);
     color: rgba(255, 255, 255, 0.5);
-    font-size: 0.6rem;
+    font-size: var(--text-micro);
 
     &.is-ok {
       color: $cyan;
@@ -59,7 +55,7 @@ $panel-bg: rgba(6, 10, 14, 0.88);
     padding: 2px 6px;
     border-radius: 999px;
     border: 1px solid currentColor;
-    font-size: 0.5rem;
+    font-size: var(--text-micro);
     white-space: nowrap;
     animation: gestureChipPop 1.4s ease-out both;
 
@@ -111,7 +107,7 @@ $panel-bg: rgba(6, 10, 14, 0.88);
   }
 
   &.is-danger {
-    color: $accent-red;
+    color: $crimson;
     border-color: rgba(255, 51, 102, 0.6);
     box-shadow: 0 0 18px rgba(255, 51, 102, 0.3);
     .gesture-chip__icon { animation: gestureChipPulse 0.9s ease-in-out infinite; }
@@ -137,14 +133,14 @@ $panel-bg: rgba(6, 10, 14, 0.88);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gesture-chip__pulse {
+  .gesture-chip__pulse,
+  .gesture-chip[class] .gesture-chip__icon { // [class]: the tones set it one level deeper
     animation: none;
   }
 }
 
 @media (max-width: 640px) {
   .gesture-chip {
-    font-size: 0.5rem;
     padding: 4px 8px;
   }
 }

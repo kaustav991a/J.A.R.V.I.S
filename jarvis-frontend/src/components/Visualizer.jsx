@@ -7,11 +7,26 @@ import { useHudStore, subscribeLevels, getLevels } from "../hudStore";
 // (SPEAKING); both arrive through the hud store's high-rate level slice, which
 // never re-renders React.
 const LEVEL_STALE_MS = 400;     // a level frame older than this reads as silence
-const COLORS = {
-  normal: 0x00ffcc,
-  executing: 0x4da3ff,
-  interrupted: 0xff8a1f,
-};
+// Read-only targets: the render loop lerps towards these and never writes to them.
+const NORMAL_COLOR = new THREE.Color(0x00ffcc);
+const EXECUTING_COLOR = new THREE.Color(0x4da3ff);
+const INTERRUPTED_COLOR = new THREE.Color(0xff8a1f);
+const colorFor = (mode) =>
+  mode === "interrupted" ? INTERRUPTED_COLOR
+    : mode === "executing" ? EXECUTING_COLOR : NORMAL_COLOR;
+
+// Minimum gap between rendered frames. A gap only ever ends on a display refresh,
+// so each is set 2ms short of the refresh it aims for. Asking for 28 fps outright
+// (35.7ms) would miss the second refresh of a 60 Hz screen and land on 20 fps.
+const ACTIVE_FRAME_MS = 1000 / 60 - 2;
+const IDLE_FRAME_MS = 1000 / 30 - 2;    // 30 fps at 60 Hz, 29 at 144 Hz
+
+const ACTIVE_VOICE = new Set(["LISTENING", "THINKING", "EXECUTING", "SPEAKING", "INTERRUPTED"]);
+
+/** Nothing is happening: the bus says STANDBY, or is silent and the legacy status is at rest. */
+const isAtRest = (voiceState, status) =>
+  voiceState === "STANDBY" ||
+  (!ACTIVE_VOICE.has(voiceState) && (status === "online" || status === "offline"));
 
 const prefersReducedMotion = () =>
   typeof window !== "undefined" &&
@@ -31,7 +46,8 @@ function levelAmp(p) {
   return Math.min(1, Math.max(0, 0.6 * rms + 0.4 * mean));
 }
 
-function Visualizer({ status }) {
+/** `paused`: the orb is covered or off screen, so draw nothing until it is not. */
+function Visualizer({ status, paused = false }) {
   const mountRef = useRef(null);
   const statusRef = useRef(status);
   // Authoritative voice state from the typed bus (falls back to the legacy
@@ -39,7 +55,9 @@ function Visualizer({ status }) {
   const voiceState = useHudStore((s) => s.voice.state);
   const voiceStateRef = useRef(voiceState);
   const modeRef = useRef("idle");
-  const staticRenderRef = useRef(null);
+  const frameMsRef = useRef(ACTIVE_FRAME_MS);
+  const pausedRef = useRef(paused);
+  const syncRef = useRef(null);
   const interruptedAtRef = useRef(0);
 
   const targets = useRef({
@@ -62,8 +80,15 @@ function Visualizer({ status }) {
       interruptedAtRef.current = performance.now();
     }
     modeRef.current = mode;
-    if (staticRenderRef.current) staticRenderRef.current();
+    frameMsRef.current =
+      mode === "idle" && isAtRest(voiceState, status) ? IDLE_FRAME_MS : ACTIVE_FRAME_MS;
+    syncRef.current?.();
   }, [voiceState, status]);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    syncRef.current?.();
+  }, [paused]);
 
   // The bus can say INTERRUPTED / EXECUTING before (or without) a legacy status.
   const effStatus =
@@ -155,7 +180,7 @@ function Visualizer({ status }) {
         };
     }
 
-    if (staticRenderRef.current) staticRenderRef.current();
+    syncRef.current?.();
   }, [effStatus]);
 
   useEffect(() => {
@@ -447,10 +472,7 @@ function Visualizer({ status }) {
       return 0;
     }
 
-    const colorFor = (mode) => new THREE.Color(
-      mode === "interrupted" ? COLORS.interrupted
-        : mode === "executing" ? COLORS.executing : COLORS.normal);
-    const curColor = new THREE.Color(COLORS.normal);
+    const curColor = NORMAL_COLOR.clone();
     function applyColor() {
       shellMat.uniforms.uColor.value.copy(curColor);
       plasmaMat.uniforms.uColorBright.value.copy(curColor);
@@ -468,9 +490,8 @@ function Visualizer({ status }) {
     let currentSpike = 0;
     let animationFrameId;
     const reduced = prefersReducedMotion();
-    const clock = new THREE.Clock();
+    let elapsed = 0;  // seconds actually rendered, so a pause does not make the orb jump
     let lastTime = 0;
-    const frameDelay = 1000 / 60 - 2;
 
     // prefers-reduced-motion: no easing loop. State changes snap to the state's
     // static look and render exactly one frame.
@@ -491,12 +512,12 @@ function Visualizer({ status }) {
     function animate(time) {
       animationFrameId = requestAnimationFrame(animate);
 
-      // 60 fps cap (tolerant of rAF jitter)
-      if (time - lastTime < frameDelay) return;
+      if (time - lastTime < frameMsRef.current) return;
       const dt = Math.min((time - lastTime) / 1000, 0.1);
       lastTime = time;
 
-      const t = clock.getElapsedTime();
+      elapsed += dt;
+      const t = elapsed;
       const now = performance.now();
       const mode = modeRef.current;
       const interrupted = mode === "interrupted";
@@ -542,20 +563,31 @@ function Visualizer({ status }) {
       renderer.render(scene, camera);
     }
 
-    if (reduced) {
-      staticRenderRef.current = renderStatic;
-      renderStatic();
-    } else {
-      // Capture the FIRST frame's id too. `animate` assigns it on every later
-      // frame, but an unmount inside the ~16ms before the first callback ran left
-      // `animationFrameId` undefined — so cancelAnimationFrame was a no-op and one
-      // frame rendered through a renderer the cleanup had already disposed.
-      animationFrameId = requestAnimationFrame(animate);
+    // Bring the loop in line with what is visible. Called on every state change:
+    // with the loop already running it does nothing, and under reduced motion it
+    // draws the one static frame.
+    function sync() {
+      if (document.hidden || pausedRef.current) {
+        if (animationFrameId !== undefined) cancelAnimationFrame(animationFrameId);
+        animationFrameId = undefined;
+      } else if (reduced) {
+        renderStatic();
+      } else if (animationFrameId === undefined) {
+        // Capture the FIRST frame's id too. `animate` assigns it on every later
+        // frame, but an unmount inside the ~16ms before the first callback ran left
+        // `animationFrameId` undefined — so cancelAnimationFrame was a no-op and one
+        // frame rendered through a renderer the cleanup had already disposed.
+        animationFrameId = requestAnimationFrame(animate);
+      }
     }
+    syncRef.current = sync;
+    document.addEventListener("visibilitychange", sync);
+    sync();
 
     return () => {
       if (animationFrameId !== undefined) cancelAnimationFrame(animationFrameId);
-      staticRenderRef.current = null;
+      syncRef.current = null;
+      document.removeEventListener("visibilitychange", sync);
       unsubLevels();
       scene.clear();
       shellGeo.dispose();
@@ -571,4 +603,4 @@ function Visualizer({ status }) {
   return <canvas ref={mountRef} style={{ width: "300px", height: "300px" }} />;
 }
 
-export default memo(Visualizer, (a, b) => a.status === b.status);
+export default memo(Visualizer);

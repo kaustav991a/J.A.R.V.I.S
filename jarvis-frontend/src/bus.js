@@ -49,6 +49,10 @@ class JarvisBus {
     return false;
   }
 
+  /** Ask for the current state. The answer is another sys.hello. The caption opt-in
+   *  belongs to the socket and starts off, so it goes along every time. */
+  _snapshot() { return this.send("snapshot", { captions: true }); }
+
   // hooks: {onopen, onclose(ev), onerror, onconnectfail}
   connect(url, hooks = {}) {
     this._url = url;
@@ -94,6 +98,7 @@ class JarvisBus {
       const q = this._queue; this._queue = [];
       q.forEach((m) => { try { ws.send(m); } catch (e) { /* drop */ } });
       if (this._hooks.onopen) this._hooks.onopen();
+      if (this._ws === ws) this._snapshot();
     };
     ws.onerror = () => { if (this._hooks.onerror) this._hooks.onerror(); };
     ws.onclose = (ev) => {
@@ -134,7 +139,7 @@ class JarvisBus {
     if (typeof frame.cseq === "number") {
       if (this._last !== null && frame.cseq !== this._last + 1) {
         const now = Date.now();
-        if (now - this._lastSnap > 1000) { this._lastSnap = now; this.send("snapshot"); }
+        if (now - this._lastSnap > 1000) { this._lastSnap = now; this._snapshot(); }
       }
       this._last = frame.cseq;
     }

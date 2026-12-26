@@ -1,9 +1,6 @@
 // AGENT TRACE — live ReAct trace + approve/deny prompt (GestureChip-family styling)
-$cyan: #00ffcc;
-$accent-red: #ff3366;
-$gold: #ffd700;
+@use "../styles/tokens" as *;
 $violet: #b48cff;
-$panel-bg: rgba(6, 10, 14, 0.9);
 
 .agent-trace {
   position: fixed;
@@ -15,11 +12,10 @@ $panel-bg: rgba(6, 10, 14, 0.9);
   display: flex;
   flex-direction: column;
   border-radius: 10px;
-  background: $panel-bg;
+  background: $surface-raised;
   border: 1px solid rgba(0, 255, 204, 0.26);
-  backdrop-filter: blur(10px) saturate(1.2);
   box-shadow: 0 0 22px rgba(0, 0, 0, 0.5);
-  font-family: "Orbitron", sans-serif;
+  font-family: var(--font-display);
   color: rgba(0, 255, 204, 0.85);
   overflow: hidden;
 
@@ -29,7 +25,7 @@ $panel-bg: rgba(6, 10, 14, 0.9);
     gap: 8px;
     padding: 8px 12px;
     border-bottom: 1px solid rgba(0, 255, 204, 0.16);
-    font-size: 0.55rem;
+    font-size: var(--text-micro);
     letter-spacing: 0.14em;
   }
 
@@ -52,8 +48,8 @@ $panel-bg: rgba(6, 10, 14, 0.9);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: "Share Tech Mono", monospace;
-    font-size: 0.62rem;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
     letter-spacing: 0.02em;
     color: rgba(0, 255, 204, 0.5);
     text-transform: none;
@@ -81,12 +77,12 @@ $panel-bg: rgba(6, 10, 14, 0.9);
 
 .agent-step {
   display: grid;
-  grid-template-columns: 18px 68px 1fr;
+  grid-template-columns: 18px 84px 1fr;
   align-items: start;
   gap: 6px;
   padding: 4px 12px;
-  font-family: "Share Tech Mono", monospace;
-  font-size: 0.68rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
   line-height: 1.35;
 
   &__icon {
@@ -98,8 +94,8 @@ $panel-bg: rgba(6, 10, 14, 0.9);
   }
 
   &__label {
-    font-family: "Orbitron", sans-serif;
-    font-size: 0.5rem;
+    font-family: var(--font-display);
+    font-size: var(--text-micro);
     letter-spacing: 0.1em;
     opacity: 0.75;
     padding-top: 2px;
@@ -119,7 +115,7 @@ $panel-bg: rgba(6, 10, 14, 0.9);
     .agent-step__msg { color: $cyan; }
   }
   &.is-warn { color: $gold; }
-  &.is-danger { color: $accent-red; }
+  &.is-danger { color: $crimson; }
 
   // A sub-agent's step (phase 5). Indented and dimmed so a delegation reads as
   // work happening INSIDE a parent step, not as another step of the main run.
@@ -142,8 +138,8 @@ $panel-bg: rgba(6, 10, 14, 0.9);
     align-items: flex-start;
     gap: 8px;
     padding: 10px 12px 8px;
-    font-family: "Share Tech Mono", monospace;
-    font-size: 0.72rem;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
     line-height: 1.4;
     color: $violet;
   }
@@ -155,14 +151,14 @@ $panel-bg: rgba(6, 10, 14, 0.9);
     padding: 0 12px 8px;
     max-height: 168px;
     overflow-y: auto;
-    font-family: "Share Tech Mono", monospace;
-    font-size: 0.68rem;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
     line-height: 1.45;
   }
 
   &__row {
     display: grid;
-    grid-template-columns: 68px 1fr;
+    grid-template-columns: 84px 1fr;
     gap: 8px;
     padding: 3px 0;
 
@@ -170,7 +166,7 @@ $panel-bg: rgba(6, 10, 14, 0.9);
       color: rgba(180, 140, 255, 0.75);
       text-transform: uppercase;
       letter-spacing: 0.06em;
-      font-size: 0.6rem;
+      font-size: var(--text-micro);
       padding-top: 1px;
     }
 
@@ -203,15 +199,15 @@ $panel-bg: rgba(6, 10, 14, 0.9);
     padding: 7px 10px;
     border-radius: 6px;
     background: transparent;
-    font-family: "Orbitron", sans-serif;
-    font-size: 0.55rem;
+    font-family: var(--font-display);
+    font-size: var(--text-micro);
     letter-spacing: 0.12em;
     cursor: pointer;
     transition: background 0.18s ease, box-shadow 0.18s ease;
 
     kbd {
-      font-family: "Share Tech Mono", monospace;
-      font-size: 0.55rem;
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
       opacity: 0.6;
       border: 1px solid currentColor;
       border-radius: 3px;
@@ -226,7 +222,7 @@ $panel-bg: rgba(6, 10, 14, 0.9);
 
     &.is-deny {
       border: 1px solid rgba(255, 51, 102, 0.45);
-      color: $accent-red;
+      color: $crimson;
       &:hover { background: rgba(255, 51, 102, 0.12); }
     }
   }

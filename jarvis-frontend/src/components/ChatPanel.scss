@@ -3,9 +3,7 @@
    Reuses the HUD glass-modular treatment (see App.scss .widget-glass-modular)
    so it sits natively alongside the existing widgets.
    ========================================================================== */
-$cyan: #00ffcc;
-$accent-red: #ff3366;
-$gold: #ffd700;
+@use "../styles/tokens" as *;
 
 .chat-panel {
   position: fixed;
@@ -16,12 +14,10 @@ $gold: #ffd700;
   z-index: 1100;
   display: flex;
   flex-direction: column;
-  font-family: "Poppins", "Lato", sans-serif;
+  font-family: var(--font-body);
 
   /* Glass-modular surface — matched to App.scss */
-  background: rgba(8, 12, 18, 0.42);
-  backdrop-filter: blur(22px) saturate(145%);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  background: $surface-raised;
   border: 1px solid rgba(64, 200, 255, 0.32);
   border-radius: 12px;
   box-shadow:
@@ -44,8 +40,8 @@ $gold: #ffd700;
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    font-family: "Orbitron", sans-serif;
-    font-size: 11px;
+    font-family: var(--font-display);
+    font-size: var(--text-xs);
     letter-spacing: 0.22em;
     text-transform: uppercase;
     color: rgba(200, 255, 250, 0.95);
@@ -71,7 +67,7 @@ $gold: #ffd700;
     transition: color 0.2s ease, transform 0.2s ease;
 
     &:hover {
-      color: $accent-red;
+      color: $crimson;
       transform: scale(1.15);
     }
   }
@@ -97,7 +93,7 @@ $gold: #ffd700;
   &__empty {
     margin: auto;
     color: rgba(0, 255, 204, 0.45);
-    font-size: 12px;
+    font-size: var(--text-xs);
     letter-spacing: 0.08em;
   }
 }
@@ -108,11 +104,11 @@ $gold: #ffd700;
   flex-direction: column;
   gap: 3px;
   max-width: 88%;
-  animation: chatMsgIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: chatMsgIn 0.28s $ease-hud both;
 
   &__tag {
-    font-family: "Orbitron", sans-serif;
-    font-size: 9.5px;
+    font-family: var(--font-display);
+    font-size: var(--text-micro);
     letter-spacing: 0.18em;
     text-transform: uppercase;
     opacity: 0.75;
@@ -120,7 +116,7 @@ $gold: #ffd700;
 
   &__text {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--text-sm);
     line-height: 1.5;
     padding: 8px 11px;
     border-radius: 10px;
@@ -172,4 +168,8 @@ $gold: #ffd700;
     top: 16px;
     bottom: 150px;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-panel__dot { animation: none; }
 }

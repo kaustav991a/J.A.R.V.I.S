@@ -1,0 +1,208 @@
+// DATA OVERLAY: right-hand slide-in for structured payloads (files, processes, charts).
+@use "../styles/tokens" as *;
+
+.data-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 180;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(0, 0, 0, 0.6);
+  font-family: $font-mono;
+
+  &__panel {
+    display: flex;
+    flex-direction: column;
+    width: min(100%, 420px);
+    max-width: 92vw;
+    height: min(92vh, calc(100% - 2rem));
+    margin: max(4vh, 1rem) max(2vw, 0.75rem) max(4vh, 1rem) 0;
+    border: 1px solid $border-strong;
+    border-radius: 14px 0 0 14px;
+    background: $surface;
+    backdrop-filter: $blur-glass;
+    box-shadow: 0 0 60px -12px rgba($cyan, 0.35);
+  }
+
+  &__header {
+    flex-shrink: 0;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-bottom: 1px solid $border-subtle;
+  }
+
+  &__subtitle {
+    font-size: $text-micro;
+    letter-spacing: 0.2em;
+    color: rgba($cyan, 0.7);
+  }
+
+  &__title {
+    margin-top: 4px;
+    font-family: $font-display;
+    font-size: $text-lg;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: rgba(214, 255, 250, 0.95);
+  }
+
+  &__count {
+    margin-top: 4px;
+    font-size: $text-xs;
+    color: rgba($cyan, 0.6);
+  }
+
+  &__close {
+    padding: var(--space-1);
+    border: 1px solid $border-strong;
+    border-radius: 6px;
+    background: rgba($cyan, 0.1);
+    color: rgba(214, 255, 250, 0.95);
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+
+    svg {
+      width: 18px;
+      height: 18px;
+    }
+
+    &:hover {
+      background: rgba($cyan, 0.2);
+      color: #fff;
+    }
+
+    &:focus-visible {
+      outline: 2px solid rgba($cyan, 0.8);
+    }
+  }
+
+  &__body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px;
+    scrollbar-width: thin;
+    scrollbar-color: rgba($cyan, 0.45) rgba(0, 0, 0, 0.35);
+  }
+
+  &__list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding-right: 4px;
+  }
+
+  &__footer {
+    flex-shrink: 0;
+    padding: 12px var(--space-3);
+    border-top: 1px solid $border-subtle;
+    font-size: $text-micro;
+    letter-spacing: 0.1em;
+    color: rgba($cyan, 0.45);
+  }
+}
+
+// One record. A file or a process is a name and a figure; anything else is raw JSON.
+.data-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid $border-subtle;
+  border-radius: 8px;
+  background: $surface-inset;
+  font-size: $text-sm;
+
+  &__name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: rgba(214, 255, 250, 0.95);
+  }
+
+  &__value {
+    flex-shrink: 0;
+    font-size: $text-xs;
+    font-variant-numeric: tabular-nums;
+    color: rgba($cyan, 0.75);
+  }
+
+  &--raw {
+    display: block;
+    border-color: rgba($amber, 0.2);
+    background: rgba($amber, 0.05);
+    font-size: $text-xs;
+    color: rgba(255, 236, 200, 0.9);
+    overflow-wrap: anywhere;
+  }
+}
+
+.data-chart {
+  padding: 0 4px;
+
+  &__svg {
+    width: 100%;
+    overflow: visible; // the first and last tick labels are wider than their bars
+
+    &--pie {
+      width: 70%;
+      margin: 0 auto;
+    }
+  }
+
+  &__bar {
+    fill: $cyan;
+    opacity: 0.8;
+  }
+
+  &__line {
+    fill: none;
+    stroke: $cyan;
+    stroke-width: 2;
+  }
+
+  &__point {
+    fill: $cyan;
+  }
+
+  // SVG units; the viewBox is drawn at about 1:1, so this is 11px on screen.
+  &__tick {
+    fill: rgba(214, 255, 250, 0.8);
+    font-size: 11px;
+    text-anchor: middle;
+  }
+
+  &__ends {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 4px;
+    font-size: $text-micro;
+    color: rgba($cyan, 0.6);
+  }
+
+  &__legend {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 14px;
+
+    .data-row {
+      padding: 0;
+      border: 0;
+      background: none;
+      font-size: $text-xs;
+    }
+  }
+
+  &__empty {
+    padding: 0 var(--space-1);
+    font-size: $text-xs;
+    color: rgba($cyan, 0.6);
+  }
+}

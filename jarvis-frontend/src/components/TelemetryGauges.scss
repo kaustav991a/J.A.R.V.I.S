@@ -4,20 +4,34 @@ $tg-warn: #ffb020;
 $tg-crit: #ff4d5e;
 $tg-na: #6b7785;
 
+// Readings are in the narrower face: Orbitron needs a panel a fifth wider for them.
+@mixin tg-reading {
+  font-family: var(--font-body);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-slot { display: contents; }
+
 .telemetry-gauges {
   position: fixed;
   left: 16px;
   bottom: 96px; // clear of the command terminal
   z-index: 52;
-  width: 232px;
-  padding: 10px 12px;
+  width: 280px;
+  padding: 10px 8px;
   border: 1px solid rgba(0, 229, 255, 0.28);
   border-radius: 6px;
-  background: rgba(0, 16, 26, 0.6);
+  background: var(--surface);
   color: #7fdfff;
-  font: 600 10px/1.2 "Orbitron", "Rajdhani", monospace;
-  letter-spacing: 0.08em;
+  font: 600 var(--text-xs)/1.2 var(--font-display);
+  letter-spacing: 0.02em;
   pointer-events: none;
+  // Never `visibility` in here: it would keep them on screen while the desk locks.
+  transition: opacity 0.3s var(--ease-hud), transform 0.3s var(--ease-hud);
+
+  // on the slot around them, while a stage has the screen
+  &--hidden & { opacity: 0; transform: translateX(-16px); }
 
   &--empty { width: auto; color: $tg-na; border-color: rgba(120, 135, 150, 0.3); }
   &__none { text-transform: uppercase; }
@@ -29,8 +43,8 @@ $tg-na: #6b7785;
     justify-content: space-between;
     margin: 8px 0 0;
     div { display: flex; flex-direction: column; gap: 2px; }
-    dt { color: $tg-na; font-size: 8px; }
-    dd { margin: 0; font-size: 10px; }
+    dt { color: $tg-na; }
+    dd { margin: 0; @include tg-reading; }
     .is-warn dd { color: $tg-warn; }
     .is-crit dd { color: $tg-crit; }
     .is-na dd { color: $tg-na; }
@@ -52,9 +66,9 @@ $tg-na: #6b7785;
   display: flex;
   flex-direction: column;
   align-items: center;
-  width: 64px;
+  flex: 1 1 0;
 
-  &__ring { width: 48px; height: 48px; }
+  &__ring { width: 56px; height: 56px; }
   &__track, &__arc, &__core { fill: none; stroke-width: 3; }
   &__track { stroke: rgba(0, 229, 255, 0.12); }
   &__arc { stroke: $tg-ok; stroke-linecap: butt; transition: stroke-dasharray 0.4s ease; }
@@ -65,9 +79,9 @@ $tg-na: #6b7785;
   &--crit .tgauge__arc { stroke: $tg-crit; }
   &--na { color: $tg-na; }
 
-  &__value { position: absolute; top: 17px; font-size: 10px; }
-  &__label { margin-top: 2px; color: $tg-na; font-size: 8px; }
-  &__detail { font-size: 8px; color: rgba(127, 223, 255, 0.7); white-space: nowrap; }
+  &__value { position: absolute; top: 20px; }
+  &__label { margin-top: 2px; color: $tg-na; }
+  &__detail { @include tg-reading; letter-spacing: 0; color: rgba(127, 223, 255, 0.7); white-space: nowrap; }
 }
 
 .daemon {
@@ -75,10 +89,10 @@ $tg-na: #6b7785;
   grid-template-columns: 8px 1fr auto auto auto;
   align-items: center;
   gap: 6px;
-  font-size: 9px;
 
   &__dot { width: 6px; height: 6px; border-radius: 50%; background: $tg-na; }
-  &__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; }
+  &__name { @include tg-reading; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: uppercase; }
+  &__tier, &__fps, &__throttle { @include tg-reading; letter-spacing: 0; }
   &__tier, &__fps { color: rgba(127, 223, 255, 0.7); }
   &__throttle { color: $tg-warn; }
 
@@ -92,5 +106,5 @@ $tg-na: #6b7785;
 
 // Static state colours only; no value transitions.
 @media (prefers-reduced-motion: reduce) {
-  .tgauge__arc { transition: none; }
+  .telemetry-gauges, .tgauge__arc { transition: none; }
 }

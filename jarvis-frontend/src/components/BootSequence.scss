@@ -23,7 +23,6 @@ $wipe: 0.85s; // WIPE_MS in the jsx
   justify-content: center;
   gap: 34px;
   background: $login-scrim;
-  backdrop-filter: blur(2px);
   clip-path: inset(0 0 0 0);
 }
 
@@ -132,7 +131,7 @@ $wipe: 0.85s; // WIPE_MS in the jsx
 }
 
 .boot-seq__wait {
-  font-size: 0.72rem;
+  font-size: var(--text-xs);
   letter-spacing: 1px;
   color: $login-dim;
   animation: boot-blink 1s steps(2, start) infinite;
@@ -175,14 +174,14 @@ $wipe: 0.85s; // WIPE_MS in the jsx
 // beam rides the reveal edge in lockstep with the wipe, then fades at the bottom
 @keyframes boot-beam {
   0% {
-    top: 0;
+    transform: translateY(0);
     opacity: 1;
   }
   88% {
     opacity: 1;
   }
   100% {
-    top: 100%;
+    transform: translateY(100vh);
     opacity: 0;
   }
 }

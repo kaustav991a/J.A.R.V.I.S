@@ -1,0 +1,72 @@
+@use "../styles/tokens" as *;
+
+// The caption band in .hud-lower-band (App.scss places it). Click-through.
+.live-captions {
+  --voice: #{$cyan};
+  --line: 1.5em;
+
+  max-width: 100%;
+  padding: 8px 20px 10px;
+  border-radius: 8px;
+  background: $surface-raised;   // it has to read over the map and the camera too
+  text-align: center;
+  font-family: $font-body;
+
+  &.is-user { --voice: #{$ice}; }
+
+  &__who {
+    display: block;
+    font: 600 #{$text-micro}/1.4 #{$font-display};
+    letter-spacing: 0.18em;
+    color: var(--voice);
+    opacity: 0.75;
+  }
+
+  // Two lines, never more. His sentence keeps its start and ends in an ellipsis.
+  &__text {
+    margin: 0;
+    max-height: calc(2 * var(--line));
+    overflow: hidden;
+    font-size: $text-md;
+    line-height: var(--line);
+    color: color-mix(in srgb, var(--voice) 18%, #fff);
+    transition: opacity 0.2s linear;
+  }
+
+  &__text > span {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    text-wrap: balance;
+  }
+
+  // Words still arriving: the newest matter, so the start is what scrolls away.
+  &.is-user &__text {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    font-weight: 500;
+    color: color-mix(in srgb, var(--voice) 55%, #fff);
+  }
+
+  &.is-user &__text > span { display: block; flex: none; }
+
+  &.is-provisional &__text { opacity: 0.68; }
+  &.is-long &__text { font-size: $text-sm; }
+
+  // Full until the last moment, then gone. The component sets the duration.
+  &.is-ending { animation: caption-out 2.5s linear forwards; }
+}
+
+@keyframes caption-out {
+  0%, 86% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+// A low window has little room between the clock and the command line.
+@media (max-height: 799px) {
+  .live-captions { padding-block: 6px; }
+  .live-captions__who { display: none; }
+  .live-captions .live-captions__text { font-size: $text-sm; }
+}

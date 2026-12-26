@@ -9,7 +9,7 @@
   border: 1px solid rgba(0, 229, 255, 0.35);
   background: rgba(0, 20, 30, 0.55);
   color: #7fdfff;
-  font: 600 11px/1 "Orbitron", "Rajdhani", monospace;
+  font: 600 var(--text-micro)/1 var(--font-display);
   letter-spacing: 0.08em;
   cursor: pointer;
   white-space: nowrap;
@@ -61,6 +61,8 @@
     height: 12px;
     i {
       width: 2px;
+      height: 100%;
+      transform-origin: bottom;
       background: currentColor;
       border-radius: 1px;
       animation: mic-wave 0.9s ease-in-out infinite;
@@ -81,11 +83,12 @@
   to { transform: rotate(360deg); }
 }
 @keyframes mic-wave {
-  0%, 100% { height: 3px; }
-  50% { height: 12px; }
+  0%, 100% { transform: scaleY(0.25); }
+  50% { transform: scaleY(1); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .mic-indicator__icon,
   .mic-indicator__wave i { animation: none !important; }
+  .mic-indicator__wave i { transform: scaleY(0.6); }
 }

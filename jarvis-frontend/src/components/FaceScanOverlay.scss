@@ -10,7 +10,6 @@
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  backdrop-filter: blur(8px);
 }
 
 .scan-reticle {
@@ -36,13 +35,16 @@
 
 .scan-laser {
   position: absolute;
-  width: 100%;
-  height: 4px;
-  background: #ff3366;
-  box-shadow: 0 0 20px #ff3366, 0 0 40px #ff3366;
-  top: 0;
-  left: 0;
+  inset: 0; // full height, so the sweep is a transform
   animation: laserSweep 2s ease-in-out infinite alternate;
+
+  &::before {
+    content: "";
+    display: block;
+    height: 4px;
+    background: #ff3366;
+    box-shadow: 0 0 20px #ff3366, 0 0 40px #ff3366;
+  }
 }
 
 .scan-grid {
@@ -76,7 +78,7 @@
 
 .scan-status-text {
   color: #00ffcc;
-  font-family: 'Courier New', Courier, monospace;
+  font-family: var(--font-mono);
   font-size: 24px;
   font-weight: bold;
   letter-spacing: 4px;
@@ -85,8 +87,8 @@
 }
 
 @keyframes laserSweep {
-  0% { top: 5%; }
-  100% { top: 95%; }
+  0% { transform: translateY(5%); }
+  100% { transform: translateY(95%); }
 }
 
 @keyframes pulseGrid {
@@ -102,5 +104,12 @@
 
 @keyframes pulseText {
   0% { opacity: 0.6; }
-  100% { opacity: 1; text-shadow: 0 0 20px rgba(0, 255, 204, 1); }
+  100% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scan-grid,
+  .scan-points .scan-point,
+  .scan-status-text { animation: none; }
+  .scan-laser { animation: none; transform: translateY(50%); }
 }
