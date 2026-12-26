@@ -4415,6 +4415,46 @@ the working tree was clean.
     - One sentence was spoken twice (`N:619-620`).
     - The weather key stands in the log in plain text (`N:3050`). Do not share
       this log. The fix is a commit of its own, below.
+- **fix(barge): a stricter limit for the first 2.5 s of his voice.** The push
+  blocker of run 122215: "I notice you've stepped away" ended on a "jarvis stop"
+  nobody said, with -5.3 dB left (`N:6625`).
+  - **What was wrong.** The limit of -8 dB came from simulated rooms, where his
+    own hits left -9.2 dB at most. The real room left more. Both false whole
+    stops on record came early, 1.3 s (run 011449) and 1.9 s after his first
+    sound.
+  - **The fix (D12).**
+    - Until 2.5 s after his first sound -3.5 dB must be left, after that -8 as
+      before. A new sentence of the same answer is not a new start.
+    - 2.5 s and not 2: the false stop came at 1.93 s, so 2 s would have caught
+      it by 70 ms.
+    - "Jarvis, stop" said again 0.8 to 4 s later counts whatever is left. That
+      now also holds when the first one was heard in two pieces.
+    - Palm and HUD stops are not measured. No answer from the check still means
+      that the stop counts. The log line has `limit_db`, `early`, `left_db`.
+  - **Measured offline** (real recogniser, 36 of his real lines, Windows voices,
+    five simulated rooms, one with automatic gain, one with noise suppression).
+    - Early hits out of his own voice, at most -5.3 dB: 0 of 59 pass at -3.5,
+      5 at -8.
+    - Early real stops: 197 of 264 pass at the first try at -3.5, 260 at -8, 222
+      at -4, 170 at -3. Soft ones 6 of 49, 47 at -8.
+    - Old and new controller on the same mixes: 0 of 128 lines cut themselves
+      off in both. Early real stops 126 of 254, 164 before. Said twice 75 of 96,
+      81 before. Later stops 66 of 113 in both.
+  - **Limits.**
+    - One value out of the real room is little to set a limit by. Why it left
+      -5.3 dB there is not known.
+    - A real stop in his first 2.5 s more often has to be said twice.
+  - **Proof.** `test_left_over.py`, 67/67, 53/67 on the code before.
+  - **Affected harnesses, all green:** audio_hub 45, barge_in 109,
+    capture_threshold 27, empty_capture 57, gesture_parked_pinch 126,
+    hud_interrupted 37, latency_paths 60, orchestrator 59, proactive_return 29,
+    self_cut 53, speaker_errors 5, speech_engine 124, stall_monitor 20,
+    tts_awake_tone 35, tts_net_split 24, tts_prepad_overlap 21,
+    tts_streaming 32, turn_latency_stages 45, voice_session 69, wake_kws 44,
+    wake_tail_anchor 34.
+  - **UNPROVED LIVE.** Leave the camera's view and stay silent: "I notice you've
+    stepped away" ends by itself. Then "Jarvis, stop" about 2 s into an answer:
+    he stops at the first or the second try. Read `early` and `left_db`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.

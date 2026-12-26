@@ -91,6 +91,15 @@ D11 A spoken stop must leave something behind. WP-4.8 run 011449: a false "jarvi
     said again within SECOND_TRY_S counts whatever is left, so a room this check
     cannot handle never locks Kaustav out. Every candidate logs its `left_db`.
     Palm and HUD stops never come here (D2).
+D12 In his first EARLY_S more must be left. WP-4.8 run 122215: "I notice you've
+    stepped away" ended on a false "jarvis stop" 1.9 s after his first sound, and
+    -5.3 dB were left. The false one of run 011449 came after 1.3 s. Kaustav's own
+    stops in that room left -0.4 to -1.1 dB, his other two false ones -16. So until
+    EARLY_S the limit is EARLY_LEFT_OVER_DB. The cost, offline: 197 of 264 real
+    stops in those seconds pass at the first try, 260 with the limit of D11. The
+    second try passes as in D11, also after a first one heard in two pieces. The
+    next sentence of the same answer is not a new start (FOLLOW_ON_S). The log
+    line says `early` and which limit it was.
 """
 from __future__ import annotations
 
@@ -147,6 +156,10 @@ ESTIMATE_LATE_S = 0.3
 PAIR_WORDS = frozenset({"stop"})
 #: D11: with less than this left of the microphone once he is taken out, it was him
 LEFT_OVER_DB = -8.0
+#: D12: until this long after his first sound ...
+EARLY_S = 2.5
+#: ... this much must be left
+EARLY_LEFT_OVER_DB = -3.5
 #: D11: a whole stop this long after one that was ignored for it counts (not sooner:
 #: one sound can be reported twice)
 SECOND_TRY_S = (0.8, 4.0)
@@ -539,15 +552,18 @@ class BargeIn:
         # D11: his own echo leaves next to nothing once he is taken out.
         seen = self._measured(now)
         db = seen["left_db"]
+        early = now - self._tail_from() < EARLY_S                                    # D12
+        limit = EARLY_LEFT_OVER_DB if early else LEFT_OVER_DB
         again = whole and SECOND_TRY_S[0] <= now - self._echo_t <= SECOND_TRY_S[1]
-        if isinstance(db, float) and db < LEFT_OVER_DB and not again:
-            if whole:
+        if isinstance(db, float) and db < limit and not again:
+            if whole or early:
                 self._echo_t = now
             self.ignored += 1
-            _log.info("stop ignored: nothing is left without his own voice", phrase=phrase,
-                      limit_db=LEFT_OVER_DB, **seen)
+            _log.info("stop ignored: too little is left without his own voice" if db >= LEFT_OVER_DB else
+                      "stop ignored: nothing is left without his own voice", phrase=phrase,
+                      limit_db=limit, early=early, **seen)
             return False
-        _log.info("voice stop", phrase=phrase, limit_db=LEFT_OVER_DB, said_again=again, **seen)
+        _log.info("voice stop", phrase=phrase, limit_db=limit, early=early, said_again=again, **seen)
         self._heard.clear()
         self._echo_t = -1e9
         return True

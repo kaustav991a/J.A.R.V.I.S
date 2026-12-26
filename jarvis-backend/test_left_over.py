@@ -188,7 +188,7 @@ async def t_his_own_jarvis_stop_is_ignored():
     db = left_db(d.log)
     check(isinstance(db, float) and db < -8, f"...and the log has what was left ({db} dB)")
     check("nothing is left without his own voice" in d.log and "his_words=" in d.log
-          and "limit_db=-8" in d.log, f"...with the limit and what the clip map had ({d.log.strip()[-160:]})")
+          and "limit_db=" in d.log, f"...with the limit and what the clip map had ({d.log.strip()[-160:]})")
     await d.hears("jarvis", 2.6)
     cut = await d.hears("stop", 3.4)
     check(not cut and isinstance(left_db(d.log), float), "the same for a pair across two results")
@@ -280,6 +280,108 @@ async def t_palm_and_hud_never_ask():
         await d.pub(ev, payload)
         check(len(d.stops) == 1 and not asked, f"the {name} stop ends him at once, with no check ({d.stops})")
         await d.close()
+
+
+# ── D11: the first seconds of his voice (run 122215) ─────────────────────────
+
+def left(desk, *dbs):
+    """The check answers these, one per candidate stop."""
+    todo = list(dbs)
+    desk.bi._left_over = lambda now: todo.pop(0) if todo else None
+
+
+async def t_early_in_his_voice_more_must_be_left():
+    limit = getattr(barge_in, "EARLY_LEFT_OVER_DB", None)
+    until = getattr(barge_in, "EARLY_S", 0.0)
+    check(limit is not None and -5.3 + 1 <= limit <= -1.1 - 1, f"the early limit is 1 dB or more from -5.3 and from -1.1 ({limit})")
+    check(1.93 + 0.3 <= until <= 3.0, f"it holds well past 1.93 s, where the run's false stop came ({until})")
+    d = Desk(room(HIM), Clip(HIM))
+    await d.starts("I notice you've stepped away, sir.")
+    left(d, -5.3)
+    cut = await d.hears("jarvis stop", 1.93)
+    check(not cut and d.stops == [], "run 122215: -5.3 dB, 1.93 s into his voice, does not cut him")
+    check("left_db=-5.3" in d.log and "early=True" in d.log and f"limit_db={limit}" in d.log,
+          f"...and the log has the value, the limit and that it was the early one ({d.log.strip()[-170:]})")
+    await d.close()
+    for db in (-0.4, -0.8, -1.1):
+        d = Desk(room(HIM), Clip(HIM))
+        await d.starts()
+        left(d, db)
+        check(await d.hears("jarvis stop", 1.93) and "early=True" in d.log, f"a real stop at {db} dB cuts him there as well")
+        await d.close()
+    d = Desk(room(HIM), Clip(HIM))
+    await d.starts()
+    left(d, -5.3)
+    check(await d.hears("jarvis stop", 3.4) and "limit_db=-8" in d.log and "early=False" in d.log,
+          "3.4 s into his voice the limit is -8 dB as before")
+    await d.close()
+    d = Desk(room(HIM), Clip(HIM))
+    await d.starts()
+    left(d, None)
+    check(await d.hears("jarvis stop", 1.93) and "cannot judge" in d.log, "early and no answer: the stop counts")
+    await d.close()
+
+
+async def t_early_and_measured_for_real():
+    """No made-up number: a noise in the room next to his voice, too little to be Kaustav."""
+    n = np.random.default_rng(4).normal(0, 1, len(room(HIM)))
+    d = Desk(room(HIM) + n * 420, Clip(HIM))
+    await d.starts()
+    cut = await d.hears("jarvis stop", 1.93)
+    db = left_db(d.log)
+    check(isinstance(db, float) and -8 < db < -4, f"the noise leaves what the run had left ({db} dB)")
+    check(not cut, "...and that is not enough for a stop in his first seconds")
+    await d.close()
+    d = Desk(with_somebody(1.0), Clip(HIM))
+    await d.starts()
+    check(await d.hears("jarvis stop", 1.93), f"Kaustav over him at the same moment: he stops ({left_db(d.log)} dB)")
+    await d.close()
+
+
+async def t_a_new_sentence_is_not_a_new_start():
+    d = Desk(room(HIM), Clip(HIM))
+    await d.starts()
+    d.t = 104.0
+    await d.pub(Ev.SPEECH_END, {"utterance_id": "u1"})
+    d.t = 104.4
+    await d.pub(Ev.SPEECH_START, {"utterance_id": "u2"})
+    d.bi.own_voice.clip_started(Clip(HIM), 104.5)
+    left(d, -5.3)
+    check(await d.hears("jarvis stop", 6.4) and "early=False" in d.log, "the next sentence of the same answer has no early limit")
+    await d.close()
+
+
+async def t_said_again_after_an_early_no():
+    for gap in (0.9, 1.5, 3.9):
+        d = Desk(room(HIM), Clip(HIM))
+        await d.starts()
+        left(d, -4.0, -30.0)
+        first = await d.hears("jarvis stop", 1.3)
+        again = await d.hears("jarvis stop", 1.3 + gap)
+        check(not first and again and "said_again=True" in d.log, f"said again {gap} s after an early no: it counts at -30 dB too")
+        await d.close()
+    d = Desk(room(HIM), Clip(HIM))
+    await d.starts()
+    left(d, -4.0, -4.0)
+    await d.hears("jarvis", 1.25)
+    first = await d.hears("stop", 1.4)
+    again = await d.hears("jarvis stop", 2.3)
+    check(not first and again, "the first one was heard in two pieces: the second still counts")
+    await d.close()
+
+
+async def t_palm_and_hud_early():
+    for ev, payload, name in ((Ev.GESTURE_INTENT, {"intent": "stop"}, "palm"),
+                              (Ev.HUD_COMMAND, {"cmd": "stop"}, "HUD")):
+        for at in (0.1, 1.3, 1.93):
+            d = Desk(room(HIM), Clip(HIM))
+            await d.starts()
+            asked = []
+            d.bi._left_over = lambda now: asked.append(now)
+            d.t = 100.0 + at
+            await d.pub(ev, payload)
+            check(len(d.stops) == 1 and not asked, f"{name} {at} s into his voice: he stops, nothing is measured")
+            await d.close()
 
 
 # ── D11: the measurement ─────────────────────────────────────────────────────
@@ -405,7 +507,9 @@ def _run(fn):
 if __name__ == "__main__":
     for _fn in (t_a_name_pairs_with_stop_only, t_his_own_jarvis_stop_is_ignored, t_a_real_stop_passes,
                 t_without_an_answer_the_stop_counts, t_saying_it_again_always_works,
-                t_palm_and_hud_never_ask, t_the_measurement, t_what_he_played,
+                t_palm_and_hud_never_ask, t_early_in_his_voice_more_must_be_left,
+                t_early_and_measured_for_real, t_a_new_sentence_is_not_a_new_start,
+                t_said_again_after_an_early_no, t_palm_and_hud_early, t_the_measurement, t_what_he_played,
                 t_replay_through_the_real_model):
         _run(_fn)
     print("-" * 60)
