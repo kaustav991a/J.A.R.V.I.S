@@ -70,7 +70,7 @@ const HealthWidget = () => {
       <div className="health-progress-container">
         <div className="progress-label">DAILY GOAL: {stepGoal.toLocaleString()}</div>
         <div className="progress-track">
-          <div className="progress-fill" style={{ width: `${stepPercent}%` }}></div>
+          <div className="progress-fill" style={{ transform: `scaleX(${stepPercent / 100})` }}></div>
         </div>
       </div>
     </div>

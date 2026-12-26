@@ -20,7 +20,7 @@ $tg-na: #6b7785;
   z-index: 52;
   width: 280px;
   padding: 10px 8px;
-  border: 1px solid rgba(0, 229, 255, 0.28);
+  border: 1px solid var(--state-border);
   border-radius: 6px;
   background: var(--surface);
   color: #7fdfff;
@@ -28,10 +28,11 @@ $tg-na: #6b7785;
   letter-spacing: 0.02em;
   pointer-events: none;
   // Never `visibility` in here: it would keep them on screen while the desk locks.
-  transition: opacity 0.3s var(--ease-hud), transform 0.3s var(--ease-hud);
+  opacity: var(--periphery-opacity, 1); // less of it while nobody is at the desk
+  transition: opacity 0.9s var(--ease-hud), transform 0.3s var(--ease-hud), border-color 0.6s var(--ease-hud);
 
   // on the slot around them, while a stage has the screen
-  &--hidden & { opacity: 0; transform: translateX(-16px); }
+  &--hidden & { opacity: 0; transform: translateX(-16px); transition-duration: 0.3s; }
 
   &--empty { width: auto; color: $tg-na; border-color: rgba(120, 135, 150, 0.3); }
   &__none { text-transform: uppercase; }

@@ -43,6 +43,7 @@ export function initialState() {
       partial: "", final: "", latency: null,
       working: false,       // a turn is being worked on
       interrupted: false,   // he was just cut off; the pill says so for INTERRUPTED_MS
+      followup: null,       // FOLLOWUP_LISTENING with a time limit: {endsAt, total} in ms
     },
     speech: { speaking: false, utteranceId: null, text: "", interrupted: false },
     // The one line on screen: {who: "jarvis"|"user", text, provisional, ending} or null.
@@ -123,13 +124,28 @@ function isWorking(voiceState, status) {
   return NOT_WORKING.has(status) ? false : null;
 }
 
+/**
+ * How long he goes on listening after a reply. The HUD counts it down by itself from one
+ * `followup_remaining_ms`; a second frame in the same window must not refill the ring.
+ */
+function followupWindow(was, p, now) {
+  if (!p.state) return was;                       // a typed command, a task: not about the mic
+  if (p.state !== "FOLLOWUP_LISTENING") return null;
+  const ms = Number(p.followup_remaining_ms);
+  if (!(ms > 0)) return was;
+  return { endsAt: now + ms, total: Math.max(ms, was?.total ?? 0) };
+}
+
 /** The absence lock comes up or goes down. Going down collects what it covered. */
 function withLock(state, locked) {
   if (state.absenceLock === locked) return state;
   if (locked) return { ...state, absenceLock: true, lockSeq: state.seq, awayLog: null, caption: null };
   const lines = state.syslog.filter((l) => l.source === "alert" && l.id > state.lockSeq);
+  // Whoever unlocked it is at the desk. A code typed with the camera covered leaves the
+  // camera's last word at `left`, and it only speaks up on a change.
+  const vision = state.vision.presence?.event === "left" ? { ...state.vision, presence: null } : state.vision;
   // the first is why it locked, the last ones are the news
-  return { ...state, absenceLock: false, lockRefused: false, awayLog: lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines };
+  return { ...state, vision, absenceLock: false, lockRefused: false, awayLog: lines.length > 4 ? [lines[0], ...lines.slice(-3)] : lines };
 }
 
 function toolKey(frame, p) {
@@ -201,6 +217,7 @@ export function reducer(state, frame, now = Date.now()) {
           // a fresh turn starts with a clean partial transcript
           partial: p.state === "LISTENING" ? "" : state.voice.partial,
           interrupted: p.state === "INTERRUPTED" || state.voice.interrupted,
+          followup: followupWindow(state.voice.followup, p, now),
         },
       };
     }
@@ -403,9 +420,10 @@ export function reducer(state, frame, now = Date.now()) {
         ...state,
         link: { hello: false, schema: null },
         gesture: null,
+        screen: null,       // what he was looking at is no longer known
         caption: null,
         agent: state.agent.live ? { ...state.agent, live: null } : state.agent,
-        voice: { ...state.voice, state: "OFFLINE", status: "offline", working: false, interrupted: false },
+        voice: { ...state.voice, state: "OFFLINE", status: "offline", working: false, interrupted: false, followup: null },
         speech: { ...state.speech, speaking: false },
       };
     default:

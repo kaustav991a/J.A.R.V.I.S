@@ -2,11 +2,7 @@
 @use "../styles/tokens" as *;
 
 .gesture-chip {
-  position: fixed;
-  top: 16px;
-  left: 16px;
-  z-index: 55; // above HUD, below the guide panel (60) and modals
-  display: inline-flex;
+  display: inline-flex; // placed by .hud-chip-rail in App.scss
   align-items: center;
   gap: 7px;
   padding: 5px 10px;

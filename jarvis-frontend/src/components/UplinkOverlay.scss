@@ -11,7 +11,8 @@
   max-width: 100%;
   padding: 8px 16px;
   overflow: hidden;
-  border: 1px solid $border-subtle;
+  border: 1px solid var(--state-border);
+  transition: border-color 0.6s $ease-hud;
   border-radius: 6px;
   background: $surface;
   white-space: nowrap;

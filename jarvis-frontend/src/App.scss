@@ -20,6 +20,46 @@ body {
   background: $canvas;
 }
 
+/* What he is doing sets the colour of the room. .hud-root has no box of its own: it only
+   hands these down to the grid, the vignette, the rings and the panel borders. */
+.hud-root {
+  display: contents;
+  --lit-cyan: 1;
+  --lit-ice: 0;
+  --lit-amber: 0;
+  --lit-crimson: 0;
+  --periphery-opacity: 1;
+
+  &[data-voice-state="LISTENING"],
+  &[data-voice-state="FOLLOWUP_LISTENING"] {
+    --state-accent: #{$ice};
+    --state-border: #{rgba($ice, 0.34)};
+    --lit-cyan: 0;
+    --lit-ice: 1;
+  }
+
+  &[data-voice-state="THINKING"],
+  &[data-voice-state="EXECUTING"],
+  &[data-voice-state="INTERRUPTED"] {
+    --state-accent: #{$amber};
+    --state-border: #{rgba($amber, 0.34)};
+    --lit-cyan: 0;
+    --lit-amber: 1;
+  }
+
+  &[data-voice-state="LOCKDOWN"] {
+    --state-accent: #{$crimson};
+    --state-border: #{rgba($crimson, 0.4)};
+    --lit-cyan: 0;
+    --lit-crimson: 1;
+  }
+
+  /* Nobody at the desk: the readings step back. What he may be told does not. */
+  &[data-presence="away"] {
+    --periphery-opacity: 0.32;
+  }
+}
+
 .dashboard-container {
   height: 100vh;
   width: 100vw;
@@ -48,6 +88,37 @@ body {
     linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
   background-size: 56px 56px;
   transition: opacity 0.6s $ease-hud;
+}
+
+/* The state light: a vignette and a tint on the grid lines, painted once in each colour.
+   A change of state fades one out and the next one in, so nothing this size is ever
+   painted again. */
+@mixin room-light($c) {
+  background-image:
+    radial-gradient(ellipse farthest-corner at center, transparent 58%, rgba($c, 0.035) 72%, rgba($c, 0.13) 100%),
+    linear-gradient(rgba($c, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba($c, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 56px 56px, 56px 56px;
+}
+
+.dashboard-container__light {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0.8; /* what reduced motion is left with */
+  animation: vignettePulse 8s ease-in-out infinite;
+
+  i {
+    position: absolute;
+    inset: 0;
+    transition: opacity 0.9s $ease-hud;
+
+    &:nth-child(1) { @include room-light($cyan); opacity: var(--lit-cyan); }
+    &:nth-child(2) { @include room-light($ice); opacity: var(--lit-ice); }
+    &:nth-child(3) { @include room-light($amber); opacity: var(--lit-amber); }
+    &:nth-child(4) { @include room-light($crimson); opacity: var(--lit-crimson); }
+  }
 }
 
 .dashboard-container__main {
@@ -500,9 +571,12 @@ body {
 }
 
 .telemetry-bar-fill {
+  width: 100%;
   height: 100%;
   border-radius: 3px;
-  transition: width 1s cubic-bezier(0.4, 0, 0.2, 1), background 0.5s ease;
+  transform: scaleX(var(--fill, 0)); /* 0..1 */
+  transform-origin: left center;
+  transition: transform 1s $ease-hud, opacity 0.5s $ease-hud;
   box-shadow: 0 0 8px rgba(0, 255, 204, 0.3);
 }
 
@@ -858,10 +932,11 @@ body {
       overflow: hidden;
 
       .progress-fill {
+        width: 100%;
         height: 100%;
-        background: linear-gradient(90deg, #00ffcc, #00b3ff);
-        box-shadow: 0 0 8px rgba(0, 255, 204, 0.5);
-        transition: width 1s ease-out;
+        background: linear-gradient(90deg, $cyan, #00b3ff);
+        transform-origin: left center; /* HealthWidget sets scaleX(0..1) */
+        transition: transform 1s $ease-hud, opacity 0.5s $ease-hud;
       }
     }
   }
@@ -958,7 +1033,8 @@ body {
     width: 380px;
     height: 380px;
     border-radius: 50%;
-    border: 1px dashed rgba($cyan, 0.15);
+    border: 1px dashed color-mix(in srgb, var(--state-accent) 15%, transparent);
+    transition: border-color 0.6s $ease-hud;
     display: flex;
     justify-content: center;
     align-items: center;
@@ -970,8 +1046,10 @@ body {
       position: absolute;
       inset: -1px; /* over the border */
       border-radius: 50%;
-      border: 1px dashed rgba($cyan, 0.28);
-      box-shadow: 0 0 36px rgba($cyan, 0.12), inset 0 0 28px rgba($cyan, 0.1);
+      border: 1px dashed color-mix(in srgb, var(--state-accent) 28%, transparent);
+      box-shadow:
+        0 0 36px color-mix(in srgb, var(--state-accent) 12%, transparent),
+        inset 0 0 28px color-mix(in srgb, var(--state-accent) 10%, transparent);
       opacity: 0;
       pointer-events: none;
     }
@@ -1024,38 +1102,107 @@ body {
   }
 }
 
+/* HudReticle.jsx moves these with GSAP: transform and opacity, never the borders. */
 .hud-reticle {
   position: absolute;
   inset: 0;
   pointer-events: none;
 
+  &__frame {
+    position: absolute;
+    inset: 0;
+    opacity: 0.7;
+    will-change: transform, opacity;
+  }
+
   .ring {
+    --line: color-mix(in srgb, var(--state-accent) 60%, transparent);
     position: absolute;
     inset: 0;
     margin: auto;
     border-radius: 50%;
     border: 1px solid transparent;
     will-change: transform;
+    transition: border-color 0.6s $ease-hud;
   }
 
   .ring-1 {
     width: 320px;
     height: 320px;
-    border-top: 2px solid rgba(0, 255, 204, 0.6);
-    border-bottom: 2px solid rgba(0, 255, 204, 0.6);
+    border-block: 2px solid var(--line);
   }
 
   .ring-2 {
     width: 280px;
     height: 280px;
-    border-left: 2px dashed rgba(0, 255, 204, 0.4);
-    border-right: 2px dashed rgba(0, 255, 204, 0.4);
+    --line: color-mix(in srgb, var(--state-accent) 40%, transparent);
+    border-inline: 2px dashed var(--line);
   }
 
   .ring-3 {
     width: 360px;
     height: 360px;
-    border: 1px dotted rgba(0, 255, 204, 0.3);
+    --line: color-mix(in srgb, var(--state-accent) 30%, transparent);
+    border: 1px dotted var(--line);
+  }
+
+  /* Still listening after a reply: six blades stand open, just outside the band ring. */
+  &__aperture {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 304px;
+    height: 304px;
+    opacity: 0;
+
+    circle {
+      fill: none;
+      stroke: $ice;
+      stroke-width: 2.5;
+      stroke-linecap: round;
+    }
+  }
+
+  /* The time left of it. Each <span> shows one half of the circle, and the half ring
+     inside it turns out of view: first the right, then the left. */
+  &__countdown {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 342px;
+    height: 342px;
+    opacity: 0;
+    transition: opacity 0.35s $ease-hud;
+
+    &.is-counting { opacity: 0.9; }
+
+    span {
+      position: absolute;
+      inset: 0 0 0 50%;
+      overflow: hidden;
+    }
+
+    span + span { inset: 0 50% 0 0; }
+
+    i {
+      position: absolute;
+      top: 0;
+      right: 0;
+      width: 342px;
+      height: 342px;
+      box-sizing: border-box;
+      border: 2px solid transparent;
+      border-top-color: $ice;
+      border-right-color: $ice;
+      border-radius: 50%;
+      transform: rotate(45deg);
+    }
+
+    span + span i {
+      right: auto;
+      left: 0;
+      border-color: transparent transparent $ice $ice;
+    }
   }
 }
 
@@ -1065,9 +1212,10 @@ body {
   width: min(500px, calc(100vw - 48px));
   margin: 0;
   background: rgba(4, 18, 28, 0.95);
-  border: 1px solid rgba($cyan, 0.4);
-  border-left: 4px solid $cyan;
+  border: 1px solid var(--state-border);
+  border-left-color: var(--state-accent);
   padding: 10px 15px;
+  transition: border-color 0.6s $ease-hud;
 
   .log-header {
     font-size: $text-micro;
@@ -1160,8 +1308,8 @@ body {
   transform: translateX(-50%);
   width: 500px;
   background: $surface;
-  border: 1px solid rgba($cyan, 0.4);
-  border-top: 4px solid $crimson;
+  border: 1px solid var(--state-border);
+  border-top-color: var(--state-accent);
   border-radius: 4px 4px 15px 15px;
   padding: 20px;
   box-shadow:
@@ -1441,7 +1589,24 @@ body {
 }
 
 /* --- Tab navigation dots --- */
+.hud-chip-rail {
+  position: fixed;
+  top: 16px;
+  left: 16px;
+  z-index: 55; /* above the HUD, below the gesture guide (60) and modals */
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+  opacity: var(--periphery-opacity);
+  transition: opacity 0.9s $ease-hud;
+
+  > * { pointer-events: auto; }
+}
+
 .hud-tab-dots {
+  opacity: var(--periphery-opacity);
+  transition: opacity 0.9s $ease-hud, border-color 0.6s $ease-hud;
   position: absolute;
   bottom: 40px;
   left: 50%;
@@ -1452,7 +1617,7 @@ body {
   padding: 8px 16px;
   border-radius: 999px;
   background: $surface;
-  border: 1px solid rgba($cyan, 0.25);
+  border: 1px solid var(--state-border);
   z-index: 60;
 }
 
@@ -1496,7 +1661,7 @@ body {
   transform: translate(-50%, -60%) scale(1);
   transition:
     opacity 1.5s ease-in,
-    transform 2s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+    transform 2s var(--ease-hud);
 }
 
 .widget-sleep {
@@ -1629,21 +1794,10 @@ body {
   opacity: 0.8;
 }
 
-/* Vignette / Glowing Border: painted once, only its opacity moves. */
+/* The slow breath of .dashboard-container__light. */
 @keyframes vignettePulse {
   0%, 100% { opacity: 0.6; }
   50% { opacity: 1; }
-}
-
-.dashboard-container::after {
-  content: "";
-  position: absolute;
-  top: 0; left: 0; right: 0; bottom: 0;
-  pointer-events: none;
-  z-index: 1;
-  background: radial-gradient(ellipse farthest-corner at center, transparent 58%, rgba($cyan, 0.035) 72%, rgba($cyan, 0.13) 100%);
-  opacity: 0.8; /* what reduced motion is left with */
-  animation: vignettePulse 8s ease-in-out infinite;
 }
 
 /* Backend not running — explains ERR_CONNECTION_REFUSED */
@@ -1708,7 +1862,7 @@ body {
   max-width: min(640px, calc(100vw - 40px));
   padding: 12px 16px;
   background: $surface-raised; /* it opens over the telemetry gauges */
-  border: 1px solid rgba(80, 200, 255, 0.28);
+  border: 1px solid var(--state-border);
   border-radius: 6px;
   box-shadow:
     0 0 0 1px rgba(0, 255, 204, 0.06),
@@ -2284,7 +2438,10 @@ body {
    carry elements from opacity 0 to where they belong.
    ========================================================================== */
 @media (prefers-reduced-motion: reduce) {
-  .dashboard-container::after,
+  /* a ring that stands still tells the wrong time */
+  .hud-reticle__countdown { display: none; }
+
+  .dashboard-container__light,
   .hud-core-pulse-standby .hud-core-visual::after,
   .system-log-horizontal .pulse-dot,
   .system-log-horizontal .spinner-dot,

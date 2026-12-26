@@ -1,0 +1,42 @@
+// SCREEN CONTEXT CHIP: the program he is looking at. Stands beside the gesture chip, and
+// is quieter than it: a reading, not a button.
+@use "../styles/tokens" as *;
+
+.screen-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 220px;
+  padding: 5px 10px;
+  border: 1px solid var(--state-border);
+  border-radius: 999px;
+  background: $surface;
+  color: rgba(255, 255, 255, 0.72);
+  font: 500 var(--text-micro)/1 $font-display;
+  letter-spacing: 0.12em;
+  pointer-events: none;
+  transition: border-color 0.6s $ease-hud;
+
+  svg {
+    flex-shrink: 0;
+    color: var(--state-accent);
+  }
+
+  &__name {
+    // the line box is as tall as the letters: without this a Q or a J loses its foot
+    padding-block: 2px;
+    margin-block: -2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    animation: screenChipIn 0.35s $ease-hud;
+  }
+}
+
+@keyframes screenChipIn {
+  from { opacity: 0; transform: translateX(-4px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .screen-chip__name { animation: none; }
+}

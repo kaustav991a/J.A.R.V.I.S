@@ -29,6 +29,7 @@ import DataOverlay from "./components/DataOverlay";
 import ChatPanel from "./components/ChatPanel";
 import GestureGuide from "./components/GestureGuide";
 import GestureChip from "./components/GestureChip";
+import ScreenContextChip from "./components/ScreenContextChip";
 import AlertToasts from "./components/AlertToasts";
 import GestureCursor from "./components/GestureCursor";
 import AgentTrace from "./components/AgentTrace";
@@ -39,6 +40,7 @@ import ToolActivity from "./components/ToolActivity";
 import { API_BASE, WS_BASE } from "./api";
 import { jarvisBus } from "./bus";
 import { dispatchEvent, getSnapshot, useHudStore } from "./hudStore";
+import { visualState } from "./voiceVisual";
 import "./App.scss";
 
 // Background-worker lifecycle events broadcast by the Overnight Worker / Autopilot.
@@ -253,6 +255,8 @@ function App() {
   const voiceState = useHudStore((s) => s.voice.state);
   const absenceLocked = useHudStore((s) => s.absenceLock);
   const awayLog = useHudStore((s) => s.awayLog);     // set for 10 s after an unlock
+  // The camera saw him leave, and the desk is not locked yet (or never locks).
+  const isAway = useHudStore((s) => s.vision.presence?.event === "left" && !s.absenceLock);
   const [taskRefresh, setTaskRefresh] = useState(0);
 
   const socket = useRef(null);
@@ -818,8 +822,11 @@ function App() {
     status.startsWith("security_") ||
     hudPhase === "immersive";
 
+  // The orb's colour, the reticle's pace and the light on the panels all follow this one.
+  const visual = visualState(voiceState, status);
+
   return (
-    <>
+    <div className="hud-root" data-voice-state={visual} data-presence={isAway ? "away" : "present"}>
       <LockVeil locked={absenceLocked}>
       <AnimatePresence>
         {overlayData ? (
@@ -834,9 +841,9 @@ function App() {
       <div
         className={`dashboard-container hud-phase-${hudPhase} ${status === "offline" ? "power-down" : ""
           }`}
-        data-voice-state={voiceState}
       >
         <div className="dashboard-container__grid" aria-hidden />
+        <div className="dashboard-container__light" aria-hidden><i /><i /><i /><i /></div>
         <div className="dashboard-container__main">
           <FirstBootSequence
             isActive={isFirstBoot}
@@ -907,7 +914,7 @@ function App() {
             }}
           >
             <div className="hud-core-visual">
-              <HudReticle />
+              <HudReticle state={visual} paused={absenceLocked || activeTab === 1} />
               <div style={{ zIndex: 10, position: "relative" }}>
                 <Visualizer status={status} paused={absenceLocked || activeTab === 1} />
               </div>
@@ -1150,11 +1157,15 @@ function App() {
       {/* WP-3.3: HUD reticle from the gesture.cursor bus stream (click-through) */}
       <GestureCursor />
 
-      {/* G4: compact always-on gesture-state pill; click opens the guide */}
-      <GestureChip
-        gesture={gestureState}
-        onClick={() => setIsGestureGuideOpen(true)}
-      />
+      {/* Top left: what the hands and the screen are telling him */}
+      <div className="hud-chip-rail">
+        {/* G4: compact always-on gesture-state pill; click opens the guide */}
+        <GestureChip
+          gesture={gestureState}
+          onClick={() => setIsGestureGuideOpen(true)}
+        />
+        <ScreenContextChip />
+      </div>
 
       {/* Agentic core (phase 4): the ReAct trace, live, plus its confirm prompt.
           Renders only once frames arrive, so it is invisible unless
@@ -1297,7 +1308,7 @@ function App() {
         </div>
       </div>
       </LockVeil>
-    </>
+    </div>
   );
 }
 

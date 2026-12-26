@@ -99,7 +99,7 @@ export default function NotchView() {
       <div className="notch-drag" />
 
       <div className="notch-orb">
-        <Visualizer status={status} />
+        <Visualizer status={status} lite />
       </div>
 
       <div className="notch-info">

@@ -58,6 +58,11 @@ $ease-hud: cubic-bezier(0.16, 1, 0.3, 1);  // mirrors HUD_EASE in App.jsx
     --jarvis-crimson: #{$crimson};
     --jarvis-gold: #{$gold};
 
+    // What he is doing right now, as a colour. App.scss changes it on .hud-root with the
+    // voice state; the notch and sidecar windows have no such root and stay on this.
+    --state-accent: #{$cyan};
+    --state-border: #{rgba($cyan, 0.28)};
+
     --canvas: #{$canvas};
     --surface: #{$surface};
     --surface-raised: #{$surface-raised};
