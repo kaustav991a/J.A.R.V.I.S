@@ -4484,6 +4484,47 @@ the working tree was clean.
     turn_context_parallel 24.
   - **UNPROVED LIVE.** The next weather fault: a `[SENSORS]` line with
     `appid=<redacted>`.
+- **WP-4.8 desk gate PASSED, run 010607 (2026-12-27, 01:06 to 01:32, 2 turns).**
+  Closed on Kaustav's word and the review of this run. `feat/cloud-gateway` is
+  READY TO PUSH. The run was on `77959f0`. The log is
+  `jarvis-backend/logs/desk-20261227-010607.log`, cited as `N:` by `grep -n`
+  line. Steps 9 (TV on) and the Mousumi bridge were left out on purpose, see
+  the list at the end.
+  - **Stability: PASS.** One start, 0 restarts, 0 tracebacks, 0 lines
+    `HUD feed owner started`, a clean shutdown (`N:1495-1511`), nobody listens
+    on ports 8000 and 8009 after it.
+  - **Check 1, the "stepped away" line (`245c3b3`, `2f43b8a`): PASS.** It played
+    in full twice (`N:511`, `N:1480`), 0 self-cuts. Three words out of his own
+    voice were ignored the first time (`N:517`, `N:520`, `N:523`). Kaustav
+    checked SYSTEM_LOG by eye.
+  - **Check 2, "Jarvis, stop" (`245c3b3`): PASS on the second try.**
+    - `N:976`, 1.5 s after his first sound: "jarvis enough", `left_db` -8.4,
+      early limit -3.5, refused. `N:984`, 3.6 s later: "jarvis stop", 0.0, limit
+      -8, cut at `N:985`.
+    - An earlier answer was cut by "jarvis stop" at -0.4 (`N:875`), 11 s in.
+    - The new early limit has decided nothing live yet: -8.4 fails the old limit
+      of -8 as well. No real stop inside the first 2.5 s has been accepted live.
+  - **Check 3, the right-click on purpose (`f8f9047`): PASS, but hard to hit on
+    the taskbar.** One there: held 1.52 s, gap 0.11, typical 0.13, release 0.60
+    (`N:1398`). By place: 5 of 5 in the middle of the screen, 1 of 4 at the top
+    edge, 1 of 6 at the taskbar. The other holds ended as "fingers came apart".
+  - **Keys and logs (`77959f0`): PASS.** No key in the new desk log or JSONL.
+    The 120 commits not yet pushed have no key-shaped string but the made-up one
+    in `test_log_redact.py`, no `.env` and no log file. The weather key of
+    `N:3050` in run 122215 is not in them. The masked line itself was not seen
+    live: no weather request failed.
+  - **AFTER THE PUSH (none of these blocks it):**
+    - Right-click at the edges of the screen: the limit of 0.25 is too tight
+      there.
+    - A false stranger alarm again (`N:1335`), right after a face check that
+      knew him (`N:1328`, 0.422).
+    - Live checks still owed: Step 9 with the TV on (`fa57725`), the Mousumi
+      bridge, "I said fix the error" (`0c2ed99`), a real stop in the first
+      2.5 s of an answer.
+    - The weather request goes over `http`. It should be `https`.
+    - Keep `desk-20261225-004205.log` and `desk-20261226-122215.log` private,
+      the weather key is in both.
+    - A push redeploys the cloud gateway. Read `/health` after it.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
@@ -4929,7 +4970,8 @@ him at the desk.
 - Overlay placement (gauges bottom-left, tool cards top-right, toasts) was never
   seen in a browser.
 
-**WP-4.8 — owed, with him at the desk:** the ten-step script in
+**WP-4.8 — CLOSED 2026-12-27, run 010607 above.** As written in November: owed,
+with him at the desk, the ten-step script in
 `JARVIS_BLUEPRINT.md` §5 (WP-4.8), then every "still owed" list below it in this
 section. Measured numbers go here, not targets; a flag whose check fails stays off.
 
