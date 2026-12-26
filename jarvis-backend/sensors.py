@@ -4,6 +4,7 @@ import os
 from dotenv import load_dotenv
 
 from modules.config import get_settings
+from modules.log_redact import redact
 
 # --- CONFIGURATION ---
 load_dotenv(override=True)
@@ -34,10 +35,11 @@ async def get_weather_data():
             }
             return weather
         else:
-            print(f"[SENSORS] Weather API Error: {data.get('message')}")
+            print(f"[SENSORS] Weather API Error: {response.status_code} {redact(data.get('message'), API_KEY)}")
             return None
     except Exception as e:
-        print(f"[SENSORS] Connection Error: {e}")
+        # the text of a requests error has the whole URL, the key included
+        print(f"[SENSORS] Connection Error: {redact(e, API_KEY)}")
         return None
 
 _cpu_primed = False

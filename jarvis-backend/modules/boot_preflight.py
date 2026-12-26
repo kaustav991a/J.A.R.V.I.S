@@ -18,6 +18,8 @@ from __future__ import annotations
 import os
 import sys
 
+from modules.log_redact import redact
+
 # At least ONE name in each group must be set for that capability to work.
 REQUIRED_ANY: dict[str, list[str]] = {
     "LLM reasoning (primary — Groq)": ["GROQ_API_KEYS", "GROQ_API_KEY"],
@@ -353,7 +355,8 @@ def check_gemini_keys(env=None, fetch=None) -> list:
         except Exception as e:                          # noqa: BLE001
             kind = classify_credential_error(e) or "unreachable"
             out.append((n, kind,
-                        var + " | " + type(e).__name__ + ": " + str(e)[:100]))
+                        # a key urllib refuses comes back in the text of the error
+                        var + " | " + type(e).__name__ + ": " + redact(e, key)[:100]))
     return out
 
 

@@ -4455,6 +4455,35 @@ the working tree was clean.
   - **UNPROVED LIVE.** Leave the camera's view and stay silent: "I notice you've
     stepped away" ends by itself. Then "Jarvis, stop" about 2 s into an answer:
     he stops at the first or the second try. Read `early` and `left_db`.
+- **fix(security): no API key in a printed URL or request error.** Run 122215,
+  `N:3050`: the weather service timed out, and the key stood in the desk log.
+  - **What was wrong.** `requests` puts the whole path of a failed request in
+    the text of its error, `&appid=<the key>` included, and `sensors.py` printed
+    that text. The check of the Gemini keys at start had the same gap: a key
+    with a space in it is refused by `urllib`, and the error repeats it.
+  - **The fix.** `modules/log_redact.py`: `redact(error, KEY)` masks the value
+    of `appid`, `key`, `api_key`, `token` and the like wherever they stand, and
+    the key itself in any other place. Host, path, status and all other
+    parameters stay. Both places use it. A refused weather request now also
+    logs its status code, it had only the message.
+  - **Still to do by hand.**
+    - Two logs on this machine hold the key: `desk-20261225-004205.log` and
+      `desk-20261226-122215.log`, one line each. They are not in git and were
+      not changed. If one was ever shared, the key has to be replaced.
+    - The weather request goes over `http`, so the key crosses the network in
+      the clear. Not changed here.
+  - **Proof.** `test_log_redact.py`, 33/33, 12/33 on the code before. The error
+    texts are real ones, from a closed port of this machine. All keys are made
+    up.
+  - **Affected harnesses, all green:** absence_gate 80, ambient_presence 62,
+    boot_preflight 109, briefing_sources 44, briefing_truthfulness 48,
+    clock_sanity 20, config_log 39, governor 28, log_encoding 11,
+    nvidia_provider 51, partner_log_privacy 3, presence_grace 18,
+    proactive_return 29, proactive_rules 134, ram_budget 49,
+    return_greeting 22, runner_log_isolation 7, single_source 27,
+    turn_context_parallel 24.
+  - **UNPROVED LIVE.** The next weather fault: a `[SENSORS]` line with
+    `appid=<redacted>`.
 
 **Baseline, 2026-12-19, after the `test_dry_engine` fix:** `155/155 harnesses
 green | 6274 checks passed, 0 failed | 309.8s`, with no zero-check harness.
