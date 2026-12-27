@@ -657,7 +657,7 @@ def _split_long(piece: str, limit: int) -> list[str]:
 
 
 #: {"local": bool} for the utterance being spoken: one voice says all of it, except that the
-#: cloud voice takes over for the rest when the local one fails. None outside an utterance.
+#: other takes over for the rest when it fails. None outside an utterance.
 _line_voice: contextvars.ContextVar = contextvars.ContextVar("tts_line_voice", default=None)
 
 #: The _LiveAudio the running synthesis also reports its bytes to, or None.
@@ -705,22 +705,30 @@ def _note_net_split(asked_t: float, watched: Optional[_WatchedState], first_t: f
         into.update(split)
 
 
+#: No byte from the cloud voice for this long, connecting included: it is down. The slowest of
+#: 470 logged clips began after 4.3 s. edge_tts itself waits for ever once it is connected.
+_EDGE_SILENT_S = 8.0
+
+
 async def _synth_mp3(text: str, pitch: str, rate: str) -> bytes:
     """edge_tts → MP3 bytes, entirely in memory."""
     live = _live_sink.get()
+    now = asyncio.get_running_loop().time
 
     async def _once(**kw) -> bytes:
         buf = bytearray()
         com = edge_tts.Communicate(text, VOICE, **kw)
         watched, asked_t = _watch_connect(com), time.monotonic()
-        async for ch in com.stream():
-            if ch.get("type") == "audio":
-                first_t = None if buf else time.monotonic()
-                buf.extend(ch["data"])
-                if live is not None:
-                    live.received(buf)
-                if first_t is not None:
-                    _note_net_split(asked_t, watched, first_t)     # playback has it already
+        async with asyncio.timeout(_EDGE_SILENT_S) as silent:
+            async for ch in com.stream():
+                silent.reschedule(now() + _EDGE_SILENT_S)
+                if ch.get("type") == "audio":
+                    first_t = None if buf else time.monotonic()
+                    buf.extend(ch["data"])
+                    if live is not None:
+                        live.received(buf)
+                    if first_t is not None:
+                        _note_net_split(asked_t, watched, first_t)     # playback has it already
         if not buf:
             raise RuntimeError("edge_tts returned no audio")
         return bytes(buf)
@@ -733,6 +741,8 @@ async def _synth_mp3(text: str, pitch: str, rate: str) -> bytes:
             # go on where it broke off (_LiveAudio.received).
             print(f"[SPEAKER WARNING] TTS stream broke off mid-segment, asking again: {e}")
             return await _once(rate=rate, pitch=pitch)
+        if isinstance(e, TimeoutError):
+            raise                         # asking again would only double the silence
         print(f"[SPEAKER WARNING] TTS synthesis failed for segment, retrying with defaults: {e}")
         return await _once()
 
@@ -942,16 +952,17 @@ async def _pump_live(live: _LiveAudio, fetch: "asyncio.Task", text: str) -> None
 
 
 async def _finish_live(live: _LiveAudio, fetch: "asyncio.Task", text: str) -> None:
-    """The download ended: complete the clip, or say the line with the offline voice."""
+    """The download ended: complete the clip, or say the line with another voice."""
     import numpy as np
     clip = live.clip
     try:
         clip.mp3 = fetch.result()
         _note_cloud_voice_ok()
     except Exception as e:  # noqa: BLE001 -- both attempts broke off after he had begun
-        _note_offline_voice(e)
+        mine = await _stand_in(text, _emotion_baseline()[1], False, 0.0)
+        _note_offline_voice(e, mine is not None)
         try:
-            wav = await asyncio.to_thread(_offline_wav, text)
+            wav = mine.mp3 if mine is not None else await asyncio.to_thread(_offline_wav, text)
             rest = await asyncio.to_thread(_decode_native, wav)
             live.grow(np.concatenate([live.native, rest]))
         except Exception as e2:  # noqa: BLE001
@@ -1000,7 +1011,8 @@ def _decode_pcm16k(mp3: bytes):
 # endpoint answered every edge_tts request with HTTP 403 (edge-tts 7.2.8 was out
 # of date), each segment was "skipped (unsynthesisable)", and the turn carried on
 # as if it had been spoken. A voice assistant with no voice must not be a log
-# line. When the cloud voice fails, the same sentence is synthesised by the
+# line. When the cloud voice fails, the same sentence is synthesised on this
+# machine: by modules/kokoro_tts, which is loaded for it then, or else by the
 # Windows speech engine (SAPI) — worse voice, but audible — and the reason is
 # printed once per outage, loudly.
 _SAPI_RATE_HZ = 22050
@@ -1054,13 +1066,13 @@ def _offline_wav(text: str) -> bytes:
         return _sapi_wav(text)
 
 
-def _note_offline_voice(err: Exception) -> None:
+def _note_offline_voice(err: Exception, local: bool = False) -> None:
     global _offline_warned
     if _offline_warned:
         return
     _offline_warned = True
     print(f"[SPEAKER] ❌ CLOUD VOICE UNAVAILABLE ({type(err).__name__}: {str(err)[:90]}). "
-          f"Speaking with the offline Windows voice instead. If this is HTTP 403, "
+          f"Speaking with the {'local Kokoro' if local else 'offline Windows'} voice instead. If this is HTTP 403, "
           f"edge-tts is out of date: venv\\Scripts\\python.exe -m pip install -U edge-tts",
           flush=True)
     _slog.warn("cloud voice unavailable; offline voice in use",
@@ -1118,8 +1130,8 @@ def quiet_for() -> float:
 # WP-4.8 run 214046: "Yes, sir?" was synthesised by the cloud voice on EVERY
 # wake, and capture only opens once it has played, so whatever he said in the
 # synthesis wait was lost. These fixed lines are synthesised once (at boot, by
-# `prewarm_phrases`) and replayed from memory afterwards. Only a CLOUD clip is
-# kept: an offline-voice stand-in made during an outage is not frozen in.
+# `prewarm_phrases`) and replayed from memory afterwards. Only a clip in the voice
+# he is meant to have is kept: a stand-in made during an outage is not frozen in.
 CACHED_PHRASES = ("Yes, sir?", "Yes, Madam?")
 _PHRASE_CACHE: dict = {}
 
@@ -1152,13 +1164,13 @@ async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> 
     tts_decode_ms."""
     if text in CACHED_PHRASES:
         hit = _PHRASE_CACHE.get(text)
-        if hit is not None and (hit.local or not kokoro_tts.voice.wanted()):
+        if hit is not None and hit.local == kokoro_tts.voice.wanted():
             _tell_own_voice("clip_ready", hit, text)
             return hit
     clip = await _synth_clip_uncached(text, pitch, rate, timed)
     if getattr(clip, "live", None) is not None:
         return clip                       # _pump_live reports it as it grows
-    if text in CACHED_PHRASES and (clip.fmt == "mp3" or clip.local):
+    if text in CACHED_PHRASES and (clip.fmt == "mp3" or (clip.local and kokoro_tts.voice.wanted())):
         _PHRASE_CACHE[text] = clip
     _tell_own_voice("clip_ready", clip, text)
     return clip
@@ -1168,7 +1180,8 @@ async def _synth_local(text: str, rate: str, timed: bool) -> _Clip:
     """The clip from modules/kokoro_tts. It is complete, and goes the way a cloud clip goes
     that came whole: decoded once by the mixer that plays it, before it plays."""
     ms = _turn_timing.stopwatch()
-    wav = await kokoro_tts.voice.say(text, rate)
+    wav = kokoro_tts.join([await kokoro_tts.voice.say(part, rate)
+                           for part in _split_long(text, kokoro_tts.MAX_CHARS)])
     dec_ms = _turn_timing.stopwatch()
     pcm = await asyncio.to_thread(_decode_pcm16k, wav)
     if timed:
@@ -1177,9 +1190,20 @@ async def _synth_local(text: str, rate: str, timed: bool) -> _Clip:
     return _Clip(wav, pcm, max((len(wav) - 44) / (2.0 * kokoro_tts.RATE), 0.001), "wav", local=True)
 
 
+async def _stand_in(text: str, rate: str, timed: bool, lost_s: float) -> Optional[_Clip]:
+    """The cloud voice failed after `lost_s`: the clip from the local voice, or None."""
+    try:
+        if await kokoro_tts.voice.stand_in(lost_s):
+            return await _synth_local(text, rate, timed)
+    except Exception as e:  # noqa: BLE001 -- the Windows voice says it
+        _slog.warn("local voice failed; the Windows voice goes on", err=type(e).__name__)
+    return None
+
+
 async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = False) -> _Clip:
     line = _line_voice.get()
-    if line["local"] if line is not None else kokoro_tts.voice.wanted():
+    tried = line["local"] if line is not None else kokoro_tts.voice.leads()
+    if tried:
         try:
             return await _synth_local(text, rate, timed)
         except Exception as e:  # noqa: BLE001 -- the cloud voice says it
@@ -1200,6 +1224,8 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
         if kokoro_tts.engine() == "sapi":
             raise _SapiChosen()
         live, audio = await _fetch(text, pitch, rate)
+        if line is not None:
+            line["local"] = False
         if live is not None:
             if timed:
                 _note_net(live.net_ms)
@@ -1209,6 +1235,16 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
     except asyncio.CancelledError:
         raise
     except Exception as e:
+        if not (tried or isinstance(e, _SapiChosen)):
+            lost_ms = _net_ms()
+            mine = await _stand_in(text, rate, timed, lost_ms / 1000.0)
+            if line is not None:
+                line["local"] = mine is not None
+            if mine is not None:
+                if timed:
+                    _note_net(lost_ms)
+                _note_offline_voice(e, True)
+                return mine
         # Raises too when there is no offline voice either; the caller then
         # reports the segment as skipped, as before.
         audio = await asyncio.to_thread(_offline_wav, text)
@@ -1389,7 +1425,7 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
     q: asyncio.Queue = asyncio.Queue()
     synth_tasks: list = []
     first_synth = [True]
-    line = {"local": kokoro_tts.voice.wanted()}
+    line = {"local": kokoro_tts.voice.leads()}
     _line_voice.set(line)                 # before the tasks below, which copy it
 
     def spawn(item: _Item):

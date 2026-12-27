@@ -1291,9 +1291,10 @@ async def lifespan(app: FastAPI):
     stall_monitor.mark("lifespan: startup")
     set_app_loop(asyncio.get_running_loop())
 
-    # His own voice loads while everything else boots. The end of the load stops every
-    # other thread for a second, so it should be over before the microphone opens. Serving
-    # only: a harness that runs lifespan must not load a model.
+    # By default this loads nothing: it allows the local voice to be loaded when the cloud
+    # voice fails. With JARVIS_TTS_ENGINE=auto or kokoro it loads now, and the end of the
+    # load stops every other thread for a second, so it should be over before the microphone
+    # opens. Serving only: a harness that runs lifespan must not load a model.
     from modules import kokoro_tts
     if stall_monitor.is_server_process():
         kokoro_tts.voice.start()

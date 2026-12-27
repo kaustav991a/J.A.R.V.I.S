@@ -1,6 +1,7 @@
 import modules.utf8_stdout  # noqa: F401  -- must be first
 """
-test_kokoro_tts.py - the voice made on this machine, and what stands in for it (M1B.2).
+test_kokoro_tts.py - the voice made on this machine: as a stand-in for the cloud voice, which
+is the default (M1B.3), and as his own voice (M1B.2).
 
 Real: modules/kokoro_tts, the speech engine, the mixer (SDL writes to nowhere), the level
 meter, the AEC reference. Not real: the model (a tone of the right length), the cloud voice
@@ -45,7 +46,8 @@ from modules import kokoro_tts, ram_budget  # noqa: E402
 
 LINE = "All systems are ready now. The lights are off."
 ONE, TWO = "All systems are ready now.", "The lights are off."
-VARS = ("JARVIS_TTS_ENGINE", "JARVIS_KOKORO_VOICE", "JARVIS_KOKORO_SPEED", "JARVIS_TTS_LEGACY")
+VARS = ("JARVIS_TTS_ENGINE", "JARVIS_KOKORO_VOICE", "JARVIS_KOKORO_SPEED", "JARVIS_TTS_LEGACY",
+        "JARVIS_KOKORO_PRONUNCIATIONS")
 _OUT = sys.stdout                       # a Desk catches what is printed inside it
 _checks = 0
 _fails: list[str] = []
@@ -102,15 +104,18 @@ class Engine:
 
 
 class Desk:
-    """speaker.py with the fakes in place, and everything put back afterwards."""
+    """speaker.py with the fakes in place, and everything put back afterwards. The local voice
+    is his own (auto) unless tts_engine says otherwise; None = the variable is not set."""
 
     def __init__(self, free_mb=6000, files=True, cloud=True, start=True, engine=Engine, pauses=(), **env):
         self.pauses = pauses                # none, or each sentence costs the harness 0.25 s
+        env = {n: v for n, v in {"tts_engine": "auto", **env}.items() if v is not None}
+        self.edge_takes, self.read = 0.0, []
         self.free_mb, self.files, self.cloud, self.start = free_mb, files, cloud, start
         self.engine, self.env, self.edge, self.sapi, self.log = engine, env, [], [], io.StringIO()
 
     def __enter__(self):
-        self.saved = [(kokoro_tts, n, getattr(kokoro_tts, n)) for n in ("_Engine", "_into_cache", "MODEL", "VOICES", "voice", "_PAUSE_S")]
+        self.saved = [(kokoro_tts, n, getattr(kokoro_tts, n)) for n in ("_Engine", "_into_cache", "MODEL", "VOICES", "voice", "_PAUSE_S", "READ_WAIT_S", "WAIT_S", "RETRY_S")]
         self.saved += [(ram_budget, "available_gb", ram_budget.available_gb)]
         self.saved += [(speaker, n, getattr(speaker, n)) for n in ("_synth_mp3", "_offline_wav", "_offline_warned", "_publish_level", "push_reference_pcm")]
         self.saved += [(speaker._PygameOutput, "_prepad_ms", speaker._PygameOutput._prepad_ms)]
@@ -120,7 +125,7 @@ class Desk:
         there = Path(_TMP.name) / "model.bin"
         there.write_bytes(b"x")
         gone = Path(_TMP.name) / "not-there.onnx"
-        kokoro_tts._Engine, kokoro_tts._into_cache = self.engine, lambda p: None
+        kokoro_tts._Engine, kokoro_tts._into_cache = self.engine, self.read.append
         kokoro_tts.MODEL, kokoro_tts.VOICES = (there if self.files else gone), there
         kokoro_tts.voice = kokoro_tts.LocalVoice()
         ram_budget.available_gb = lambda: self.free_mb / 1024
@@ -132,6 +137,7 @@ class Desk:
 
         async def edge(text, pitch, rate):
             self.edge.append(text)
+            await asyncio.sleep(self.edge_takes)
             if not self.cloud:
                 raise RuntimeError("no cloud today")
             return wav_of(tone(0.06, 300.0))
@@ -182,7 +188,7 @@ def t_auto_uses_the_local_voice():
 
 
 def t_who_speaks_for_each_choice():
-    for choice, who in (("kokoro", "local"), ("AUTO", "local"), ("edge", "edge"), ("sapi", "sapi"), ("", "local"), ("nonsense", "local")):
+    for choice, who in (("kokoro", "local"), ("AUTO", "local"), ("edge", "edge"), ("sapi", "sapi"), (None, "edge"), ("", "edge"), ("nonsense", "edge")):
         with Desk(tts_engine=choice) as d:
             d.say()
             said = {"local": d.local, "edge": d.edge, "sapi": d.sapi}
@@ -190,8 +196,200 @@ def t_who_speaks_for_each_choice():
             if who != "local":
                 check(Engine.made == [], f"{choice!r}: no model is loaded")
             check("UNAVAILABLE" not in d.log.getvalue(), f"{choice!r}: nothing is reported as an outage")
-    with Desk(tts_legacy="1") as d:
-        check(Engine.made == [] and not d.voice.wanted(), "the old pipeline cannot use it, so it is not loaded")
+    with Desk(tts_legacy="1", cloud=False) as d:
+        d.say(ONE)
+        check(Engine.made == [] and not d.voice.wanted(), "the old pipeline cannot use it, so it is never loaded")
+    with Desk(tts_engine="sapi", cloud=False) as d:
+        d.say(ONE)
+        check(Engine.made == [] and d.edge == [], "nor when Windows is meant to speak")
+
+
+def t_by_default_nothing_is_loaded_until_the_cloud_voice_fails():
+    asked = []
+    real = ram_budget.can_load_local_model
+    ram_budget.can_load_local_model = lambda ram, vram=0: asked.append((ram, vram)) or real(ram, vram)
+    try:
+        with Desk(tts_engine=None) as d:
+            d.say()
+            check(d.edge == [ONE, TWO] and d.sapi == [], f"Edge says it ({d.edge})")
+            check(Engine.made == [] and d.read == [] and asked == [] and d.voice._loading is None and d.voice._pool is None,
+                  "no model, no file, no thread, no question about RAM")
+            d.cloud = False
+            d.edge.clear()
+            d.say()
+            check(d.local == [ONE, TWO] and d.sapi == [], f"Edge fails: George says the same line ({d.local}, {d.sapi})")
+            check(len(Engine.made) == 1 and asked == [(kokoro_tts.NEED_RAM_MB, 0)], f"loaded once, after the guard agreed ({len(Engine.made)}, {asked})")
+            log = d.log.getvalue()
+            check(log.count("CLOUD VOICE UNAVAILABLE") == 1 and "local Kokoro voice" in log, "the log says so, once, and who speaks")
+            check(log.count("first_clip=") == 1, "with the time of his first clip")
+            d.edge.clear()
+            d.say()
+            check(d.edge == [ONE] or d.edge == [ONE, TWO], f"the next line asks Edge first ({d.edge})")
+            check(d.local[2:] == [ONE, TWO] and len(Engine.made) == 1, "and the model is still there when that fails")
+            d.cloud = True
+            d.edge.clear()
+            d.say()
+            check(d.edge == [ONE, TWO] and len(d.local) == 4, f"Edge is back: Edge says all of it ({d.edge})")
+            check("answering again" in d.log.getvalue(), "and the log says that too")
+    finally:
+        ram_budget.can_load_local_model = real
+
+
+def t_no_stand_in_either_then_windows():
+    for label, kw, why in (("RAM is tight", dict(free_mb=1500), "[RAM] local model not loaded"), ("no model file", dict(files=False), "not in models/kokoro")):
+        with Desk(tts_engine=None, cloud=False, **kw) as d:
+            d.say()
+            d.say(ONE)
+            check(d.sapi == [ONE, TWO, ONE] and Engine.made == [], f"{label}: Windows says it ({d.sapi})")
+            check(d.log.getvalue().count(why) == 1, f"{label}: tried once, not for every sentence")
+            check("offline Windows voice" in d.log.getvalue(), f"{label}: the log names Windows")
+            d.free_mb, kokoro_tts.MODEL, kokoro_tts.RETRY_S = 6000, kokoro_tts.VOICES, 0.0
+            d.say(ONE)
+            check(d.local == [ONE] and len(d.sapi) == 3, f"{label}: tried again later, and there he is ({d.local})")
+    with Desk(tts_engine=None, cloud=False) as d:
+        Engine.broken = RuntimeError("bad day")
+        d.say(ONE)
+        check(d.sapi == [ONE] and Engine.made[-1].asked[1:] == [] and "kokoro not used" in d.log.getvalue(), "the model does not work: Windows")
+    with Desk(tts_engine=None, cloud=False) as d:
+        d.voice._begin()
+        d.voice._loading.result(5)
+        Engine.broken = RuntimeError("bad day")
+        d.say(ONE)
+        check(d.sapi == [ONE] and d.local == [ONE], f"it fails as well: Windows, after one attempt ({d.local}, {d.sapi})")
+    with Desk(tts_engine=None, cloud=False, start=False) as d:
+        d.say(ONE)
+        check(d.sapi == [ONE] and Engine.made == [] and d.read == [], "nobody called start(), as in every other harness: no file is looked at")
+    with Desk(cloud=False) as d:
+        Engine.broken = RuntimeError("bad day")
+        d.say(ONE)
+        check(d.sapi == [ONE] and d.local == [ONE], f"auto: the voice that has just failed is not asked again ({d.local})")
+
+
+def t_a_slow_load_does_not_keep_him_silent():
+    class Slow(Engine):
+        def __init__(self):
+            time.sleep(0.6)
+            super().__init__()
+    with Desk(tts_engine=None, cloud=False, engine=Slow) as d:
+        kokoro_tts.READ_WAIT_S = 0.1
+        d.say(ONE)
+        check(d.local == [ONE] and d.sapi == [], f"the file was in memory: worth waiting for ({d.local}, {d.sapi})")
+    with Desk(tts_engine=None, cloud=False) as d:
+        kokoro_tts.READ_WAIT_S, kokoro_tts._into_cache = 0.1, lambda path: time.sleep(0.8)
+        t = time.monotonic()
+        d.say(ONE)
+        took = time.monotonic() - t
+        check(d.sapi == [ONE] and took < 0.6, f"it comes from a slow disk: Windows speaks at once ({took:.2f} s)")
+        asyncio.run(d.voice.settled())
+        d.say(TWO)
+        check(d.local == [TWO] and d.sapi == [ONE], f"and the next line is George's ({d.local})")
+    with Desk(tts_engine=None, cloud=False, engine=Slow) as d:
+        kokoro_tts.READ_WAIT_S = kokoro_tts.WAIT_S = 0.2
+        t = time.monotonic()
+        d.say(ONE)
+        took = time.monotonic() - t
+        check(d.sapi == [ONE] and took < 0.55, f"Windows speaks after WAIT_S ({took:.2f} s)")
+        asyncio.run(d.voice.settled())
+        d.say(TWO)
+        check(d.local == [TWO] and d.sapi == [ONE], f"the next line is George's ({d.local})")
+    with Desk(tts_engine=None, cloud=False, engine=Slow) as d:
+        async def go():
+            task = asyncio.ensure_future(speaker.speak_text(ONE))
+            await asyncio.sleep(0.2)
+            t = time.monotonic()
+            speaker.stop_audio("voice")
+            await asyncio.wait_for(task, 2)
+            return time.monotonic() - t
+        back = asyncio.run(go())
+        check(back < 0.15 and d.sapi == [], f"a stop while it loads is obeyed at once ({back * 1000:.0f} ms)")
+        asyncio.run(d.voice.settled())
+        check(d.local == [], "and nothing is said afterwards")
+    with Desk(tts_engine=None, cloud=False, engine=Slow) as d:
+        async def leave():
+            task = asyncio.ensure_future(speaker.speak_text(ONE))
+            await asyncio.sleep(0.2)
+            await asyncio.to_thread(d.voice.unload)
+            await asyncio.wait_for(task, 2)
+        asyncio.run(leave())
+        check(d.local == [] and d.voice._engine is None and d.voice._pool is None, "the server stops during the load: nothing stays")
+
+
+def t_a_cloud_that_only_times_out_is_left_alone_for_a_while():
+    with Desk(tts_engine=None, cloud=False) as d:
+        d.edge_takes = 0.1
+        d.say(ONE)
+        check(d.voice.leads() and not d.voice.wanted(), "0.1 s were lost: he leads for 1 s")
+        d.edge.clear()
+        d.say()
+        check(d.edge == [] and d.local == [ONE, ONE, TWO], f"nobody waits for Edge again ({d.edge}, {d.local})")
+        d.cloud, d.voice._hold_t = True, time.monotonic()
+        d.say(ONE)
+        check(d.edge == [ONE], "then Edge is asked, and says it")
+        asyncio.run(d.voice.stand_in(1000.0))
+        check(119 < d.voice._hold_t - time.monotonic() <= kokoro_tts.HOLD_MAX_S, "two minutes at most")
+
+
+def t_a_silent_cloud_is_a_failed_cloud():
+    def cloud(*steps):
+        """Each attempt: how many pieces come before it goes silent."""
+        steps, tries = list(steps), []
+
+        class Comm:
+            def __init__(self, text, voice, **kw):
+                self.n = steps.pop(0)
+                tries.append(kw)
+
+            async def stream(self):
+                for _ in range(self.n):
+                    yield {"type": "audio", "data": b"x" * 10}
+                await asyncio.sleep(30)
+        return Comm, tries
+
+    real, limit = speaker.edge_tts.Communicate, speaker._EDGE_SILENT_S
+    speaker._EDGE_SILENT_S = 0.1
+    try:
+        for n in (0, 3):
+            speaker.edge_tts.Communicate, tries = cloud(n, n)
+            t, got = time.monotonic(), None
+            try:
+                asyncio.run(asyncio.wait_for(speaker._synth_mp3(ONE, "+0Hz", "+0%"), 5))
+            except Exception as e:  # noqa: BLE001
+                got = type(e)
+            check(got is TimeoutError and time.monotonic() - t < 1 and len(tries) == 1, f"silent after {n} pieces: given up once, not asked twice ({got}, {len(tries)})")
+    finally:
+        speaker.edge_tts.Communicate, speaker._EDGE_SILENT_S = real, limit
+    check(limit > 4.4, "the limit is longer than the slowest clip in the logs")
+
+
+def t_the_cloud_breaks_off_in_the_middle():
+    with Desk(tts_engine=None, cloud=False) as d:
+        async def go():
+            live = speaker._LiveAudio()
+            live.clip = speaker._Clip(b"", live.ref, 1.0)
+            fetch = asyncio.get_running_loop().create_future()
+            fetch.set_exception(RuntimeError("socket closed"))
+            await speaker._finish_live(live, fetch, ONE)
+            return len(live.native) / live.freq
+        heard = asyncio.run(go())
+        check(d.local == [ONE] and d.sapi == [] and heard > 0.05, f"George says the line, not Windows ({d.local}, {d.sapi}, {heard:.2f} s)")
+
+
+def t_names_are_said_with_a_ch():
+    s = kokoro_tts.spoken
+    for word, want in (("Achha", "Atcha"), ("Acchha", "Atcha"), ("Pichhola", "Pitchola"), ("Chhota", "Chota"), ("Panchhi", "Panchi"),
+                       ("Kutchh", "Kutch"), ("ACHHA", "ATCHA"), ("CHHOTA", "CHOTA"), ("Archive", "Archive"), ("much", "much")):
+        check(s(word) == want, f"{word} is read as {want} ({s(word)})")
+    with Desk(tts_engine=None, cloud=False, kokoro_pronunciations="Pichhola = Pitch-ola; Goa=Go-ah;;broken;=x;y=; C+=C plus") as d:
+        d.say("Pichhola's lake, goa and Goan C+ food.")
+        check(" ".join(d.local) == "Pitch-ola's lake, Go-ah and Goan C plus food.", f"the owner's own list comes first, whole words only ({d.local})")
+        check("Pichhola's lake" in d.log.getvalue() and "Pitch-ola" not in d.log.getvalue(), "the log keeps the real spelling")
+    with Desk(cloud=True, tts_engine=None) as d:
+        d.say("Achha, Sir.")
+        check(d.edge == ["Achha, Sir."], "Edge gets the real spelling, it needs no help")
+    source = (HERE / "modules" / "kokoro_tts.py").read_text(encoding="utf-8").lower()
+    import sensors
+    from background_monitor import OWNER_NAME
+    check(sensors.home_city().lower() not in source and OWNER_NAME.lower() not in source, "no name and no home town is in the source")
 
 
 def t_when_it_may_not_be_loaded_edge_speaks():
@@ -377,6 +575,16 @@ def t_the_wake_answer_is_kept_in_his_voice():
         check(n == 2 and d.local == list(speaker.CACHED_PHRASES) and d.edge == [], f"'Yes, sir?' is made by the local voice ({n}, {d.local})")
         d.say("Yes, sir?")
         check(len(d.local) == 2, "and played from memory")
+    with Desk(tts_engine=None) as d:
+        asyncio.run(speaker.prewarm_phrases())
+        d.cloud, d.edge_takes = False, 0.1
+        d.say(ONE)
+        d.edge.clear()
+        d.say("Yes, sir?")
+        check(d.voice.leads() and d.local == [ONE] and d.edge == [], f"in an outage Edge's copy is still played ({d.local}, {d.edge})")
+        speaker._PHRASE_CACHE.clear()
+        d.say("Yes, sir?")
+        check(d.local[-1] == "Yes, sir?" and not speaker._PHRASE_CACHE, "a copy by the stand-in is said, but not kept")
     with Desk(start=False) as d:
         asyncio.run(speaker.prewarm_phrases())
         check(d.edge == list(speaker.CACHED_PHRASES), "without the local voice it is Edge's")
@@ -400,6 +608,12 @@ def t_long_lines_and_spelling():
     with Desk(tts_engine="edge") as d:
         d.say(long)
         check(len(d.edge) == 2, f"Edge gets what it always got ({[len(x) for x in d.edge]})")
+    with Desk(tts_engine="edge", cloud=False) as d:
+        got = asyncio.run(speaker._synth_clip(long, "+0Hz", "+0%"))
+        with wave.open(io.BytesIO(got.mp3)) as w:
+            n = w.getnframes()
+        check(len(d.local) > 1 and max(map(len, d.local)) <= kokoro_tts.MAX_CHARS and " ".join(d.local) == long, f"a long line that Edge fails is cut up too ({[len(x) for x in d.local]})")
+        check(abs(n - len(d.local) * 0.06 * kokoro_tts.RATE) < 5 and abs(got.duration - n / kokoro_tts.RATE) < 0.001, f"and is one clip again ({n})")
     with Desk() as d:
         d.say("I am J.A.R.V.I.S. at 12 km/h.")
         check(d.local == ["I am Jarvis at 12 kilometres an hour."] or d.local == ["I am Jarvis", "at 12 kilometres an hour."], f"he does not spell his name ({d.local})")
@@ -410,11 +624,11 @@ def t_main_starts_and_ends_it():
     guarded = [n for n in life.body if isinstance(n, ast.If) and "is_server_process" in ast.unparse(n.test)
                and "kokoro_tts.voice.start()" in ast.unparse(n)]
     text = ast.unparse(life)
-    check(len(guarded) == 1 and text.count("kokoro_tts.voice.start()") == 1, "it is loaded once at boot, by the server only")
+    check(len(guarded) == 1 and text.count("kokoro_tts.voice.start()") == 1, "start() is called once at boot, by the server only")
     check(text.index("kokoro_tts.voice.start()") < text.index("_build_voice_session("), "before the microphone opens")
     check(text.index("_VOICE_SESSION.close()") < text.index("kokoro_tts.voice.unload"), "and unloaded after the voice session")
     ignored = (HERE.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
-    check("jarvis-backend/models/kokoro/" in ignored and "jarvis-backend/logs/" in ignored, "git ignores the model and the auditions")
+    check({"jarvis-backend/models/kokoro/", "jarvis-backend/models/whisper/", "jarvis-backend/logs/"} <= set(ignored), "git ignores the models and the auditions")
 
 
 if __name__ == "__main__":

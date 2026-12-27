@@ -37,7 +37,7 @@ TTS_ENGINES = ("auto", "kokoro", "edge", "sapi")
 
 def _tts_engine(value: Any) -> str:
     name = str(value or "").strip().lower()
-    return name if name in TTS_ENGINES else "auto"
+    return name if name in TTS_ENGINES else "edge"
 
 
 def _kokoro_voice(value: Any) -> str:
@@ -89,9 +89,10 @@ class Settings(BaseSettings):
     jarvis_stream_turn: bool = True                        # WP-2.6: False = one-shot process_command on the voice door
     jarvis_tts_voice: str = "en-GB-RyanNeural"
     # M1B.2, modules/kokoro_tts.py: the voice made on this machine, and what stands in for it
-    jarvis_tts_engine: Annotated[str, BeforeValidator(_tts_engine)] = "auto"
+    jarvis_tts_engine: Annotated[str, BeforeValidator(_tts_engine)] = "edge"
     jarvis_kokoro_voice: Annotated[str, BeforeValidator(_kokoro_voice)] = "bm_george"
     jarvis_kokoro_speed: Annotated[float, BeforeValidator(_kokoro_speed)] = 1.0
+    jarvis_kokoro_pronunciations: str = ""                 # "Word=Respelling; Other=Respelling"
     jarvis_audio_in_device: str = ""                       # empty = system default
     # eyes
     jarvis_cam_sources: str = ""
