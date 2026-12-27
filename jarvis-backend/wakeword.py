@@ -145,8 +145,10 @@ def wait_for_wake_word(should_abort=None):
             # The legacy loop below chimes on a hit; this path never did, so on a
             # KWS box "wake up" was acknowledged by nothing at all.
             try:
+                from modules import absence_lock
                 from modules.sfx_manager import play_sfx
-                play_sfx("wake")
+                if not absence_lock.soft_locked():       # main.py refuses that wake
+                    play_sfx("wake")
             except Exception:
                 pass
             return val
@@ -253,7 +255,7 @@ def _chime_when_called() -> None:
     refused, and nobody who is meant to hear it is there."""
     try:
         from modules import absence_lock
-        if absence_lock.LOCK.up:
+        if absence_lock.desk_locked():
             return
         from modules.sfx_manager import play_sfx
         play_sfx("wake")

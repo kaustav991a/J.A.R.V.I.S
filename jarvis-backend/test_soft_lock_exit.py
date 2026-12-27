@@ -210,7 +210,7 @@ def test_the_overlay_still_names_its_exits():
     """F-25's lesson, which this must not undo: every exit that exists is on the
     screen. The person standing there cannot grep the source."""
     src = (HERE / "lock_overlay.py").read_text(encoding="utf-8")
-    check("auto lock off" in src, "the spoken exit is still offered")
+    check('send "unlock the desk"' in src, "the exit from his phone is offered")
     check("admin override code works here too" in src,
           "and the newly-accepted code is ANNOUNCED — an exit he does not know "
           "about is one he does not have")

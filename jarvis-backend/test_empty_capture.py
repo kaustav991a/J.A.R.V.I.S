@@ -522,8 +522,8 @@ async def t_speech_without_a_transcript_is_answered_once():
         check(said == [MISSED], f"...also when each line of his still rings in the room ({said})")
         said = await conversation(ear, [(SPEECH, ""), (SPEECH, ""), (SPEECH, "hide the chat"),
                                         (SPEECH, ""), (SPEECH, "")])
-        check(said == [MISSED, "Transcript hidden, Sir.", MISSED] or said == [MISSED, MISSED, "Transcript hidden, Sir."],
-              f"a turn that lands earns the next miss its own answer ({said})")
+        check(said == [MISSED, "Transcript hidden, Sir."],
+              f"after a turn that lands he was not called, so a miss is a cough (run 171716) ({said})")
         said = await conversation(ear, [(SPEECH, ""), (SILENCE, ""), "wake", (SPEECH, "")])
         check(said == [MISSED, "Yes, sir?", MISSED], f"so does calling him again ({said})")
         said = await conversation(ear, [(SPEECH, "")], user="MOUSUMI")

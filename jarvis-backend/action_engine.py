@@ -19,6 +19,7 @@ from pydantic import BaseModel, ValidationError, ConfigDict
 import memory 
 from ddgs import DDGS 
 import platform
+from modules import home_weather
 from modules.gmail_agent import GmailAgent
 from modules.file_agent import FileAgent
 from modules.health_agent import HealthAgent
@@ -3198,6 +3199,10 @@ class ActionEngine:
         """
         if not query or not str(query).strip():
             return "No search query provided, Sir."
+        # "weather today" names no place, and the web answers for any (run 171716: Jakarta)
+        measured, query = home_weather.look_up(str(query))
+        if measured:
+            return measured
         api_key = os.getenv("TAVILY_API_KEY")
         if not api_key:
             return "TAVILY_UNCONFIGURED"
@@ -3253,6 +3258,9 @@ class ActionEngine:
 
     def _web_search(self, query: str) -> str:
         print(f"[ACTION ENGINE] Initiating research for: {query}")
+        measured, query = home_weather.look_up(str(query or ""))
+        if measured:
+            return measured
         # Phase 3: prefer Tavily for speed/quality when configured; fall back to DDGS.
         if os.getenv("TAVILY_API_KEY"):
             tav = self._tavily_search(query)

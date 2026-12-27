@@ -17,10 +17,12 @@ JARVIS_AUTO_LOCK governs the idle/away timer and nothing else: an explicit
 "lock the screen" is not the timer, and is honoured whatever that flag says.
 
 Ways out of a lock raised here (all of them work with the camera off):
-    * say "unlock the desk"            -> action `unlock_desk` -> `release()`
     * type JARVIS_UNLOCK_CODE + Enter  -> the overlay exits by itself
+    * "unlock the desk" from his phone -> action `unlock_desk` -> `release()`
     * Ctrl+Alt+Shift+U                 -> the overlay's panic chord, always on
     * the backend exiting             -> stdin EOF closes the overlay
+Not by voice since run 171716: anybody in the room can say "unlock the desk"
+(absence_lock.desk_locked is the gate).
 
 `spawn` is injectable so the tests raise no window.
 """
@@ -69,8 +71,8 @@ def engage(spawn: Optional[Callable[[], Any]] = None) -> "tuple[bool, str]":
             return False, f"I could not raise the lock screen, Sir: {exc}"
     print("[SOFT LOCK] desk soft-locked on an explicit command.", flush=True)
     has_code = bool((os.getenv("JARVIS_UNLOCK_CODE", "") or "").strip())
-    way_out = ("say 'unlock the desk', type your unlock code, or press Control Alt Shift U"
-               if has_code else "say 'unlock the desk', or press Control Alt Shift U")
+    way_out = ("type your unlock code, or press Control Alt Shift U"
+               if has_code else "press Control Alt Shift U")
     return True, f"Desk locked, Sir. To unlock, {way_out}."
 
 

@@ -195,7 +195,7 @@ def t_he_goes_on_without_the_wake_word():
         r = guard.talk([WEATHER, "and tomorrow"])
         check(r.asked == [WEATHER, "and tomorrow"], f"the second line needs no wake word ({r.asked})")
         check(windows(r) == [14000, 14000], f"one frame for each window, with its length ({windows(r)})")
-        check([sorted(k) for k in r.captures[:3]] == [[], ["cancelled", "on_speech", "start_timeout_s"]],
+        check([sorted(k) for k in r.captures[:3]] == [["cancelled"], ["cancelled", "on_speech", "start_timeout_s"]],
               f"the first capture is the plain one ({[sorted(k) for k in r.captures]})")
         check(r.captures[1]["start_timeout_s"] == 14.0, "the microphone stays open as long as the HUD says")
         at = next(i for i, f in enumerate(r.frames) if "followup_remaining_ms" in f)
@@ -215,6 +215,47 @@ def t_silence_ends_it():
               f"a knock leaves what is left of it, not a new one ({ms})")
 
 
+def t_a_cough_gets_no_answer_and_no_new_window():
+    """Run 171716, 17:23:01: speech=480ms without a transcript inside the window. He said
+    "I didn't catch that, Sir." and opened a fresh 14000 ms."""
+    with lock():
+        r = guard.talk([WEATHER, (rig.SPEECH, ""), "and tomorrow"])
+        ms = windows(r)
+        check(not any(rig.MISSED in s for s in r.said) and
+              not any(f.get("message") == rig.MISSED for f in r.frames), f"not a word about it ({r.said})")
+        check(r.asked == [WEATHER, "and tomorrow"], f"he may still go on ({r.asked})")
+        check(len(ms) == 3 and ms[0] == 14000 and 1000 < ms[1] < 14000 and ms[2] == 14000,
+              f"what is left goes on, and only the next reply starts it over ({ms})")
+        check(r.captures[2]["start_timeout_s"] * 1000 == ms[1], "the microphone closes with it")
+
+        r = guard.talk([WEATHER] + [(rig.SPEECH, "")] * 3 + [(rig.SILENCE, "")])
+        ms = windows(r)
+        check(len(ms) == 5 - 1 and ms == sorted(ms, reverse=True) and len(set(ms)) == len(ms),
+              f"three coughs: always less ({ms})")
+        check(standby(r) and not any(rig.MISSED in s for s in r.said), f"then standby, in silence ({r.frames[-2:]})")
+
+        settings, real = rig._config.get_settings(), rig.recorder.listen_to_mic
+        was = settings.jarvis_followup_window_ms
+
+        def slow(cb=None, **kw):                        # a cough at the end of the window
+            got = real(cb, **kw)
+            time.sleep(0.15 if "start_timeout_s" in kw else 0)
+            return got
+
+        try:
+            object.__setattr__(settings, "jarvis_followup_window_ms", 1100)
+            rig.recorder.listen_to_mic = slow
+            r = guard.talk([WEATHER, (rig.SPEECH, ""), "and tomorrow"])
+        finally:
+            rig.recorder.listen_to_mic = real
+            object.__setattr__(settings, "jarvis_followup_window_ms", was)
+        check(r.asked == [WEATHER] and windows(r) == [1100] and standby(r) and not r.said,
+              f"nothing left after the cough: standby, in silence ({r.asked}, {windows(r)}, {r.said})")
+
+        r = guard.talk([(rig.SPEECH, ""), WEATHER])
+        check(r.said[:1] == [rig.MISSED] and r.asked == [WEATHER], f"called by name, he still says so ({r.said})")
+
+
 def t_no_window():
     with lock():
         r = guard.talk(["good night Jarvis", "YouTube"])
@@ -223,7 +264,7 @@ def t_no_window():
         flag = asyncio.Event()
         r = guard.talk([WEATHER, "open the terminal", "and tomorrow"], interrupt_flag=flag,
                        on_turn=lambda text: flag.set() if text == WEATHER else None)
-        check(r.captures[:2] == [{}, {}],
+        check([sorted(c) for c in r.captures[:2]] == [["cancelled"], ["cancelled"]],
               f"after 'Jarvis, stop' ({[sorted(c) for c in r.captures]})")
         check(r.asked == [WEATHER, "open the terminal", "and tomorrow"] and windows(r) == [14000, 14000],
               f"...but what he says with the stop is still heard, and the next reply has a window ({r.asked})")

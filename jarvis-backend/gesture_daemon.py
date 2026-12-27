@@ -852,6 +852,7 @@ class GestureDaemon:
     def stop(self) -> None:
         self._halt()
         self._kill_overlay()
+        self._locked = gesture_state["locked"] = False   # nothing is on the screen any more
         self._kill_cursor_overlay()
 
     def restart(self) -> None:
@@ -914,6 +915,7 @@ class GestureDaemon:
         end = time.monotonic() + seconds
         while self._mine() and time.monotonic() < end:
             try:
+                self._overlay_left()
                 if not frame_bus.active():
                     self._hud(None, "camera_error")
             except Exception as e:  # noqa: BLE001 — this runs in the retry shell
@@ -1055,6 +1057,16 @@ class GestureDaemon:
             except Exception:
                 pass
             self._overlay = None
+
+    def _overlay_left(self) -> bool:
+        """The overlay ended by itself: he typed the code or used a panic key. The desk
+        is open, so the lock is over. Until 2026-12-27 `locked` stayed up until the
+        camera knew him, and no voice is answered at a locked desk."""
+        if not self._locked or self._overlay is None or self._overlay.poll() is None:
+            return False
+        print("[GESTURE] the lock screen was closed at the keyboard.", flush=True)
+        self._unlock()
+        return True
 
     def _unlock(self) -> None:
         if not self._locked:
@@ -1233,6 +1245,8 @@ class GestureDaemon:
         try:
             while self._mine():
                 # ---- state-tiered pacing (the optimisation core) ----
+                if self._overlay_left():
+                    absence.reset(time.monotonic())
                 if self._locked:
                     time.sleep(0.5)                    # ~2 fps
                 elif gesture_arbiter.is_suspended() or not (engine.engaged and self.gestures_enabled):
@@ -1723,6 +1737,7 @@ class PerceptionProxy:
         from modules import camera_owner, frame_bus
         camera_owner.set_external_owner(None)       # P2 no longer owns the camera
         proc, self.process = self.process, None
+        gesture_state["locked"] = False             # its overlay ends with it
         if proc is not None:
             if graceful and proc.is_alive():
                 self._send({"cmd": "shutdown"})

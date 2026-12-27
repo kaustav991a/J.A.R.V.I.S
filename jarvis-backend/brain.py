@@ -1461,6 +1461,15 @@ def process_command(user_text: str, active_user: str = "KAUSTAV") -> str:
             memory.add_to_working_memory("assistant", "[Executed: read_screen. Done.]",
                                          user=active_user)
             return json.dumps({"actions": [{"action_type": "read_screen", "target": _screen}]})
+        # --- WEATHER without a place: his own city, never a bare web search ---
+        # (modules/home_weather.py; run 171716 answered for Jakarta.)
+        from modules import home_weather as _home_weather
+        if _home_weather.asked_for(user_text):
+            print("[BRAIN] weather intent: his own city (no model asked).", flush=True)
+            memory.add_to_working_memory("user", user_text, user=active_user)
+            memory.add_to_working_memory("assistant", "[Executed: tavily_search. Done.]",
+                                         user=active_user)
+            return json.dumps({"actions": [{"action_type": "tavily_search", "target": user_text}]})
 
     # --- LOCKDOWN CONFIGURATION ---
     security_state = "LOCKED. CHALLENGE MODE. REJECT ALL CONVERSATION." if is_locked else "CLEARED. Normal operations."
@@ -2479,6 +2488,22 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         yield ("final", "")
         return
 
+    # ── 1d. and the weather, when he names no place: it is his own city's ────
+    from modules import home_weather
+    if home_weather.asked_for(user_text) and not _security_locked_for(active_user):
+        if not persist:
+            yield ("final", "")
+            return
+        _turn_timing.note_path("fast_path")
+        print("[BRAIN] weather intent: his own city (no model asked).", flush=True)
+        memory.add_to_working_memory("user", user_text, user=active_user)
+        memory.add_to_working_memory("assistant", "[Executed: tavily_search. Done.]",
+                                     user=active_user)
+        yield ("action", json.dumps({"actions": [{"action_type": "tavily_search",
+                                                  "target": user_text}]}))
+        yield ("final", "")
+        return
+
     allow_detail = _asks_for_detail(user_text)
     cap = None if allow_detail else _SPOKEN_SENTENCE_CAP
 
@@ -2774,6 +2799,9 @@ def _synthesis_delivery_rule_three(raw_data: str, original_query: str = "") -> s
     from modules import fast_path
     if "[read_screen]:" in raw_data and fast_path.corrected_line_intent(original_query):
         return _SYNTHESIS_RULE3_STRICT_TOOLS + _SYNTHESIS_LINE_RULE
+    from modules import home_weather
+    if home_weather.MEASURED in raw_data:
+        return _SYNTHESIS_RULE3_STRICT_TOOLS
     if "[web_search]:" in raw_data:
         return _SYNTHESIS_RULE3_STANDARD
     if any(tag in raw_data for tag in _SYNTHESIS_TOOL_TAGS):

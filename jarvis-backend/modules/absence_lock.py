@@ -147,3 +147,40 @@ def mark_phone_turn(on: bool = True) -> None:
 def refuses() -> bool:
     """Must the caller refuse this turn? True at the desk while the lock is up."""
     return LOCK.up and not _from_phone.get()
+
+
+# ── voice, and every lock there is ──────────────────────────────────────────
+# Run 171716: he typed "lock the screen", said "hey jarvis", and was asked what he wanted.
+# Only this module's lock was asked. A voice now meets one gate for all three: this lock,
+# the lock he asks for (soft_lock.py) and the gesture camera's. Typed commands and his
+# phone ask `refuses` as before, so "unlock the desk" still works from there.
+
+def soft_locked() -> bool:
+    """The overlay is up: a lock he asked for, or the gesture camera's."""
+    from modules.screen_context import _soft_lock_up
+    return _soft_lock_up()
+
+
+def desk_locked() -> bool:
+    """Is the desk locked, by anything? No voice is answered then. Asked every 20 ms
+    while the microphone is open."""
+    return LOCK.up or soft_locked()
+
+
+async def show_refusal(send) -> None:
+    """Tell the HUD that a voice was refused. Nothing is said. `send` takes a HUD frame.
+
+    REFUSED_FRAME raises the absence lock's own screen, which only that lock takes down
+    again. For the other locks it is a toast. The same `corr` keeps it to one at a time."""
+    if LOCK.up:
+        await send(dict(REFUSED_FRAME))
+        return
+    from modules import event_bus
+    from modules.contracts import AlertPayload, Ev, Priority, Source, make_event
+    bus = event_bus.get_bus()
+    if bus is not None:
+        bus.publish(make_event(
+            Ev.SYS_ALERT, Source.SYSTEM,
+            AlertPayload(level="warn", title="DESK LOCKED",
+                         message="Voice command refused. Type the unlock code first.", speak=False),
+            priority=Priority.AMBIENT, corr="desk-locked"))

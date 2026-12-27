@@ -12,18 +12,26 @@ API_KEY = os.getenv("OPENWEATHER_API_KEY")
 CITY = "Ichhapur" # Your primary base of operations
 BASE_URL = "https://api.openweathermap.org/data/2.5/weather"
 
+def home_city() -> str:
+    return get_settings().jarvis_city or CITY
+
+
 async def get_weather_data():
     """Fetches real-time weather for the dashboard and brain."""
+    # 'requests' is a blocking library: in a thread it doesn't block the async loop
+    return await asyncio.to_thread(fetch_weather)
+
+
+def fetch_weather():
+    """The weather in his city right now, or None. Blocks for up to 5 s."""
     try:
-        # Running the request in a thread so it doesn't block the async loop
         params = {
-            "q": get_settings().jarvis_city or CITY,
+            "q": home_city(),
             "appid": API_KEY,
             "units": "metric" # For Celsius
         }
         
-        # We use asyncio.to_thread because 'requests' is a blocking library
-        response = await asyncio.to_thread(requests.get, BASE_URL, params=params, timeout=5)
+        response = requests.get(BASE_URL, params=params, timeout=5)
         data = response.json()
         
         if response.status_code == 200:
@@ -33,6 +41,8 @@ async def get_weather_data():
                 "humidity": data["main"]["humidity"],
                 "city": params["q"]
             }
+            print(f"[SENSORS] weather ok: {weather['city']} {weather['temp']} C, "
+                  f"{weather['condition']}, humidity {weather['humidity']}%", flush=True)
             return weather
         else:
             print(f"[SENSORS] Weather API Error: {response.status_code} {redact(data.get('message'), API_KEY)}")

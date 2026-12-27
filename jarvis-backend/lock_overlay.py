@@ -267,8 +267,8 @@ def main() -> int:
     #
     # The module docstring already knew better ("escape hatch if the camera dies
     # while locked"). That knowledge never reached the person standing here. It
-    # does now: every exit that exists is on the screen, and the spoken one is
-    # named FIRST because voice is never blocked — only keys and clicks are.
+    # does now: every exit that exists is on the screen. The spoken one stood
+    # first until 2026-12-27; no lock answers a voice since (absence_lock.py).
     code = os.getenv("JARVIS_UNLOCK_CODE", "")
     # The admin override opens this screen too.
     #
@@ -282,7 +282,7 @@ def main() -> int:
     admin_code = (os.getenv("JARVIS_ADMIN_OVERRIDE_CODE", "") or "").strip()
     accepted = [c for c in (code, admin_code) if c]
     exits = [
-        'say  "auto lock off"           — voice is never blocked',
+        'send "unlock the desk"         — from your phone; voice is off',
         "face the camera                — if it can still see",
     ]
     if accepted:

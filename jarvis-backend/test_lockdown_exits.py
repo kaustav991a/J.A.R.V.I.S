@@ -154,19 +154,19 @@ def test_the_overlay_prints_every_exit_it_has():
     camera that has stopped recognising anyone is usually why it armed."""
     src = _read("lock_overlay.py")
     check("ways out" in src, "the overlay lists its exits")
-    check("auto lock off" in src,
-          "the spoken exit is named, and it is the one that always works")
+    check('send "unlock the desk"' in src, "his phone is named: that door is never locked")
+    check("auto lock off" not in src, "no spoken exit is promised (run 171716: voice is off)")
     check("face the camera" in src, "the camera is still named")
     check("unlock code" in src, "the typed code is named")
 
 
-def test_the_spoken_exit_is_named_first():
-    """Voice is never blocked — only keys and clicks are. It is the exit most
-    likely to work and it was the one not on the screen."""
+def test_the_phone_is_named_first():
+    """It was the spoken exit until 2026-12-27, when every lock began to refuse voice.
+    What needs neither the camera nor a code comes first."""
     src = _read("lock_overlay.py")
     block = src[src.index("exits = ["):src.index("tk.Label(box, text=\"biometric")]
-    check(block.index("auto lock off") < block.index("face the camera"),
-          "the spoken exit is listed above the camera")
+    check(block.index("unlock the desk") < block.index("face the camera"),
+          "the phone is listed above the camera")
 
 
 def test_an_absent_code_says_so_rather_than_going_quiet():

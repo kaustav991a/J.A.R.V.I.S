@@ -401,6 +401,39 @@ def settle_ack(fp, messages):
     return fp
 
 
+# The bare phrases above, as he really says them. Run 171716: 'yeah what what time is it',
+# 'and what what is the time', 'what what day is it' and 'yeah what you know day is it' all
+# went to a model. It had the right time in its prompt, and twice "5:20 PM" and "5:22 PM" of
+# its own just above; at 17:27 it said "5:24 PM".
+_OPENER_RE = re.compile(r"^(?:(?:hey|yeah|yes|yep|ok|okay|and|so|now|well|right|then|alright|oh|but|hmm) )+")
+_REPEAT_RE = re.compile(r"\b([\w']+)(?: \1\b)+")
+
+
+def spoken_question(text: str) -> str:
+    """Lower case, without punctuation, fillers, openers and stuttered words."""
+    text = " ".join(re.sub(r"[^\w\s']", " ", (text or "").lower()).split())
+    text = " ".join(_SPOKEN_FILLER_RE.sub(" ", text).split())
+    return _REPEAT_RE.sub(r"\1", _OPENER_RE.sub("", text + " ").strip())
+
+
+_CLOCK_ASK = r"(?:(?:can|could|will|would) you )?(?:do you know |(?:tell|give) me )?"
+_CLOCK_NOW = r"(?: (?:now|right now|currently|again|today))*"
+_CLOCK_RE = re.compile(
+    _CLOCK_ASK + r"(?:what(?:'?s| is) the (?:current |exact )?time|what time (?:is it|it is|is)|"
+    r"(?:the )?(?:current )?time)" + _CLOCK_NOW)
+_DAY_RE = re.compile(
+    _CLOCK_ASK + r"(?:what(?:'?s| is) (?:the |today'?s )?(?:date|day)|what (?:day|date) (?:is it|it is|is)|"
+    r"today'?s date|the date)" + _CLOCK_NOW)
+
+
+def clock_question(user_text: str) -> "str | None":
+    """"time" or "date" when the whole utterance asks for it, else None."""
+    asked = spoken_question(user_text)
+    if asked == "time":                                    # half a sentence
+        return None
+    return "time" if _CLOCK_RE.fullmatch(asked) else "date" if _DAY_RE.fullmatch(asked) else None
+
+
 def match(user_text: str):
     """Return a fast-path directive dict, or None to defer to the brain."""
     if not user_text:
@@ -420,6 +453,9 @@ def match(user_text: str):
     bye = farewell(user_text)
     if bye:
         return {"say": bye, "farewell": True}
+    clock = clock_question(user_text)
+    if clock:
+        return _time_answer() if clock == "time" else _date_answer()
     norm = _normalise(user_text)
     if not norm or len(norm) > 40:   # trivial commands are short
         return None

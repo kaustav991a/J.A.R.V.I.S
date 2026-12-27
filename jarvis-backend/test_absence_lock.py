@@ -334,9 +334,9 @@ def t_a_lock_that_comes_up_mid_sentence_holds():
     with Desk() as d:
         real = rig.recorder.listen_to_mic
 
-        def listen(cb=None):
+        def listen(cb=None, **kw):
             d.leaves()
-            return real(cb)
+            return real(cb, **kw)
 
         rig.recorder.listen_to_mic = listen
         frames = []
@@ -438,7 +438,7 @@ def t_the_login_scan_unlocks_only_for_a_face():
         with Desk() as d:
             d.leaves()
             with contextlib.suppress(Refused):
-                talk([], vision=camera(who), proactive_agent=d.agent, listen_to_mic=lambda cb=None: "",
+                talk([], vision=camera(who), proactive_agent=d.agent, listen_to_mic=lambda cb=None, **kw: "",
                      _admin_override_granted=lambda p: (False, ""))
             check(up() is not opens and absence_lock is not None,
                   f"login scan says {who}: lock {'lifted' if opens else 'kept'}")
@@ -530,7 +530,7 @@ def t_only_the_phone_goes_around_the_lock():
               f"refused: the desk's own full-duplex microphone, not the phone ({seen})")
     src = ast.unparse(MAIN)
     final = src[src.index("def _fd_on_final"):][:700]
-    check("LOCK.up" in final and final.index("LOCK.up") < final.index("run_remote_command("),
+    check("desk_locked()" in final and final.index("desk_locked()") < final.index("run_remote_command("),
           "and that microphone is asked before its command is dispatched")
 
 

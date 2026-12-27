@@ -14,7 +14,8 @@ cases in which it does not open:
                           open the terminal" goes on after the stop
     a question is open    a CONFIRM prompt keeps its own capture and its own re-asks
 
-A cough inside the window does not start it over: the time that is left goes on.
+A cough inside the window does not start it over: the time that is left goes on, and he
+does not say that he did not catch it (run 171716: he did, and opened a new window).
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import time
 from typing import Callable, Optional
 
 from modules import fast_path
+from modules.absence_lock import desk_locked
 
 #: With less than this left there is no time to begin a sentence.
 MIN_MS = 1000
@@ -30,16 +32,6 @@ MIN_MS = 1000
 def _window_ms() -> int:
     from modules.config import get_settings
     return get_settings().jarvis_followup_window_ms
-
-
-def desk_locked() -> bool:
-    """Any lock on the screen: the absence lock, the gesture camera's, or one he asked
-    for. Asked every 20 ms while a follow-up is awaited."""
-    from modules import absence_lock
-    if absence_lock.LOCK.up:
-        return True
-    from modules.screen_context import _soft_lock_up
-    return _soft_lock_up()
 
 
 class FollowUp:
@@ -70,10 +62,11 @@ class FollowUp:
         `cut`: he was stopped while he spoke. `asked`: a CONFIRM prompt is open."""
         replied, self._replied = self._replied, False
         end, self._end = self._end, None
-        if asked or not (replied or end is not None):
-            return "listen", 0
-        if self._locked():
+        after = replied or end is not None
+        if (after or asked) and self._locked():
             return "locked", 0
+        if asked or not after:
+            return "listen", 0
         if cut:
             return "listen", 0
         now = self._clock()

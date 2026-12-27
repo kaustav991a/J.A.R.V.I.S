@@ -134,7 +134,8 @@ def t_a_refused_key():
     check("404" in log and "city not found" in log, f"a wrong city: 404 and the message ({log})")
     good = {"main": {"temp": 21.6, "humidity": 60}, "weather": [{"main": "Haze"}]}
     log, got = with_get(lambda url, params=None, timeout=None: types.SimpleNamespace(status_code=200, json=lambda: good))
-    check(log == "" and got and got["temp"] == 22 and got["condition"] == "Haze", "good weather is as before")
+    check(got and got["temp"] == 22 and got["condition"] == "Haze", "good weather is as before")
+    check(log == "[SENSORS] weather ok: Ichhapur 22 C, Haze, humidity 60%", f"and it is one line in the log, without the key ({log})")
 
 
 # ── the check of the Gemini keys at start ────────────────────────────────────

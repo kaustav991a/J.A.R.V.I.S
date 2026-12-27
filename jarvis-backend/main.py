@@ -1616,7 +1616,7 @@ async def lifespan(app: FastAPI):
             async def _voice_reply(text):
                 from modules import absence_lock
                 if text == absence_lock.SHOWN:         # a refusal is shown, not spoken
-                    await send_ui_update(dict(absence_lock.REFUSED_FRAME))
+                    await absence_lock.show_refusal(send_ui_update)
                     return
                 fast_path.note_reply(text)             # first: this mic hears "you too" over him
                 await speaker.speak_text(text)
@@ -1629,7 +1629,7 @@ async def lifespan(app: FastAPI):
                     return
                 # This microphone is at the desk, though it uses the remote pipeline.
                 from modules import absence_lock
-                if absence_lock.LOCK.up:
+                if absence_lock.desk_locked():
                     print("[LOCK] full-duplex command refused: the desk is locked.", flush=True)
                     asyncio.run_coroutine_threadsafe(_voice_reply(absence_lock.SHOWN), _fd_loop)
                     return
@@ -3963,6 +3963,13 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
             break
         if not wake_phrase:
             continue
+        # The absence lock lets this wake through: the face scan below is its way out.
+        # The overlay has its own, so behind it "wake up" gets no more than "hey jarvis".
+        from modules import absence_lock
+        if absence_lock.soft_locked():
+            print("[LOCK] wake refused: the desk is locked.", flush=True)
+            await absence_lock.show_refusal(safe_send)
+            continue
 
         # ==========================================
         # STAGE 1A: ADMIN OVERRIDE
@@ -4348,14 +4355,14 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 jarvis_called = await asyncio.to_thread(wait_for_jarvis)
                 
             from modules import absence_lock
-            if jarvis_called and absence_lock.LOCK.up:
-                # Nobody is at the desk, so whoever calls is not asked what they want,
+            if jarvis_called and absence_lock.desk_locked():
+                # Whichever lock it is, whoever calls is not asked what they want,
                 # and gets no answer: the lock screen says how to unlock. Nothing is
                 # recorded or transcribed; words already caught are dropped.
                 pop_pending_utterance()
                 first_run = False
                 print("[LOCK] voice refused: the desk is locked.", flush=True)
-                await safe_send(dict(absence_lock.REFUSED_FRAME))
+                await absence_lock.show_refusal(safe_send)
                 continue
 
             if jarvis_called:
@@ -4384,6 +4391,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 # Whether the next capture needs the wake word, and how long it stays open.
                 from modules import followup
                 _follow = followup.FollowUp()
+                _how = "listen"
                 _turn_loop = asyncio.get_running_loop()
 
                 def _he_began():        # on the microphone's thread
@@ -4411,17 +4419,27 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                              "followup_remaining_ms": _window_ms})
                             command_text = await asyncio.to_thread(
                                 listen_to_mic, sync_status_update, start_timeout_s=_window_ms / 1000,
-                                on_speech=_he_began, cancelled=followup.desk_locked)
+                                on_speech=_he_began, cancelled=absence_lock.desk_locked)
                         elif _how == "listen":
                             await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
                             # WP-2.7: with barge-in on the hub no longer waits for his speech to end;
                             # the session holds the capture until he is quiet (no-op on the legacy door).
                             if before_listen is not None:
                                 await before_listen()
-                            command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
+                            command_text = await asyncio.to_thread(
+                                listen_to_mic, sync_status_update, cancelled=absence_lock.desk_locked)
+                            if command_text == "CANCELLED":     # he was called, and is locked now
+                                _how = "locked"
+                                await absence_lock.show_refusal(safe_send)
                         else:
                             command_text = "CANCELLED"
                         if command_text == "CANCELLED":
+                            if _DESK_PENDING["cid"] is not None:
+                                # nobody can answer it any more, and nothing is said about it
+                                governance_manager.cancel_pending(_DESK_PENDING["cid"])
+                                _DESK_PENDING["cid"] = None
+                                print("[GOVERNANCE] pending confirmation cancelled: the desk was locked.",
+                                      flush=True)
                             print(f"[VOICE] no follow-up ({_how if _how != 'followup' else 'the desk was locked'}): "
                                   "standby.", flush=True)
                             await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
@@ -4455,8 +4473,11 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                         # WP-4.8 run 004205: six captures got no transcript and
                         # no word from him. Speech gets one answer until a turn
                         # lands; noise and his own tail (recorder) get none.
-                        elif (_DESK_PENDING["cid"] is None and not _said_missed
-                              and take_not_understood()):
+                        # In a follow-up window it gets none either: nobody called him,
+                        # and it was a cough (run 171716). What is left of the window
+                        # goes on.
+                        elif (_DESK_PENDING["cid"] is None and _how != "followup"
+                              and not _said_missed and take_not_understood()):
                             _said_missed = True
                             _t = "Madam" if active_user == "MOUSUMI" else "Sir"
                             _missed = f"I didn't catch that, {_t}."
@@ -4518,9 +4539,9 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                 continue
 
                         # The lock came up while this turn was being heard.
-                        if absence_lock.LOCK.up:
+                        if absence_lock.desk_locked():
                             print("[LOCK] voice command refused: the desk is locked.", flush=True)
-                            await safe_send(dict(absence_lock.REFUSED_FRAME))
+                            await absence_lock.show_refusal(safe_send)
                             break
 
                         # New valid command — clear any prior barge-in signal. Here, before
