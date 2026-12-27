@@ -30,10 +30,12 @@ cycler==0.12.1
 ddgs==9.14.4
 deepface==0.0.100
 distro==1.9.0
+dlinfo==2.0.0
 docstring_parser==0.18.0
 duckduckgo_search==8.1.1
 durationpy==0.10
 edge-tts==7.3.1
+espeakng-loader==0.2.4
 fake-useragent==2.2.0
 fastapi==0.136.3
 filelock==3.29.0
@@ -84,6 +86,7 @@ jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 keras==3.15.0
 kiwisolver==1.5.0
+kokoro-onnx==0.7.0
 kubernetes==36.0.0
 langchain-core==1.4.8
 langchain-protocol==0.0.18
@@ -130,6 +133,7 @@ ormsgpack==1.12.2
 overrides==7.7.0
 packaging==26.2
 pandas==3.0.3
+phonemizer==3.6.0
 pillow==12.3.0
 playwright==1.60.0
 polars==1.41.2

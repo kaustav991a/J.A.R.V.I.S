@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from typing import AsyncIterator, Optional
 
-from modules import reasoning_guard, speech_level, speech_sanitizer
+from modules import kokoro_tts, reasoning_guard, speech_level, speech_sanitizer
 from modules import turn_timing as _turn_timing
 from modules.contracts import Ev, JarvisEvent, Priority, Source, SpeechLevelPayload, SpeechPayload
 
@@ -195,6 +195,7 @@ def _get_local_tts():
 from modules.jlog import get_logger as _get_logger
 
 _slog = _get_logger("SPEAKER")
+_tts_log = _get_logger("TTS")
 
 _generation = 0
 _gen_lock = threading.Lock()
@@ -217,10 +218,11 @@ class _Interrupted(Exception):
 
 @dataclasses.dataclass
 class _Clip:
-    mp3: bytes             # encoded audio; MP3 from edge_tts, WAV from the offline voice
+    mp3: bytes             # encoded audio; MP3 from edge_tts, WAV from the other voices
     pcm: object            # int16 mono @16 kHz (numpy array / sequence) or None
     duration: float
     fmt: str = "mp3"       # pygame namehint for `mp3`: "mp3" | "wav"
+    local: bool = False    # made by modules/kokoro_tts
 
 
 @dataclasses.dataclass
@@ -639,6 +641,25 @@ def _split_first_clause(sentence: str) -> list[str]:
     return [sentence]
 
 
+def _split_long(piece: str, limit: int) -> list[str]:
+    """Pieces of at most `limit` characters, cut after a , ; : — or else between words. The
+    local voice makes a clip whole before it can play, so a long one would be late."""
+    out = []
+    while len(piece) > limit:
+        cut = max((m.end() for m in _CLAUSE_RE.finditer(piece, 0, limit) if m.end() >= limit // 3),
+                  default=0) or piece.rfind(" ", 0, limit)
+        rest = piece[cut:].strip()
+        if cut <= 0 or len(rest.strip(' ,.-!?')) < 2:
+            break
+        out.append(piece[:cut].strip())
+        piece = rest
+    return out + [piece]
+
+
+#: {"local": bool} for the utterance being spoken: one voice says all of it, except that the
+#: cloud voice takes over for the rest when the local one fails. None outside an utterance.
+_line_voice: contextvars.ContextVar = contextvars.ContextVar("tts_line_voice", default=None)
+
 #: The _LiveAudio the running synthesis also reports its bytes to, or None.
 _live_sink: contextvars.ContextVar = contextvars.ContextVar("tts_live_sink", default=None)
 
@@ -752,6 +773,7 @@ class _LiveAudio:
         self.ready = asyncio.Event()      # `clip` can start playing
         self.clip: Optional[_Clip] = None
         self.task: Optional[asyncio.Task] = None
+        self.asked_ms = _turn_timing.stopwatch()    # from before the request, which is part of net_ms
         self.net_ms = self.dec_ms = 0.0
         self.native = np.zeros((0, self.channels), dtype=np.int16)
         self.ref = np.zeros(0, dtype=np.int16)      # the same speech, mono @16 kHz
@@ -871,7 +893,6 @@ def _new_live(text: str) -> Optional[_LiveAudio]:
 
 async def _pump_live(live: _LiveAudio, fetch: "asyncio.Task", text: str) -> None:
     """Decode what has arrived until the download ends. Owns `fetch`."""
-    net_ms = _turn_timing.stopwatch()
     seen, scanned = 0, 0.0
     try:
         while True:
@@ -884,7 +905,7 @@ async def _pump_live(live: _LiveAudio, fetch: "asyncio.Task", text: str) -> None
             if ended and live.clip is None:
                 return                    # it all came at once: the caller plays it whole
             if live.clip is None:
-                live.net_ms = net_ms()
+                live.net_ms = live.asked_ms()
             seen, dec_ms = n, _turn_timing.stopwatch()
             try:
                 native = await asyncio.to_thread(_decode_native, bytes(live.mp3))
@@ -1024,6 +1045,10 @@ def _sapi_wav(text: str) -> bytes:
     return out.getvalue()
 
 
+class _SapiChosen(Exception):
+    """JARVIS_TTS_ENGINE=sapi: no outage, he is meant to sound like this."""
+
+
 def _offline_wav(text: str) -> bytes:
     with _offline_lock:                              # one SAPI synthesis at a time
         return _sapi_wav(text)
@@ -1108,6 +1133,7 @@ def phrase_cached(text: str) -> bool:
 async def prewarm_phrases(phrases=CACHED_PHRASES) -> int:
     """Synthesise the wake acknowledgements once. Returns how many are cached.
     Never raises: a failed prewarm only means the first wake waits as before."""
+    await kokoro_tts.voice.settled()      # in the voice that will say the rest
     pitch, rate = _emotion_baseline()
     n = 0
     for text in phrases:
@@ -1126,19 +1152,40 @@ async def _synth_clip(text: str, pitch: str, rate: str, timed: bool = False) -> 
     tts_decode_ms."""
     if text in CACHED_PHRASES:
         hit = _PHRASE_CACHE.get(text)
-        if hit is not None:
+        if hit is not None and (hit.local or not kokoro_tts.voice.wanted()):
             _tell_own_voice("clip_ready", hit, text)
             return hit
     clip = await _synth_clip_uncached(text, pitch, rate, timed)
     if getattr(clip, "live", None) is not None:
         return clip                       # _pump_live reports it as it grows
-    if text in CACHED_PHRASES and clip.fmt == "mp3":
+    if text in CACHED_PHRASES and (clip.fmt == "mp3" or clip.local):
         _PHRASE_CACHE[text] = clip
     _tell_own_voice("clip_ready", clip, text)
     return clip
 
 
+async def _synth_local(text: str, rate: str, timed: bool) -> _Clip:
+    """The clip from modules/kokoro_tts. It is complete, and goes the way a cloud clip goes
+    that came whole: decoded once by the mixer that plays it, before it plays."""
+    ms = _turn_timing.stopwatch()
+    wav = await kokoro_tts.voice.say(text, rate)
+    dec_ms = _turn_timing.stopwatch()
+    pcm = await asyncio.to_thread(_decode_pcm16k, wav)
+    if timed:
+        _turn_timing.note_step("tts_decode_ms", dec_ms(), first_only=True)
+        _tts_log.info(f"kokoro {kokoro_tts.voice.name}", first_clip=f"{ms():.0f}ms")
+    return _Clip(wav, pcm, max((len(wav) - 44) / (2.0 * kokoro_tts.RATE), 0.001), "wav", local=True)
+
+
 async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = False) -> _Clip:
+    line = _line_voice.get()
+    if line["local"] if line is not None else kokoro_tts.voice.wanted():
+        try:
+            return await _synth_local(text, rate, timed)
+        except Exception as e:  # noqa: BLE001 -- the cloud voice says it
+            if line is not None:
+                line["local"] = False
+            _slog.warn("local voice failed; the cloud voice goes on", err=type(e).__name__)
     fmt = "mp3"
     split: dict = {}
     _net_split.set(split)
@@ -1150,6 +1197,8 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
 
     _net_ms = _turn_timing.stopwatch()
     try:
+        if kokoro_tts.engine() == "sapi":
+            raise _SapiChosen()
         live, audio = await _fetch(text, pitch, rate)
         if live is not None:
             if timed:
@@ -1164,7 +1213,8 @@ async def _synth_clip_uncached(text: str, pitch: str, rate: str, timed: bool = F
         # reports the segment as skipped, as before.
         audio = await asyncio.to_thread(_offline_wav, text)
         fmt = "wav"
-        _note_offline_voice(e)
+        if not isinstance(e, _SapiChosen):
+            _note_offline_voice(e)
     if timed:
         _note_net(_net_ms())
     # The decode stays BEFORE playback: the AEC reference must hold the clip's
@@ -1339,6 +1389,8 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
     q: asyncio.Queue = asyncio.Queue()
     synth_tasks: list = []
     first_synth = [True]
+    line = {"local": kokoro_tts.voice.wanted()}
+    _line_voice.set(line)                 # before the tasks below, which copy it
 
     def spawn(item: _Item):
         first = first_synth[0]
@@ -1388,6 +1440,9 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
                             continue
                         parts = _split_first_clause(sent) if u.first_split else [sent]
                         u.first_split = False
+                        if line["local"]:
+                            parts = [p for part in parts
+                                     for p in _split_long(part, kokoro_tts.MAX_CHARS)]
                         for part in parts:
                             await slots.acquire()
                             item = _Item(part, pitch, rate)
@@ -1441,6 +1496,7 @@ async def _run_pieces(u: "_Utterance", pieces) -> None:
         pass
     finally:
         _prepad_step("end_prepad")                    # stopped, or the voice never came
+        _line_voice.set(None)
         prod.cancel()
         downloads = []
         for t in synth_tasks:

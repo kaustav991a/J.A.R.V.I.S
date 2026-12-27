@@ -7,6 +7,8 @@ jarvis-backend/credentials/
 *.pyc
 
 # --- Large model binaries (re-downloadable — see README "Fresh Install") ---
+jarvis-backend/models/kokoro/
+jarvis-backend/audition_*.wav
 jarvis-backend/models/vosk/
 jarvis-backend/*.onnx
 jarvis-backend/*.onnx.json

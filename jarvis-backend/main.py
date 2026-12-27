@@ -1291,6 +1291,13 @@ async def lifespan(app: FastAPI):
     stall_monitor.mark("lifespan: startup")
     set_app_loop(asyncio.get_running_loop())
 
+    # His own voice loads while everything else boots. The end of the load stops every
+    # other thread for a second, so it should be over before the microphone opens. Serving
+    # only: a harness that runs lifespan must not load a model.
+    from modules import kokoro_tts
+    if stall_monitor.is_server_process():
+        kokoro_tts.voice.start()
+
     # G5.7: report missing keys/models up front so a misconfig shows as a clear
     # boot line, not a confusing runtime failure later. Never blocks startup.
     try:
@@ -1716,6 +1723,7 @@ async def lifespan(app: FastAPI):
             await _bounded(asyncio.to_thread(_fd_stop), "full_duplex")
     if _VOICE_SESSION is not None:
         await _bounded(_VOICE_SESSION.close(), "voice_session")
+    await _bounded(asyncio.to_thread(kokoro_tts.voice.unload), "local_voice")
     if _audio_stack is not None:
         await _bounded(_vs.stop_audio_stack(_audio_stack), "audio_stack")
     if _screen_ctx is not None:

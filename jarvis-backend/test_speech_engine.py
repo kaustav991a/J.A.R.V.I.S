@@ -639,7 +639,7 @@ def test_the_real_offline_voice_produces_a_wav():
           len(wav) > 44 + speaker._SAPI_RATE_HZ * 2 // 4, len(wav))
     clip_fields = [f.name for f in __import__("dataclasses").fields(speaker._Clip)]
     check("_Clip carries its format, defaulting to mp3",
-          clip_fields[-1] == "fmt" and speaker._Clip(b"x", None, 1.0).fmt == "mp3", clip_fields)
+          clip_fields.index("fmt") == 3 and speaker._Clip(b"x", None, 1.0).fmt == "mp3", clip_fields)
 
 
 def test_default_voice_and_tuning():

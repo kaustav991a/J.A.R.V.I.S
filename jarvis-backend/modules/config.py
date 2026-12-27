@@ -32,6 +32,28 @@ def _stt_lang(value: Any) -> str:
     return tag if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", tag) else STT_LANG
 
 
+TTS_ENGINES = ("auto", "kokoro", "edge", "sapi")
+
+
+def _tts_engine(value: Any) -> str:
+    name = str(value or "").strip().lower()
+    return name if name in TTS_ENGINES else "auto"
+
+
+def _kokoro_voice(value: Any) -> str:
+    """A British voice of Kokoro. modules/kokoro_tts.py checks that the file has it."""
+    name = str(value or "").strip().lower()
+    return name if re.fullmatch(r"b[fm]_[a-z]+", name) else "bm_george"
+
+
+def _kokoro_speed(value: Any) -> float:
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    return min(2.0, max(0.5, speed)) if speed == speed else 1.0      # a NaN is no speed
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore",
                                       case_sensitive=False)
@@ -66,6 +88,10 @@ class Settings(BaseSettings):
     jarvis_voice_session: bool = True                      # WP-2.7: False = socket-owned voice loop (one release)
     jarvis_stream_turn: bool = True                        # WP-2.6: False = one-shot process_command on the voice door
     jarvis_tts_voice: str = "en-GB-RyanNeural"
+    # M1B.2, modules/kokoro_tts.py: the voice made on this machine, and what stands in for it
+    jarvis_tts_engine: Annotated[str, BeforeValidator(_tts_engine)] = "auto"
+    jarvis_kokoro_voice: Annotated[str, BeforeValidator(_kokoro_voice)] = "bm_george"
+    jarvis_kokoro_speed: Annotated[float, BeforeValidator(_kokoro_speed)] = 1.0
     jarvis_audio_in_device: str = ""                       # empty = system default
     # eyes
     jarvis_cam_sources: str = ""
