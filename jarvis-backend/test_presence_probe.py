@@ -151,6 +151,21 @@ def test_stale_desk_sighting_is_not_at_the_desk():
 
 # ---- config ------------------------------------------------------------- #
 
+def test_the_last_owner_match_outlives_the_verdict():
+    saved = (pp._desk_present, pp._desk_stamp, pp._owner_match_stamp)
+    try:
+        pp._owner_match_stamp = None
+        pp.note_desk_presence(False, now=100.0)
+        assert pp.owner_match_age(now=101.0) is None          # never matched: nothing to vouch for
+        pp.note_desk_presence(True, now=200.0)
+        pp.note_desk_presence(False, now=204.0)
+        assert pp.at_desk(now=205.0) is False                 # he is not in the picture now
+        assert pp.owner_match_age(now=230.0) == 30.0          # but he was, 30 s ago
+        assert pp.owner_match_age(now=199.0) == 0.0           # never negative
+    finally:
+        pp._desk_present, pp._desk_stamp, pp._owner_match_stamp = saved
+
+
 def test_config_disabled_without_ip_or_mac():
     assert pp.PresenceConfig.from_env({}).configured is False
     assert pp.PresenceConfig.from_env({"JARVIS_PHONE_IP": "192.168.0.105"}).configured is True

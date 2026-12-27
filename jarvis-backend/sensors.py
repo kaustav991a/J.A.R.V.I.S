@@ -10,7 +10,7 @@ from modules.log_redact import redact
 load_dotenv(override=True)
 API_KEY = os.getenv("OPENWEATHER_API_KEY")
 CITY = "Ichhapur" # Your primary base of operations
-BASE_URL = "http://api.openweathermap.org/data/2.5/weather"
+BASE_URL = "https://api.openweathermap.org/data/2.5/weather"
 
 async def get_weather_data():
     """Fetches real-time weather for the dashboard and brain."""

@@ -186,6 +186,7 @@ def _agent(at_desk=lambda: False):
         phone.append(msg)
 
     agent._alert_phone = alert_phone
+    agent._owner_match_age_fn = lambda: None              # each test says when he was matched
     agent.attach(bus, FakeOrch())
     quiet(agent)
     return agent, bus, phone
@@ -282,6 +283,86 @@ async def t_intruder_still_fires_when_nothing_vouches():
               "no sighting, no voice: the confirmed intruder still fires and alerts the phone")
 
 
+class _Match:
+    """Seconds since the gesture camera matched his face, as the harness says."""
+
+    def __init__(self, age):
+        self.age, self.asked = age, 0
+
+    def __call__(self):
+        self.asked += 1
+        return self.age
+
+
+def _matched(age):
+    """An agent whose once-a-minute question misses him every time. Only the match is there."""
+    agent, bus, phone = _agent(at_desk=lambda: False)
+    agent._last_known_person_t = 0.0
+    agent._owner_match_age_fn = match = _Match(age)
+    return agent, bus, phone, match
+
+
+async def t_a_face_match_between_two_polls_holds_the_alarm():
+    """Run 010607, log line 1335: matched at 0.422, looked away, alarm to his phone."""
+    for age in (0.0, 4.0, 45.0, 89.0):
+        with _Scene(intruder_detected=True):
+            agent, bus, phone, match = _matched(age)
+            for _ in range(4):
+                await agent._check_cycle()
+            check(_kinds(bus, "intruder") == [] and phone == [] and match.asked >= 4,
+                  f"matched {age:.0f} s ago: no alarm on the desk or the phone ({len(phone)} sent)")
+
+
+async def t_after_the_match_grace_a_stranger_is_reported():
+    with _Scene(intruder_detected=True):
+        agent, bus, phone, match = _matched(10.0)
+        for _ in range(3):
+            await agent._check_cycle()
+        check(phone == [], "inside the grace: held")
+        match.age = 91.0
+        await agent._check_cycle()
+        check(len(_kinds(bus, "intruder")) == 1 and len(phone) == 1,
+              f"91 s after the match, still a stranger: one alarm, at once ({len(phone)} sent)")
+        await agent._check_cycle()
+        check(len(phone) == 1, "and only one")
+
+
+async def t_no_match_at_all_vouches_for_nobody():
+    def broken():
+        raise RuntimeError("no camera")
+    for label, fn in (("never matched", _Match(None)), ("a clock that ran backwards", _Match(-5.0)),
+                      ("a broken probe", broken)):
+        with _Scene(intruder_detected=True):
+            agent, bus, phone, _m = _matched(None)
+            agent._owner_match_age_fn = fn
+            for _ in range(3):
+                await agent._check_cycle()
+            check(len(_kinds(bus, "intruder")) == 1 and len(phone) == 1, f"{label}: the alarm goes off as before")
+
+
+async def t_the_real_probe_is_what_the_agent_asks():
+    from modules import presence_probe as pp
+    names = ("_desk_present", "_desk_stamp", "_owner_match_stamp")
+    saved = {n: getattr(pp, n, None) for n in names}
+    try:
+        with _Scene(intruder_detected=True):
+            agent, bus, phone = _agent(at_desk=lambda: False)
+            agent._last_known_person_t = 0.0
+            agent._owner_match_age_fn = getattr(bm, "_default_owner_match_age", lambda: None)
+            pp.note_desk_presence(True, now=time.monotonic() - 40.0)
+            pp.note_desk_presence(False)                       # looked away, the verdict is "no"
+            for _ in range(3):
+                await agent._check_cycle()
+            check(phone == [], f"a match 40 s ago that no poll saw holds the alarm ({len(phone)} sent)")
+            pp.note_desk_presence(True, now=time.monotonic() - 95.0)
+            pp.note_desk_presence(False)
+            await agent._check_cycle()
+            check(len(phone) == 1, f"one 95 s ago does not ({len(phone)} sent)")
+    finally:
+        for n, v in saved.items():
+            setattr(pp, n, v)
+
+
 async def t_no_stepped_away_while_he_is_talking():
     with _Scene(user_absent=True, last_known_user="KAUSTAV"):
         agent, bus, _ = _agent()
@@ -313,6 +394,10 @@ async def _run_async():
                t_voice_turn_holds_the_intruder_alarm,
                t_another_users_voice_turn_does_not,
                t_intruder_still_fires_when_nothing_vouches,
+               t_a_face_match_between_two_polls_holds_the_alarm,
+               t_after_the_match_grace_a_stranger_is_reported,
+               t_no_match_at_all_vouches_for_nobody,
+               t_the_real_probe_is_what_the_agent_asks,
                t_no_stepped_away_while_he_is_talking,
                t_no_stepped_away_while_the_gesture_camera_sees_him,
                t_stepped_away_after_30_quiet_seconds):

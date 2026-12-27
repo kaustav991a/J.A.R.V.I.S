@@ -19,6 +19,7 @@ never hijack a real, nuanced command. Anything it isn't sure about → None → 
 from __future__ import annotations
 
 import re
+import time
 import datetime
 
 # Strip polite/wake prefixes so "jarvis, mute" matches "mute".
@@ -307,6 +308,60 @@ def bare_ack(user_text: str) -> bool:
     return bool(text) and bool(_BARE_ACK_RE.fullmatch(text))
 
 
+# "Good night" wants two words back: no model, no action. And what he says next is heard
+# wrong. Run 033457: after "Goodnight, sir." his "you too" came out of the speech
+# recognition as "YouTube channel", and after "Good night, Sir." as "YouTube". The second
+# one was searched on the web and the HUD opened a panel about YouTube. So those words,
+# alone and shortly after a farewell, are his answer to it (`farewell_echo`). In the same
+# breath as the farewell they are part of it. Whole utterances only: "open youtube" and
+# "good night, lock the screen" are never touched.
+_YOU_TOO = r"(?:you (?:too|to|two)|you ?tube(?: channel)?)"
+_FAREWELL_RE = re.compile(
+    r"(?:(?:hey|ok|okay|alright|all right|well|so|and|yes|yeah|thanks|thank you|jarvis) ){0,3}"
+    r"(?:" + _YOU_TOO + r" )?"
+    r"(?P<bye>(?:have a )?good ?night|sweet dreams|good ?bye|bye(?: bye)?|see you (?:tomorrow|later))"
+    r"(?: (?:and )?(?:jarvis|sir|then|now|to you(?: too)?|" + _YOU_TOO + r"|sleep well|sweet dreams|good ?night|bye|"
+    r"see you (?:tomorrow|later))){0,3}")
+_FAREWELL_ECHO_RE = re.compile(
+    r"(?:(?:hey|jarvis|and|yes|yeah|thanks|thank you) ){0,2}(?:" + _YOU_TOO + r"|same to you)(?: (?:jarvis|sir))?")
+#: His own last words were a farewell: "...media paused. Goodnight, sir."
+_FAREWELL_REPLY_RE = re.compile(
+    r"(?:^|[.!?,;] *)(?:good ?night|good ?bye|(?:sleep|rest) well|sweet dreams|see you tomorrow)"
+    r"(?:,? (?:sir|madam|miss mousumi|mr\.? kinshuk))?[.!]*$", re.I)
+#: Run 033457 heard the two at 9 and 12 s after the farewell.
+FAREWELL_ECHO_S = 20.0
+_farewell_t: "float | None" = None
+
+
+def _words(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s']", " ", (text or "").lower()).split())
+
+
+def farewell(user_text: str) -> "str | None":
+    """The line that answers a farewell, or None when the utterance is more than one."""
+    m = _FAREWELL_RE.fullmatch(_words(user_text))
+    if not m:
+        return None
+    return "Goodbye, Sir." if m["bye"].startswith(("bye", "good bye", "goodbye", "see")) else "Good night, Sir."
+
+
+def note_reply(reply: str, now: "float | None" = None) -> None:
+    """What he just said aloud. A farewell at the end opens the echo window, any other
+    turn closes it: "YouTube" may answer "Which site, Sir?"."""
+    global _farewell_t
+    said_bye = _FAREWELL_REPLY_RE.search((reply or "").strip())
+    _farewell_t = (time.monotonic() if now is None else now) if said_bye else None
+
+
+def farewell_echo(user_text: str, now: "float | None" = None) -> bool:
+    """True for "you too", however it was heard, right after he said good night. For the
+    microphone only: a typed "youtube" was not misheard."""
+    if _farewell_t is None:
+        return False
+    since = (time.monotonic() if now is None else now) - _farewell_t
+    return 0 <= since <= FAREWELL_ECHO_S and bool(_FAREWELL_ECHO_RE.fullmatch(_words(user_text)))
+
+
 # After an offer, "yeah, thank you" is a yes, and he must not lose it. After "Which
 # script file is it, Sir?" it is only a thanks. A question that is not known to be one of
 # the second kind counts as an offer.
@@ -357,6 +412,9 @@ def match(user_text: str):
         # asked him something ("Shall I open it?" "Okay."): settle_ack.
         return {"say": ACK_REPLY, "ack": True,
                 "thanks": bool(re.search(r"\bthank(?:s| you)\b", user_text.lower()))}
+    bye = farewell(user_text)
+    if bye:
+        return {"say": bye, "farewell": True}
     norm = _normalise(user_text)
     if not norm or len(norm) > 40:   # trivial commands are short
         return None

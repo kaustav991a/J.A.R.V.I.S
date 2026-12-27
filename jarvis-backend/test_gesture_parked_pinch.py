@@ -190,6 +190,82 @@ def t_a_deliberate_hold_is_a_right_click():
     check(got == ["right_click"], f"a hold with the other fingers curled: one ({got})")
 
 
+def _held_at(at, gap, hold=1.7, **cfg):
+    """A pinch held while the cursor is at `at` (0..1 across and down the screen)."""
+    sim = T.engaged_sim_cfg(**cfg) if cfg else engaged()
+    if cfg:
+        sim.feed(T.PALM, 30)
+    got = [i for f in [T.pinched(0.2)] * 2 for i in sim.feed(f)]
+    sim.e._last_emit = at                                # a pinch freezes the cursor where it is
+    return [i[0] for i in got if i[0] in CLICKS] + buttons(secs(T.pinched(gap), hold), sim)
+
+
+#: the taskbar, the top border, both sides and a corner, as the log lines had them
+EDGES = {"taskbar": (0.30, 1072 / 1080), "bottom": (0.5, 1.0), "top": (0.5, 21 / 1080), "left": (0.0, 0.5),
+         "right": (1.0, 0.5), "corner": (1.0, 1.0), "taskbar's upper rim": (0.5, 1033 / 1080)}
+
+
+def t_at_the_edge_of_the_screen_a_wider_hold_counts():
+    """Runs 122215 and 010607: holds he meant, on the taskbar and the top border, were
+    cancelled with the tips typically 0.27 to 0.29 apart."""
+    for name, at in EDGES.items():
+        for gap in (0.26, 0.28, 0.29):
+            got = _held_at(at, gap)
+            check(got == ["right_click"], f"{name}, tips {gap} apart for 1.7 s: one right click ({got})")
+        got = _held_at(at, 0.2)
+        check(got == ["right_click"], f"{name}, a tight hold is what it was ({got})")
+    for at in ((0.5, 0.5), (0.5, 0.94), (0.5, 0.06), (0.06, 0.5), (0.94, 0.5)):
+        for gap in (0.26, 0.28, 0.29):
+            got = _held_at(at, gap)
+            check(got == [], f"at {at}, tips {gap} apart: nothing, as before ({got})")
+        got = _held_at(at, 0.2)
+        check(got == ["right_click"], f"at {at}, a tight hold is a right click ({got})")
+
+
+def t_a_parked_hand_at_the_edge_is_still_nothing():
+    """Run 222558: a hand parked at 0.32 right-clicked the taskbar."""
+    for name, at in EDGES.items():
+        for gap in (0.32, 0.35, 0.38):
+            for hold in (1.7, 5.0, 13.0):
+                got = _held_at(at, gap, hold)
+                check(got == [], f"{name}, a hand parked at {gap} for {hold} s: nothing ({got})")
+        got = _held_at(at, 0.50, 3.0)
+        check("right_click" not in got, f"{name}, a hand that relaxed to 0.50: no menu ({got})")
+    for low, rest, _held in STUCK:
+        sim = engaged()
+        sim.feed(loose(low), 5)
+        sim.e._last_emit = EDGES["taskbar"]
+        got = buttons([loose(rest)] * (5 * FPS), sim)
+        check("right_click" not in got, f"the stuck pinch {low} then {rest} on the taskbar: no menu ({got})")
+
+
+def t_the_edge_limit_needs_to_know_the_place():
+    limit = getattr(T.GestureEngine, "_hold_limit", None)
+    if limit is None:
+        check(False, "the engine has a limit for the place of the cursor")
+        return
+    e = engaged().e
+    check(e.cfg.dwell_max_gap == 0.25 and e.cfg.dwell_max_gap < e.cfg.dwell_edge_gap < 0.31,
+          f"0.25 everywhere, and at the edge less than any parked hand ({e.cfg.dwell_edge_gap})")
+    check(e._last_emit is not None and e._hold_limit() == 0.25, f"the harness' hand is mid-screen ({e._last_emit})")
+    e._last_emit = None
+    check(e._hold_limit() == 0.25, "no cursor yet: the tight limit")
+    e._last_emit = (0.5, 1.0)
+    check(e._hold_limit() == e.cfg.dwell_edge_gap, "at the border: the wider one")
+    e.cfg.mapping_mode = "relative"
+    check(e._hold_limit() == 0.25, "relative mode does not know where the cursor is: tight")
+    e.cfg.mapping_mode, e.cfg.dwell_max_gap = "absolute", 0.4
+    check(e._hold_limit() == 0.4, "a looser limit he set himself is never tightened by it")
+    was = os.environ.get("JARVIS_DWELL_EDGE_GAP")
+    os.environ["JARVIS_DWELL_EDGE_GAP"] = "0.25"
+    try:
+        check(T.GestureConfig.from_env().dwell_edge_gap == 0.25, "JARVIS_DWELL_EDGE_GAP=0.25 turns it off")
+    finally:
+        os.environ.pop("JARVIS_DWELL_EDGE_GAP")
+        if was is not None:
+            os.environ["JARVIS_DWELL_EDGE_GAP"] = was
+
+
 def t_taps_are_what_they_were():
     for shut in (3, 9, 30):
         got = buttons([curled(0.15)] * shut + [curled(0.45)] * 3 + [curled(1.2)] * 2)

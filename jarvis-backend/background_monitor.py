@@ -73,6 +73,15 @@ def _default_owner_at_desk() -> bool:
         return False
 
 
+def _default_owner_match_age():
+    """Seconds since the gesture camera last knew his face. None: it never did."""
+    try:
+        from modules import presence_probe
+        return presence_probe.owner_match_age()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _default_desk_locked() -> bool:
     """A lock overlay is on screen: the gesture daemon's away lock, or one he
     asked for by voice."""
@@ -107,7 +116,8 @@ class ProactiveAgent:
     def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None,
                  *, owner=OWNER_NAME, clock=time.monotonic, settings_fn=None,
                  queue_results_fn=None, top_process_fn=None, rng=None,
-                 owner_at_desk_fn=None, desk_locked_fn=None, lock=None):
+                 owner_at_desk_fn=None, desk_locked_fn=None, lock=None,
+                 owner_match_age_fn=None):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
         self.is_system_online_callback = is_system_online_callback
@@ -192,6 +202,12 @@ class ProactiveAgent:
         # owner sighting AND no voice activity for `absence_quiet_s`.
         self._owner_at_desk_fn = owner_at_desk_fn or _default_owner_at_desk
         self._last_owner_sighting_t = 0.0
+        # Run 010607: that verdict is asked for once a minute. The camera knew his face
+        # between two questions, the answer was "no" both times, and the alarm went off
+        # right after a match (log line 1335). So for this long after a real match, no
+        # alarm. The same 90 s as the gesture camera's own stranger alert.
+        self._owner_match_age_fn = owner_match_age_fn or _default_owner_match_age
+        self.face_match_grace_s = float(os.getenv("JARVIS_FACE_MATCH_GRACE_S", "90"))
         self._last_voice_t = 0.0
         self.absence_quiet_s = float(os.getenv("JARVIS_ABSENCE_QUIET_S", "30"))
 
@@ -211,6 +227,8 @@ class ProactiveAgent:
         resolver is not reliable enough for one reading to raise an alarm.
         """
         if (now - self._last_known_person_t) <= self.known_person_grace_s:
+            return False
+        if self._face_match_age() is not None:
             return False
         return self._unknown_streak >= self.stranger_confirm_cycles
 
@@ -292,6 +310,14 @@ class ProactiveAgent:
             return bool(self._owner_at_desk_fn())
         except Exception:  # noqa: BLE001
             return False
+
+    def _face_match_age(self):
+        """Seconds since his face was matched, while that is inside the grace; else None."""
+        try:
+            age = self._owner_match_age_fn()
+            return age if age is not None and 0 <= age <= self.face_match_grace_s else None
+        except Exception:  # noqa: BLE001 -- a broken probe must not silence the alarm
+            return None
 
     def _note_owner_signals(self, now: float) -> None:
         """Poll the gesture camera's owner verdict once per cycle."""
@@ -589,13 +615,16 @@ class ProactiveAgent:
             self._intruder_streak = 0
 
         _owner_seen_recently = (now - self._last_known_person_t) <= self.known_person_grace_s
+        _face_age = self._face_match_age()
         _intruder_confirmed = (_raw_intruder
                                and self._intruder_streak >= self.stranger_confirm_cycles
-                               and not _owner_seen_recently)
+                               and not _owner_seen_recently
+                               and _face_age is None)
         if _raw_intruder and not _intruder_confirmed:
             print(f"[PROACTIVE AGENT] F-19: intruder reading held — streak "
                   f"{self._intruder_streak}/{self.stranger_confirm_cycles}"
-                  f"{', a known person was identified ' + str(int(now - self._last_known_person_t)) + 's ago' if _owner_seen_recently else ''}.",
+                  f"{', a known person was identified ' + str(int(now - self._last_known_person_t)) + 's ago' if _owner_seen_recently else ''}"
+                  f"{'' if _face_age is None else f', his face was matched {_face_age:.0f}s ago'}.",
                   flush=True)
 
         if _intruder_confirmed:

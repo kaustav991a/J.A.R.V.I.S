@@ -3682,8 +3682,8 @@ def _ensure_bot():
 @app.get("/health")
 @app.head("/health")
 async def health():
-    roster = ", ".join(f"{i['who']} [{i['tier']}]" for i in _IDENTITIES.values()) or "none"
     # Diagnostics only — no secret VALUES exposed, just which features are wired.
+    # Anybody can read this, so people are counted here and never named.
     return {"status": "ok", "service": "jarvis-cloud-gateway",
             # WHICH BUILD IS ANSWERING. Render sets this on every deploy, and
             # without it "read /health after every deploy" could confirm the
@@ -3692,7 +3692,7 @@ async def health():
             # unchanged, and no way to tell whether the deploy or the fix was the
             # thing that did not happen. Empty off Render, where it means nothing.
             "commit": (os.getenv("RENDER_GIT_COMMIT") or "")[:7],
-            "mode": MODE, "identities": roster,
+            "mode": MODE, "identities": len(_IDENTITIES),
             "search": "tavily" if _TAVILY_KEY else "duckduckgo",
             # Which brain is actually answering, per capability. Reported because
             # a provider switch is an env change with no deploy behind it, so

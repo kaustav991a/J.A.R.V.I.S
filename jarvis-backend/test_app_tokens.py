@@ -436,6 +436,36 @@ def test_the_desk_link_reads_the_verdict_rather_than_comparing_by_hand():
 # no way to tell which of the two did not happen.
 
 
+def test_health_names_nobody():
+    """`GET /health` has no password. It told anybody who asked the names and the roles
+    of the people J.A.R.V.I.S. knows."""
+    _neuter()
+    people = {11: ("Zebulon", "Sir", cg._ADMIN_TIER), 22: ("Persephone", "Madam", "vip_guest"),
+              33: ("Ignatius", "Mr. Ignatius", "vip_guest")}
+    saved = dict(cg._IDENTITIES)
+    cg._IDENTITIES.clear()
+    cg._IDENTITIES.update({uid: {"who": who, "honorific": honor, "tier": tier}
+                           for uid, (who, honor, tier) in people.items()})
+    try:
+        for path in ("/health", "/"):
+            answer = client.get(path)
+            raw, body = answer.text.lower(), answer.json()
+            told = [w for who, honor, tier in people.values() for w in (who, honor, tier)
+                    if f'"{w.lower()}' in raw or (len(w) > 5 and w.lower() in raw)]
+            check(told == [], f"GET {path} has no name, title or role in it ({told})")
+            known = [w for w in ("kaustav", "kinshuk", "mousumi") if w in raw]
+            check(known == [], f"GET {path} names nobody of the household ({len(known)} found)")
+            check(body["identities"] == 3, f"it says how many people are set up ({body['identities']!r})")
+            check(body["status"] == "ok" and {"commit", "mode", "desk_linked", "apps_linked", "push_targets",
+                                              "app_link", "app_auth", "bridge", "commute", "fact_outbox"} <= set(body)
+                  and "state_durable" in body["memory"] and "facts_known" in body["memory"]
+                  and {"gemini_ready", "gemini_keys", "usage"} <= set(body["brains"]),
+                  f"and everything a deploy is checked by is still there ({sorted(body)})")
+    finally:
+        cg._IDENTITIES.clear()
+        cg._IDENTITIES.update(saved)
+
+
 def test_health_names_the_commit_it_is_running():
     _neuter()
     was = os.environ.get("RENDER_GIT_COMMIT")

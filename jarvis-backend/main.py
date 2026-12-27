@@ -170,6 +170,9 @@ _STANDBY_PHRASES = [
 ]
 _standby_idx = 0
 
+#: Said by both desk doors after the sleep protocol.
+_SLEEP_PROTOCOL_SAID = "Displays cleared and media paused. Goodnight, sir."
+
 def _hud_open_widget_message(widget: str) -> str:
     return {
         "vitals": "Health panel on the HUD, sir.",
@@ -2526,7 +2529,9 @@ async def run_remote_command(command_text: str, channel) -> None:
     # recognised caller, partners included, and is deliberately NOT behind the
     # partner-log flag: it is how JARVIS knows Mousumi warmly in her own chat.
     try:
-        asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, user))
+        # His own "good night" has no fact in it, so no model is asked. A partner's is read as ever.
+        if not (tier == ADMIN_TIER and fast_path.farewell(command_text)):
+            asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, user))
     except Exception:
         pass
 
@@ -2657,6 +2662,8 @@ async def run_remote_command(command_text: str, channel) -> None:
     _fp = fast_path.match(command_text)
     if _fp is not None and _fp.get("ack"):           # "ok thanks" may answer an offer
         _fp = fast_path.settle_ack(_fp, memory.get_working_memory(user))
+    if _fp is not None and _fp.get("farewell") and tier != ADMIN_TIER:
+        _fp = None          # a guest's good night keeps its warm answer, in the guest's own name
     if _fp is not None:
         fp_action = _fp.get("action")
         if fp_action:
@@ -3360,7 +3367,8 @@ async def backdoor_command(req: BackdoorRequest):
     await safe_send_all({"status": "processing_llm", "message": command_text})
     
     try:
-        asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, active_user))
+        if not fast_path.farewell(command_text):          # no model, and no fact in it
+            asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, active_user))
 
         # ── Deterministic fast-lane (Roadmap §3.4) — skip the LLM entirely ───
         _fp = fast_path.match(command_text)
@@ -3371,6 +3379,10 @@ async def backdoor_command(req: BackdoorRequest):
                 async with COMMAND_LOCK:
                     await engine.execute_with_retry(_fp["action"], True, None)
             _fp_say = _fp.get("say") or "Done, Sir."
+            if _fp.get("farewell"):
+                if active_user == "MOUSUMI":
+                    _fp_say = _fp_say.replace("Sir", "Madam")
+                fast_path.note_reply(_fp_say)
             await safe_send_all({"status": "complete", "result": _fp_say})
             asyncio.create_task(speaker.speak_text(_fp_say))
             return {"status": "success"}
@@ -3611,7 +3623,8 @@ async def backdoor_command(req: BackdoorRequest):
                         await safe_send_all({"status": "close_search", "message": "CLEARING DISPLAY."})
                         await safe_send_all({"status": "toggle_browser", "visible": False})
                         if atype == "sleep_protocol":
-                            asyncio.create_task(speaker.speak_text("Displays cleared and media paused. Goodnight, sir."))
+                            fast_path.note_reply(_SLEEP_PROTOCOL_SAID)
+                            asyncio.create_task(speaker.speak_text(_SLEEP_PROTOCOL_SAID))
                         else:
                             asyncio.create_task(speaker.speak_text("Display cleared."))
                     elif atype == "open_sticky_note":
@@ -4711,13 +4724,23 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                 print(f"[WS] Cleared stale pending save decision.")
                                 engine._pending_save_decision = None
 
+                        # "You too" after his good night (run 033457: heard as
+                        # "YouTube", and searched). It asks for nothing: back to
+                        # standby without a word, a model or a panel.
+                        if fast_path.farewell_echo(command_text):
+                            print(f"[VOICE] {command_text!r} right after a farewell: "
+                                  "taken as 'you too', closing quietly.", flush=True)
+                            await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
+                            break
+
                         # New valid command — clear any prior barge-in signal.
                         interrupt_flag.clear()
                         await safe_send({"status": "processing_llm", "message": command_text})
 
                         try:
                             # --- NEW: FIRE AUTONOMOUS BACKGROUND MEMORY EXTRACTION ---
-                            asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, active_user))
+                            if not fast_path.farewell(command_text):   # no model, and no fact in it
+                                asyncio.create_task(asyncio.to_thread(extract_and_store_memory, command_text, active_user))
                             
                             # --- Phase 4: Log turn to episodic memory ---
                             episodic_memory.log_turn("user", command_text, active_user)
@@ -4773,6 +4796,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             if not clean_response or clean_response.lstrip().startswith(("{", "[")):
                                 # Leftover raw JSON (e.g. empty actions) — never speak it.
                                 clean_response = ""
+                            fast_path.note_reply(clean_response)      # a farewell opens the echo window
                             json_match = _parsed.is_action
 
                             if json_match:
@@ -4893,7 +4917,8 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                             await safe_send({"status": "toggle_browser", "visible": False})
                                             
                                             if atype == "sleep_protocol":
-                                                asyncio.create_task(speaker.speak_text("Displays cleared and media paused. Goodnight, sir."))
+                                                fast_path.note_reply(_SLEEP_PROTOCOL_SAID)
+                                                asyncio.create_task(speaker.speak_text(_SLEEP_PROTOCOL_SAID))
                                             else:
                                                 asyncio.create_task(speaker.speak_text("Display cleared."))
                                         elif atype == "open_sticky_note":

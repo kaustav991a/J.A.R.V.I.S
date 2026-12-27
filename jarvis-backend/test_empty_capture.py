@@ -63,7 +63,7 @@ import speech_recognition as sr  # noqa: E402
 
 import recorder  # noqa: E402
 import speaker  # noqa: E402
-from modules import sfx_manager, stt_route, streaming_stt, turn_timing  # noqa: E402
+from modules import fast_path, sfx_manager, stt_route, streaming_stt, turn_timing  # noqa: E402
 from modules.barge_in import BargeIn  # noqa: E402
 from modules.contracts import Ev, Source, make_event  # noqa: E402
 from modules.event_bus import EventBus, set_bus  # noqa: E402
@@ -491,7 +491,7 @@ async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False,
         listen_to_mic=hear, take_not_understood=spoke_unheard, wait_for_jarvis=wake,
         pop_pending_utterance=lambda: None, _admin_override_granted=lambda p: (True, "harness"),
         _smart_briefing=lambda *a: "Good evening, Sir.", overnight_worker=None,
-        interrupt_flag=asyncio.Event(), _DESK_PENDING={"cid": pending},
+        interrupt_flag=asyncio.Event(), _DESK_PENDING={"cid": pending}, fast_path=fast_path,
         _CHAT_HIDE_PHRASES=("hide the chat",), _CHAT_SHOW_PHRASES=())
     ns.update(over)
     exec(LOOP, ns)

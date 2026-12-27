@@ -255,6 +255,13 @@ class GestureConfig:
     # above it. Run 222558: 0.40 let a parked hand (0.32) right-click the taskbar.
     dwell_max_gap: float = 0.25
     dwell_loosen_s: float = 0.3
+    # At the edge of the screen the hand is at the end of its reach and the tips stay
+    # further apart. Runs 122215 and 010607: the holds he meant there had a median of
+    # 0.20 to 0.29, and the parked hands of run 222558 one of 0.31 and more. So with the
+    # cursor in the outer dwell_edge_margin (the taskbar is 0.044 high) the limit is
+    # dwell_edge_gap. Everywhere else it stays dwell_max_gap.
+    dwell_edge_gap: float = 0.30
+    dwell_edge_margin: float = 0.045
     # Run 222558: 13 pinches stayed down for up to 25 s, because his relaxed hand
     # rests with the tips 0.3 to 0.5 apart and never passes pinch_up. A pinch also
     # ends once the gap is this much wider than at its closest. The next one must
@@ -347,6 +354,7 @@ class GestureConfig:
                                ("JARVIS_PINCH_UP", "pinch_up"),
                                ("JARVIS_DWELL_RIGHT_CLICK_S", "dwell_right_click_s"),
                                ("JARVIS_DWELL_MAX_GAP", "dwell_max_gap"),
+                               ("JARVIS_DWELL_EDGE_GAP", "dwell_edge_gap"),
                                ("JARVIS_TAP_REOPEN", "tap_reopen"),
                                ("JARVIS_GRAB_AFTER_PINCH_S", "grab_after_pinch_s"),
                                ("JARVIS_GRAB_TRANSIT_S", "grab_transit_s"),
@@ -960,12 +968,22 @@ class GestureEngine:
         self._near_n = self._near_open_n = 0
         self._near_gaps: list[float] = []
 
+    def _hold_limit(self) -> float:
+        """How far apart the tips may be for a right click, where the cursor is now.
+        Relative mode does not know where that is, and keeps the one tight limit."""
+        cfg, at = self.cfg, self._last_emit
+        if cfg.mapping_mode == "relative" or at is None:
+            return cfg.dwell_max_gap
+        m = cfg.dwell_edge_margin
+        edge = any(v <= m or v >= 1.0 - m for v in at)
+        return max(cfg.dwell_max_gap, cfg.dwell_edge_gap) if edge else cfg.dwell_max_gap
+
     def _track_hold(self, pose: str, d_left: float, t: float) -> None:
         """One frame of a pinch that is down: are the tips still together?"""
         self._hold_gaps.append(d_left)
         if t - self._hold_ok_t > self.cfg.dwell_loosen_s:
             self._parked = True
-        if d_left <= self.cfg.dwell_max_gap and pose != "fist":
+        if d_left <= self._hold_limit() and pose != "fist":
             self._hold_ok_t = t
 
     def _note_gaps(self, gaps: "list[float]", release: float) -> None:
@@ -1090,7 +1108,7 @@ class GestureEngine:
         self._note_gaps(self._hold_gaps, d_left)
 
         if held >= self.cfg.dwell_right_click_s:
-            loose = self._parked or self.last_pinch_typical > self.cfg.dwell_max_gap
+            loose = self._parked or self.last_pinch_typical > self._hold_limit()
             intents.append(("pinch_cancelled",) if loose else ("right_click",))
             self._last_click_t = -1e9   # a dwell is not a left tap
             return

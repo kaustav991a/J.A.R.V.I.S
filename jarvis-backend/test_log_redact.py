@@ -76,6 +76,27 @@ def with_get(fake):
 
 # ── the weather client ───────────────────────────────────────────────────────
 
+def t_the_key_travels_over_tls():
+    check(sensors.BASE_URL == "https://api.openweathermap.org/data/2.5/weather",
+          f"the weather is asked over https ({sensors.BASE_URL})")
+    asked = []
+
+    def answer(url, params=None, timeout=None):
+        asked.append(url)
+        raise requests.exceptions.ConnectTimeout("the harness has no network")
+    with_get(answer)
+    check(asked and all(u.startswith("https://") for u in asked), f"...and that is the address used ({asked})")
+    here = os.path.dirname(os.path.abspath(__file__))
+    plain = []
+    for folder in (here, os.path.join(here, "modules")):
+        for name in sorted(os.listdir(folder)):
+            if name.endswith(".py") and not name.startswith("test_"):
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+                    if "http://api.openweathermap" in f.read():
+                        plain.append(name)
+    check(plain == [], f"no other file asks for it in plain http ({plain})")
+
+
 def t_a_connection_error():
     check(sensors.API_KEY == KEY, "the harness runs with its own key")
     real, sensors.BASE_URL = sensors.BASE_URL, "http://127.0.0.1:9/data/2.5/weather"
@@ -167,7 +188,7 @@ def _run(fn):
 
 
 if __name__ == "__main__":
-    for _fn in (t_a_connection_error, t_the_line_of_the_run, t_a_refused_key, t_a_mistyped_gemini_key, t_redact):
+    for _fn in (t_the_key_travels_over_tls, t_a_connection_error, t_the_line_of_the_run, t_a_refused_key, t_a_mistyped_gemini_key, t_redact):
         _run(_fn)
     print("-" * 60)
     print(f"{_n - _bad}/{_n} passed.")

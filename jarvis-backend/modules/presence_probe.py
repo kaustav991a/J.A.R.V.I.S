@@ -305,6 +305,7 @@ def ping_succeeded(output: str) -> bool:
 _desk_lock = threading.Lock()
 _desk_present = False
 _desk_stamp = 0.0
+_owner_match_stamp: float | None = None      # the last True, kept when a False follows it
 
 
 def note_desk_presence(present: bool, now: float | None = None) -> None:
@@ -314,10 +315,22 @@ def note_desk_presence(present: bool, now: float | None = None) -> None:
     the camera stack into the notify path), and the daemon already knows the
     answer once per second.
     """
-    global _desk_present, _desk_stamp
+    global _desk_present, _desk_stamp, _owner_match_stamp
     with _desk_lock:
         _desk_present = bool(present)
         _desk_stamp = time.monotonic() if now is None else now
+        if _desk_present:
+            _owner_match_stamp = _desk_stamp
+
+
+def owner_match_age(now: float | None = None) -> float | None:
+    """Seconds since the gesture camera last knew the owner's face, None if it never did.
+
+    `at_desk` answers for this moment. Somebody who asks once a minute needs this one:
+    a match between two questions is gone from `at_desk` 3.5 s later."""
+    t = time.monotonic() if now is None else now
+    with _desk_lock:
+        return None if _owner_match_stamp is None else max(0.0, t - _owner_match_stamp)
 
 
 def at_desk(max_age_s: float = DESK_PRESENCE_MAX_AGE_S, now: float | None = None) -> bool:

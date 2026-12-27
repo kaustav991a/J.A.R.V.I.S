@@ -2415,6 +2415,9 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
         return
 
     # ── 1. deterministic lane first ─────────────────────────────────────────
+    if not persist and fast_path.farewell_echo(user_text):
+        yield ("final", "")          # "you too", heard as "YouTube": the voice loop closes on it
+        return
     _fp = fast_path.match(user_text)
     if _fp is not None and _fp.get("ack"):
         # A bare "okay" right after JARVIS asked him something is his answer,
@@ -2437,6 +2440,8 @@ def process_command_stream(user_text: str, active_user: str = "KAUSTAV", *,
             yield ("final", "")
             return
         say = _fp.get("say") or f"Done, {title}."
+        if _fp.get("farewell"):
+            say = say.replace("Sir", title)
         memory.add_to_working_memory("assistant", say, user=active_user)
         emitted.append(say)
         yield ("sentence", say)
