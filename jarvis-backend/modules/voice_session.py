@@ -132,12 +132,17 @@ class VoiceSession:
         if state is None:
             await self._broadcast(payload)
             return
+        payload = dict(payload)
+        ms = payload.pop("followup_remaining_ms", None)    # not in the frame a late HUD gets
         self._last_frame = dict(payload)
         if self._set_state is None:
             await self._broadcast(payload)
             return
+        extra = {}
+        if ms is not None and state == VoiceState.LISTENING:
+            state, extra = VoiceState.FOLLOWUP_LISTENING, {"followup_remaining_ms": int(ms)}
         await self._set_state(state, reason=str(status), user=payload.get("user"),
-                              legacy=dict(payload))
+                              legacy=dict(payload), **extra)
 
     def sync_status_update(self, status_str: str, message_str: str) -> None:
         """Called from the mic thread: publish thread-safely, never touch a socket."""
@@ -165,14 +170,20 @@ class VoiceSession:
         return n
 
     # -- the barge-in hazard -----------------------------------------------------
-    async def before_listen(self) -> None:
+    async def before_listen(self, after_reply: bool = False) -> None:
         """With barge-in on the hub no longer waits for his speech to end, so a capture
         must not start while he is speaking -- except right after a barge-in, which has
-        already silenced him (is_speaking drops) and set the interrupt flag."""
+        already silenced him (is_speaking drops) and set the interrupt flag.
+
+        `after_reply`: the state is still the one of the turn. Many replies are spoken in
+        the background with no frame of their own, so SPEAKING is said here."""
         if self.speculator is not None:
             self.speculator.reset()      # a new utterance: drop any stale pre-think
         if self._is_speaking is None:
             return
+        if (after_reply and self._set_state is not None and self._is_speaking()
+                and self._last_frame.get("status") != "speaking"):
+            await self._set_state(VoiceState.SPEAKING, reason="reply")
         waited = 0.0
         while (self._is_speaking() and not (self._interrupted and self._interrupted())
                and not self._closed.is_set() and waited < QUIET_WAIT_MAX_S):

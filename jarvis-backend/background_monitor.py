@@ -93,7 +93,7 @@ def _default_desk_locked() -> bool:
 
 
 #: Voice states that mean he is talking to it right now.
-_VOICE_ACTIVE = frozenset({VoiceState.LISTENING, VoiceState.THINKING})
+_VOICE_ACTIVE = frozenset({VoiceState.LISTENING, VoiceState.FOLLOWUP_LISTENING, VoiceState.THINKING})
 
 
 def _default_queue_results(owner=OWNER_NAME):

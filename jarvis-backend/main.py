@@ -1618,6 +1618,7 @@ async def lifespan(app: FastAPI):
                 if text == absence_lock.SHOWN:         # a refusal is shown, not spoken
                     await send_ui_update(dict(absence_lock.REFUSED_FRAME))
                     return
+                fast_path.note_reply(text)             # first: this mic hears "you too" over him
                 await speaker.speak_text(text)
 
             _voice_channel = _CbCh("voice:fullduplex", _voice_reply,
@@ -1631,6 +1632,10 @@ async def lifespan(app: FastAPI):
                 if absence_lock.LOCK.up:
                     print("[LOCK] full-duplex command refused: the desk is locked.", flush=True)
                     asyncio.run_coroutine_threadsafe(_voice_reply(absence_lock.SHOWN), _fd_loop)
+                    return
+                if fast_path.farewell_echo(text):      # "you too", as in the voice loop
+                    print(f"[VOICE] {text.strip()!r} right after a farewell: "
+                          "taken as 'you too', not run.", flush=True)
                     return
                 asyncio.run_coroutine_threadsafe(
                     run_remote_command(text.strip(), _voice_channel), _fd_loop)
@@ -4376,6 +4381,14 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 _confirm_reask_cid = None
                 # He has said "I didn't catch that" since the last turn he understood.
                 _said_missed = False
+                # Whether the next capture needs the wake word, and how long it stays open.
+                from modules import followup
+                _follow = followup.FollowUp()
+                _turn_loop = asyncio.get_running_loop()
+
+                def _he_began():        # on the microphone's thread
+                    asyncio.run_coroutine_threadsafe(
+                        safe_send({"status": "listening", "message": "LISTENING..."}), _turn_loop)
 
                 while True:
                     if _fd_pending:
@@ -4385,12 +4398,34 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                         _wake_ms = _tt.take_wake_ms()
                         print(f"[FULL-DUPLEX] Using captured over-talk as command: '{command_text}'", flush=True)
                     else:
-                        await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
-                        # WP-2.7: with barge-in on the hub no longer waits for his speech to end;
-                        # the session holds the capture until he is quiet (no-op on the legacy door).
-                        if before_listen is not None:
-                            await before_listen()
-                        command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
+                        if _follow.waiting:
+                            await asyncio.sleep(0)      # a reply given to create_task begins now
+                            if before_listen is not None:
+                                await before_listen(after_reply=True)
+                        _how, _window_ms = _follow.next(cut=interrupt_flag.is_set(),
+                                                        asked=_DESK_PENDING["cid"] is not None)
+                        if _how == "followup":
+                            print(f"[VOICE] follow-up window open: {_window_ms} ms, no wake word needed.",
+                                  flush=True)
+                            await safe_send({"status": "listening", "message": "AWAITING INPUT...",
+                                             "followup_remaining_ms": _window_ms})
+                            command_text = await asyncio.to_thread(
+                                listen_to_mic, sync_status_update, start_timeout_s=_window_ms / 1000,
+                                on_speech=_he_began, cancelled=followup.desk_locked)
+                        elif _how == "listen":
+                            await safe_send({"status": "listening", "message": "AWAITING INPUT..."})
+                            # WP-2.7: with barge-in on the hub no longer waits for his speech to end;
+                            # the session holds the capture until he is quiet (no-op on the legacy door).
+                            if before_listen is not None:
+                                await before_listen()
+                            command_text = await asyncio.to_thread(listen_to_mic, sync_status_update)
+                        else:
+                            command_text = "CANCELLED"
+                        if command_text == "CANCELLED":
+                            print(f"[VOICE] no follow-up ({_how if _how != 'followup' else 'the desk was locked'}): "
+                                  "standby.", flush=True)
+                            await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
+                            break
                         # PIN D / WP-4.8: the endpoint DECISION, stamped by the recorder
                         # before transcription (so stt time is inside every stage), and
                         # the stt_ms it took. Falls back to "now" when nothing was stamped.
@@ -4427,6 +4462,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             _missed = f"I didn't catch that, {_t}."
                             await safe_send({"status": "speaking", "message": _missed})
                             await speaker.speak_text(_missed)
+                            _follow.turn()              # he was asked to say it again
                         continue
 
                     if command_text == "TIMEOUT" or not command_text:
@@ -4455,6 +4491,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                     if command_text:
                         command_lower = command_text.lower().strip()
                         _said_missed = False
+                        _follow.turn()
                         # F-35 reset it here on every landed turn, which was
                         # right while the only re-ask came from a FAILED
                         # transcription — those `continue` above this line
@@ -4485,6 +4522,11 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             print("[LOCK] voice command refused: the desk is locked.", flush=True)
                             await safe_send(dict(absence_lock.REFUSED_FRAME))
                             break
+
+                        # New valid command — clear any prior barge-in signal. Here, before
+                        # the branches that answer by themselves and `continue`: a signal
+                        # left standing would open the next capture over his own answer.
+                        interrupt_flag.clear()
 
                         # ── Phase 6: GOVERNANCE CONFIRMATION INTERCEPT (voice / WS path) ──
                         # Armed on the desk's own pinned id, never on
@@ -4733,8 +4775,6 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
                             break
 
-                        # New valid command — clear any prior barge-in signal.
-                        interrupt_flag.clear()
                         await safe_send({"status": "processing_llm", "message": command_text})
 
                         try:

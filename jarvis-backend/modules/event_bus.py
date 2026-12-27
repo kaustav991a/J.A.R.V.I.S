@@ -184,7 +184,12 @@ class EventBus:
             self.publish_threadsafe(evt)
             return evt
         self._published += 1
-        if evt.type in COALESCED:
+        if evt.type in COALESCED and evt.priority == Priority.SAFETY:
+            # "He was stopped" does not wait for the next flush, and an older level that
+            # does must not come out after it.
+            if self._slots.pop((evt.type, evt.source), None) is not None:
+                self._superseded += 1
+        elif evt.type in COALESCED:
             key = (evt.type, evt.source)
             if key in self._slots:
                 self._superseded += 1

@@ -155,10 +155,11 @@ def t_a_guess_at_his_words_asks_no_model_either():
 
 # ── the voice door: main.py's own loop ───────────────────────────────────────
 
-def talk(script, *, sleeps=(), user="KAUSTAV", late=0.0):
+def talk(script, *, sleeps=(), user="KAUSTAV", late=0.0, on_turn=lambda text: None, **over):
     """The real loop, the real fast path. Returns what was said, sent and asked.
-    `sleeps`: the utterances the model turns into the sleep protocol."""
-    asked, facts, frames = [], [], []
+    `sleeps`: the utterances the model turns into the sleep protocol. `captures`: what each
+    capture was opened with, {} for a plain one. `on_turn(text)` runs while the model answers."""
+    asked, facts, frames, captures = [], [], [], []
     fast_path.note_reply("")
 
     async def stream_turn(text, who, send, **kw):
@@ -167,6 +168,7 @@ def talk(script, *, sleeps=(), user="KAUSTAV", late=0.0):
             await send({"status": "speaking", "message": fp["say"]})
             return {"mode": "spoken", "text": fp["say"]}
         asked.append(text)
+        on_turn(text)
         if text in sleeps:
             return {"mode": "action", "raw": '{"actions": [{"action_type": "sleep_protocol", "target": ""}]}'}
         await send({"status": "search_result", "message": text})
@@ -186,8 +188,9 @@ def talk(script, *, sleeps=(), user="KAUSTAV", late=0.0):
     real, fast_path.time = fast_path.time, clock
     hear_real = rig.recorder.listen_to_mic
 
-    def hear(cb=None):
-        got = hear_real(cb)
+    def hear(cb=None, **kw):
+        captures.append(kw)
+        got = hear_real(cb, **kw)
         shift[0] += late                                 # so long after his last word
         return got
 
@@ -195,7 +198,8 @@ def talk(script, *, sleeps=(), user="KAUSTAV", late=0.0):
     try:
         with rig.desk() as ear:
             said = asyncio.run(rig.conversation(
-                ear, [(rig.SPEECH, s) if s not in ("wake",) else s for s in script], frames=frames, user=user,
+                ear, [(rig.SPEECH, s) if isinstance(s, str) and s != "wake" else s for s in script],
+                frames=frames, user=user, **over,
                 fast_path=fast_path, _stream_voice_turn=stream_turn, engine=engine, absence_lock=absence_lock,
                 extract_and_store_memory=lambda text, who: facts.append(text), action_parser=action_parser,
                 reasoning_guard=reasoning_guard, speculator=None, DATA_ACTIONS=set(),
@@ -206,36 +210,43 @@ def talk(script, *, sleeps=(), user="KAUSTAV", late=0.0):
     finally:
         fast_path.time = real
         rig.recorder.listen_to_mic = hear_real
-    return types.SimpleNamespace(said=said, asked=asked, facts=facts, frames=frames,
+    return types.SimpleNamespace(said=said, asked=asked, facts=facts, frames=frames, captures=captures,
                                  panels=[f for f in frames if f.get("status") == "search_result"])
 
 
 def t_the_second_farewell_of_the_run():
     for heard in ("YouTube", "you too", "you to", "YouTube channel"):
         r = talk(["good night Jarvis", heard])
+        check(len(r.captures) == 1 and r.asked == [], f"nobody listens after a good night ({len(r.captures)}, {r.asked})")
+        check(any(f.get("message") == "RESUMING STANDBY PROTOCOLS." for f in r.frames[-2:]),
+              f"...he is on standby ({r.frames[-2:]})")
+        # A cough that sounds like "hey jarvis" opens the microphone all the same.
+        r = talk(["good night Jarvis", "wake", heard])
         check(r.asked == [] and r.facts == [], f"good night, then {heard!r}: no model at all ({r.asked}, {r.facts})")
         check(r.panels == [], f"...and no panel ({r.panels})")
         check(r.frames[-1].get("status") == "online" or r.frames[-2].get("message") == "RESUMING STANDBY PROTOCOLS.",
               f"...he goes back to standby ({r.frames[-2:]})")
         check(any(f.get("message") == "RESUMING STANDBY PROTOCOLS." for f in r.frames), "...and the HUD is told")
-    r = talk(["good night Jarvis", "YouTube", "wake", "open youtube"])
+    r = talk(["good night Jarvis", "wake", "YouTube", "wake", "open youtube"])
     check(r.asked == ["open youtube"] and r.facts == ["open youtube"],
           f"called again, 'open youtube' is a request like any other ({r.asked})")
-    r = talk(["good night Jarvis", "open youtube"])
+    r = talk(["good night Jarvis", "wake", "open youtube"])
     check(r.asked == ["open youtube"], f"and so it is straight after the farewell ({r.asked})")
 
 
 def t_the_window_closes():
-    r = talk(["good night Jarvis", "YouTube"], late=21.0)
+    r = talk(["good night Jarvis", "wake", "YouTube"], late=21.0)
     check(r.asked == ["YouTube"], f"'YouTube' 21 s later is asked for ({r.asked})")
     r = talk(["what is the weather", "YouTube"])
     check(r.asked == ["what is the weather", "YouTube"], f"and so it is after any other turn ({r.asked})")
-    r = talk(["good night Jarvis", "what is the weather", "YouTube"])
+    r = talk(["good night Jarvis", "wake", "what is the weather", "YouTube"])
     check(r.asked == ["what is the weather", "YouTube"], f"a turn in between closes the window ({r.asked})")
 
 
 def t_the_first_farewell_of_the_run():
     r = talk(["I am going to sleep", "YouTube channel"], sleeps=("I am going to sleep",))
+    check(len(r.captures) == 1, f"nor does he listen after the sleep protocol ({len(r.captures)})")
+    r = talk(["I am going to sleep", "wake", "YouTube channel"], sleeps=("I am going to sleep",))
     check(SLEEP_SAID in r.said, f"the sleep protocol says goodnight ({r.said})")
     check(r.asked == ["I am going to sleep"] and r.panels == [],
           f"'YouTube channel' after it asks nobody 'which channel' ({r.asked})")

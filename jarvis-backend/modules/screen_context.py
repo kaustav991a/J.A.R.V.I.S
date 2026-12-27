@@ -45,7 +45,7 @@ REDACTED_TITLE = "[private window]"
 
 #: Voice states during which a screen read is plausible. LISTENING raises demand;
 #: THINKING/EXECUTING keep it up so the frame is still fresh when the turn reads it.
-_WATCH_STATES = frozenset({"LISTENING", "THINKING", "EXECUTING"})
+_WATCH_STATES = frozenset({"LISTENING", "FOLLOWUP_LISTENING", "THINKING", "EXECUTING"})
 
 Foreground = Callable[[], "tuple[int, str, int]"]
 

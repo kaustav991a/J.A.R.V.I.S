@@ -3,11 +3,23 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent      # every path anchors here, never on cwd
+
+
+FOLLOWUP_WINDOW_MS = 14000
+
+
+def _followup_ms(value: Any) -> int:
+    """0..30000. A typo in .env must not cost him the boot: it gives the default."""
+    try:
+        return int(max(0.0, min(30000.0, float(value))))
+    except (TypeError, ValueError):
+        return FOLLOWUP_WINDOW_MS
 
 
 class Settings(BaseSettings):
@@ -22,6 +34,8 @@ class Settings(BaseSettings):
     jarvis_stt_phrase_limit_s: float = Field(30.0, ge=10.0)
     jarvis_stt_start_timeout_s: float = Field(12.0, ge=5.0)
     jarvis_stt_provisional_s: float = Field(0.7, ge=0.3)   # silence that starts speculative work
+    # after a reply he may go on without the wake word for this long; 0 = never (modules/followup.py)
+    jarvis_followup_window_ms: Annotated[int, BeforeValidator(_followup_ms)] = FOLLOWUP_WINDOW_MS
     jarvis_kws: bool = True
     jarvis_kws_wake: str = "wake up,hey jarvis,hello jarvis,jarvis"
     # Only the phrases that name him interrupt speech (barge_in D4). The bare words

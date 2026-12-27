@@ -239,11 +239,13 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                       provisional_s: float, energy_floor: float = 0.0, stt=None,
                       on_partial=None, on_provisional=None, tap_name: str = "capture",
                       idle_timeout_s: float = 3.0, diag: dict | None = None,
-                      quiet_onset: float | None = None, own_quiet_s: float = math.inf):
+                      quiet_onset: float | None = None, own_quiet_s: float = math.inf,
+                      on_speech=None, cancelled=None):
     """Read hub frames until the utterance ends. Returns `(AudioData|None, reason)`.
 
     reason: "ok" (ended on pause_s of silence), "limit" (phrase limit), "timeout"
-    (no speech began within start_timeout_s), "dead" (hub stopped delivering frames).
+    (no speech began within start_timeout_s), "dead" (hub stopped delivering frames),
+    "cancelled" (`cancelled()` said so: what was recorded is dropped, speech or not).
     Time is measured in frames (20 ms each), so it is exact and testable.
 
     Before speech the onset threshold follows the hub's live noise floor frame by
@@ -254,7 +256,15 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
     `quiet_onset`, when given, is the lower clamp used while the floor reads as
     digital silence (onset_clamp). `own_quiet_s` is how long he has been quiet as the
     capture opens: what is left of OWN_TAIL_S is recorded but starts nothing.
+    `on_speech()` is called once, when somebody begins to speak.
     """
+    def _began():
+        if on_speech is not None:
+            try:
+                on_speech()
+            except Exception:  # noqa: BLE001 -- the capture matters more
+                pass
+
     import queue as _q
     from collections import deque
     import numpy as np
@@ -291,6 +301,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
             started = True
             frames, lead = list(handed[0]), handed[1]
             speech_n = len(frames)
+            _began()
             if stt is not None:
                 try:
                     for f in frames:
@@ -298,6 +309,9 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                 except Exception:  # noqa: BLE001
                     pass
         while True:
+            if cancelled is not None and cancelled():
+                reason = "cancelled"
+                break
             try:
                 fr = q.get(timeout=idle_timeout_s)
             except _q.Empty:
@@ -319,6 +333,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
                     frames = list(roll)
                     lead = len(frames) - ONSET_FRAMES
                     speech_n = ONSET_FRAMES
+                    _began()
                     if stt is not None:
                         try:
                             for f in frames:
@@ -360,7 +375,7 @@ def capture_utterance(hub, *, pause_s: float, phrase_limit_s: float, start_timeo
             diag.update(floor=floor, onset_thr=thr, end_thr=end_thr, peak=peak,
                         frames=n, waited_s=round(n * HUB_FRAME_S, 2), reason=reason,
                         started=started, lead=lead)
-        if not started:
+        if not started or reason == "cancelled":
             return None, reason
         pcm = np.concatenate([np.asarray(f, dtype=np.int16) for f in frames]).tobytes()
         return sr.AudioData(pcm, HUB_RATE, 2), reason
@@ -441,7 +456,11 @@ def _no_transcript(audio, speech_thr: float, lead: int = 0, own_tail_s: float = 
     return "UNKNOWN"
 
 
-def _listen_hub(hub, status_callback=None):
+#: What listen_to_mic returns when `cancelled` ended it. Nothing was transcribed.
+CANCELLED = "CANCELLED"
+
+
+def _listen_hub(hub, status_callback=None, *, start_timeout_s=None, on_speech=None, cancelled=None):
     from modules.config import get_settings
     st = get_settings()
     _tt.begin_capture()
@@ -466,7 +485,7 @@ def _listen_hub(hub, status_callback=None):
         hub,
         pause_s=st.jarvis_stt_pause_s,
         phrase_limit_s=st.jarvis_stt_phrase_limit_s,
-        start_timeout_s=st.jarvis_stt_start_timeout_s,
+        start_timeout_s=st.jarvis_stt_start_timeout_s if start_timeout_s is None else start_timeout_s,
         provisional_s=st.jarvis_stt_provisional_s,
         energy_floor=ENERGY_FLOOR / 32768.0,
         quiet_onset=quiet_onset_for_listen(),
@@ -474,7 +493,10 @@ def _listen_hub(hub, status_callback=None):
         on_partial=lambda t: _publish_partial(t, False),
         on_provisional=lambda t: _publish_partial(t, True) if t else None,
         diag=diag,
-        own_quiet_s=speaker.quiet_for())
+        own_quiet_s=speaker.quiet_for(),
+        on_speech=on_speech, cancelled=cancelled)
+    if reason == "cancelled":
+        return CANCELLED
     if audio is None:
         print(timeout_line(diag, "hub"), flush=True)
         if reason == "dead":
@@ -504,9 +526,15 @@ def _listen_hub(hub, status_callback=None):
     return text
 
 
-def listen_to_mic(status_callback=None):
-    """Public entry. Hub capture when an AudioHub is running, else the legacy mic."""
+def listen_to_mic(status_callback=None, *, start_timeout_s=None, on_speech=None, cancelled=None):
+    """Public entry. Hub capture when an AudioHub is running, else the legacy mic.
+
+    For a follow-up (modules/followup.py): `start_timeout_s` is how long somebody has to
+    begin, `on_speech()` is called when they do, and `cancelled()` ends it at any moment
+    with CANCELLED. The legacy mic can only look at `cancelled` before and after."""
     take_not_understood()                    # whatever an earlier capture left is stale
+    extra = {k: v for k, v in (("start_timeout_s", start_timeout_s), ("on_speech", on_speech),
+                               ("cancelled", cancelled)) if v is not None}
     from modules.config import get_settings  # WP-2.5: deafen only without barge-in
     if speaker.is_system_speaking and not get_settings().jarvis_barge_in:
         while speaker.is_system_speaking:
@@ -514,13 +542,14 @@ def listen_to_mic(status_callback=None):
     hub = _get_hub()
     if hub is not None:
         try:
-            return _listen_hub(hub, status_callback)
+            return _listen_hub(hub, status_callback, **extra)
         except Exception as e:  # noqa: BLE001
             print(f"[EARS WARNING] Hub capture failed ({e}) — using the legacy microphone.")
-    return _listen_legacy(status_callback)
+    extra.pop("on_speech", None)
+    return _listen_legacy(status_callback, **extra)
 
 
-def _listen_legacy(status_callback=None):
+def _listen_legacy(status_callback=None, *, start_timeout_s=None, cancelled=None):
     # --- THE DEAFEN LOOP ---
     # If J.A.R.V.I.S. is actively speaking, trap the script here.
     # It checks every 100ms and only opens the mic once he finishes.
@@ -529,6 +558,10 @@ def _listen_legacy(status_callback=None):
     if speaker.is_system_speaking:
         while speaker.is_system_speaking:
             time.sleep(0.1)
+    if cancelled is not None and cancelled():
+        return CANCELLED
+    if start_timeout_s is None:
+        start_timeout_s = START_TIMEOUT_S
     _tt.begin_capture()
 
     # Initialize the recognizer
@@ -569,8 +602,10 @@ def _listen_legacy(status_callback=None):
             
             try:
                 # Listen for audio
-                audio = recognizer.listen(source, timeout=START_TIMEOUT_S,
+                audio = recognizer.listen(source, timeout=start_timeout_s,
                                           phrase_time_limit=PHRASE_LIMIT_S)
+                if cancelled is not None and cancelled():
+                    return CANCELLED
                 _tt.note_endpoint()     # WP-4.8: the endpoint decision
 
                 # 3. Tell React we are processing
@@ -606,7 +641,7 @@ def _listen_legacy(status_callback=None):
             except sr.WaitTimeoutError:
                 # Never silent (WP-4.8 run 214046). The legacy recogniser keeps
                 # no peak, so the line carries its threshold only.
-                print(timeout_line({"waited_s": START_TIMEOUT_S, "reason": "timeout",
+                print(timeout_line({"waited_s": start_timeout_s, "reason": "timeout",
                                     "onset_thr": recognizer.energy_threshold / 32768.0},
                                    "legacy"), flush=True)
                 return "TIMEOUT"

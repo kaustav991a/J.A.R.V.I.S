@@ -51,7 +51,7 @@ from pydantic import BaseModel  # noqa: E402
 
 import background_monitor as bm  # noqa: E402
 import brain  # noqa: E402
-from modules import ws_commands  # noqa: E402
+from modules import fast_path, ws_commands  # noqa: E402
 from modules.contracts import Ev, Source, VoiceState, make_event  # noqa: E402
 
 try:
@@ -386,6 +386,7 @@ def t_the_full_duplex_microphone_is_refused_in_silence():
 
     async def go():
         ns = {"speaker": types.SimpleNamespace(speak_text=speak_text), "send_ui_update": to_hud, "asyncio": asyncio,
+              "fast_path": fast_path,
               "run_remote_command": run_remote_command, "_voice_channel": None, "_fd_loop": asyncio.get_running_loop()}
         exec(compile(ast.Module(body=[found["_voice_reply"], found["_fd_on_final"]], type_ignores=[]), "main.py", "exec"), ns)
         with contextlib.redirect_stdout(log):

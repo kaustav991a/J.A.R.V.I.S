@@ -353,6 +353,11 @@ def note_reply(reply: str, now: "float | None" = None) -> None:
     _farewell_t = (time.monotonic() if now is None else now) if said_bye else None
 
 
+def said_farewell(since: float) -> bool:
+    """Did he say good night at or after this moment (time.monotonic)?"""
+    return _farewell_t is not None and _farewell_t >= since
+
+
 def farewell_echo(user_text: str, now: "float | None" = None) -> bool:
     """True for "you too", however it was heard, right after he said good night. For the
     microphone only: a typed "youtube" was not misheard."""

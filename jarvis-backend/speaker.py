@@ -18,9 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from typing import AsyncIterator, Optional
 
-from modules import reasoning_guard, speech_sanitizer
+from modules import reasoning_guard, speech_level, speech_sanitizer
 from modules import turn_timing as _turn_timing
-from modules.contracts import Ev, JarvisEvent, Priority, Source, SpeechPayload, LevelPayload
+from modules.contracts import Ev, JarvisEvent, Priority, Source, SpeechLevelPayload, SpeechPayload
 
 # ==========================================
 # PHASE 8: LOCAL TTS TOGGLE
@@ -203,7 +203,6 @@ _last_stop_reason = "voice"
 _lock_loop = None
 _PLAY_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts-play")
 _POLL_S = 0.010
-_LEVEL_EVERY_S = 0.05
 _MP3_BYTES_PER_S = 6000.0     # edge-tts is 48 kbit/s mono; only used when PCM is unavailable
 _TAG_RE = re.compile(r'(\[.*?\])')
 _SENT_RE = re.compile(r'(?<=[.!?])\s+')
@@ -426,6 +425,7 @@ def stop_audio(reason: str = "voice") -> None:
     with _gen_lock:
         _generation += 1
         _last_stop_reason = reason
+    _meter.close()                        # first: the HUD goes dark with the sound, not after it
     stop_speaking_flag.set()
     u = _active
     if u is not None:
@@ -475,22 +475,18 @@ def _publish(ev, u: "_Utterance", *, priority=None, **kw) -> None:
         pass
 
 
-def _publish_level(u: "_Utterance", samples) -> None:
+def _publish_level(uid: str, levels: dict, closing: bool) -> None:
+    """One speech.level frame. The closing one is a stop: it does not wait in the bus."""
     bus = _bus()
     if bus is None:
         return
-    try:
-        import numpy as np
-        a = np.asarray(samples, dtype=np.float32) / 32768.0
-        if a.size == 0:
-            return
-        rms = min(1.0, float(np.sqrt(np.mean(a * a))))
-        peak = min(1.0, float(np.max(np.abs(a))))
-        bus.publish_threadsafe(JarvisEvent(
-            type=Ev.SPEECH_LEVEL, source=Source.VOICE, priority=Priority.AMBIENT, corr=u.id,
-            payload=LevelPayload(rms=rms, peak=peak).model_dump(mode="json")))
-    except Exception:
-        pass
+    bus.publish_threadsafe(JarvisEvent(
+        type=Ev.SPEECH_LEVEL, source=Source.VOICE, corr=uid,
+        priority=Priority.SAFETY if closing else Priority.AMBIENT,
+        payload=SpeechLevelPayload(**levels).model_dump(mode="json")))
+
+
+_meter = speech_level.SpeechMeter(_publish_level)
 
 
 def _aec_on() -> bool:
@@ -505,12 +501,14 @@ def _begin_utterance(gen: int, priority, utterance_id, text: str = "") -> "_Utte
     global _active
     u = _Utterance(utterance_id or uuid.uuid4().hex[:12], gen, priority)
     _active = u
+    _meter.open(u.id)
     _publish(Ev.SPEECH_START, u, text=text)
     return u
 
 
 async def _end_utterance(u: "_Utterance") -> None:
     global _active, is_system_speaking
+    _meter.close(u.id)                    # no-op when a stop closed it already
     try:
         if u.stopped():
             reason = _last_stop_reason if _last_stop_reason in _STOP_REASONS else "voice"
@@ -1242,7 +1240,6 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
     _tell_own_voice("clip_started", clip, t0)
     _mark_first_audio(u, t0)
     pushed = 0
-    last_level = 0.0
     n = len(clip.pcm) if clip.pcm is not None else 0
     while True:
         if u.stopped():
@@ -1260,10 +1257,9 @@ def _play_clip_blocking(clip: _Clip, u: "_Utterance") -> bool:
                 push_reference_pcm(chunk)
                 if max(chunk) > _QUIET_PCM:
                     _voiced_t = time.monotonic()
-                if elapsed - last_level >= _LEVEL_EVERY_S:
-                    last_level = elapsed
-                    _publish_level(u, chunk)
                 pushed = target
+                if _meter.due():          # after the AEC has it
+                    _meter.offer(u.id, clip.pcm[max(0, target - speech_level.WINDOW):target])
         else:
             _voiced_t = time.monotonic()      # no PCM to judge, so all of it counts
         if not out.busy():
@@ -1284,7 +1280,6 @@ def _play_live_blocking(clip: _Clip, live: _LiveAudio, u: "_Utterance", out) -> 
     _tell_own_voice("clip_started", clip, t0)
     _mark_first_audio(u, t0)
     dry = seen = 0
-    last_level = 0.0
     while True:
         if u.stopped():
             live.closed = True
@@ -1303,10 +1298,8 @@ def _play_live_blocking(clip: _Clip, live: _LiveAudio, u: "_Utterance", out) -> 
             dry = live.dry
             _tell_own_voice("clip_started", clip, t0 + dry / live.freq)
         seen = taken
-        now = time.monotonic()
-        if now - last_level >= _LEVEL_EVERY_S:
-            last_level = now
-            _publish_level(u, pull_reference_pcm(int(_LEVEL_EVERY_S * _REF_SR)))
+        if _meter.due():
+            _meter.offer(u.id, pull_reference_pcm(speech_level.WINDOW))
         if not out.busy():
             break
         time.sleep(_POLL_S)

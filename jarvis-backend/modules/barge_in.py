@@ -172,7 +172,7 @@ SECOND_TRY_S = (0.8, 4.0)
 #: (D:531-534) left the state on LISTENING with no capture behind it, and the
 #: orchestrator showed every later proactive line HUD-only, the return
 #: greeting included.
-TURN_STATES = frozenset({VoiceState.LISTENING, VoiceState.THINKING,
+TURN_STATES = frozenset({VoiceState.LISTENING, VoiceState.FOLLOWUP_LISTENING, VoiceState.THINKING,
                          VoiceState.EXECUTING, VoiceState.SPEAKING})
 
 

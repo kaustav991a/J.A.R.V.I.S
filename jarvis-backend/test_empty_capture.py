@@ -98,7 +98,7 @@ class Hub:
 
     def __init__(self, live=None, past=None):
         self.past = quiet(1.0) if past is None else past
-        self.live = np.concatenate([quiet(0) if live is None else live, quiet(14.0)])
+        self.live = np.concatenate([quiet(0) if live is None else live, quiet(16.0)])
 
     def noise_floor(self):
         return 0.0
@@ -468,14 +468,14 @@ async def conversation(ear, script, *, pending=None, user="KAUSTAV", tail=False,
         def __getattr__(self, name):
             return getattr(asyncio, name)
 
-    def hear(cb=None):
+    def hear(cb=None, **kw):
         if not todo or todo[0] == "wake":                    # he should be waiting for his name
             raise Done
         live, ear.text = todo.pop(0)
         if tail and said:
             live = np.concatenate([sound(HIM, 0.25), live])
         recorder.set_hub(Hub(live))
-        return recorder.listen_to_mic(cb)
+        return recorder.listen_to_mic(cb, **kw)
 
     def wake():
         if todo and todo[0] == "wake":

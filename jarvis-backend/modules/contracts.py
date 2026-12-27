@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 from enum import Enum, IntEnum
-from typing import Any, Callable, Literal, Optional
+from typing import Annotated, Any, Callable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -122,6 +122,10 @@ class VoiceState(str, Enum):
     OFFLINE = "OFFLINE"; AUTH = "AUTH"; BOOTING = "BOOTING"; STANDBY = "STANDBY"
     LISTENING = "LISTENING"; THINKING = "THINKING"; EXECUTING = "EXECUTING"
     SPEAKING = "SPEAKING"; INTERRUPTED = "INTERRUPTED"; LOCKDOWN = "LOCKDOWN"
+    FOLLOWUP_LISTENING = "FOLLOWUP_LISTENING"   # after a reply: no wake word needed
+
+
+FOLLOWUP_MAX_MS = 30000
 
 
 class VoiceStatePayload(BaseModel):
@@ -130,6 +134,8 @@ class VoiceStatePayload(BaseModel):
     user: Optional[str] = None
     reason: str = ""
     legacy: dict[str, Any] = Field(default_factory=dict)   # {"status": "...", "message": "..."}
+    #: FOLLOWUP_LISTENING only, and sent once as it opens: the HUD counts down by itself.
+    followup_remaining_ms: Optional[int] = Field(default=None, ge=0, le=FOLLOWUP_MAX_MS)
 
 
 class TranscriptPayload(BaseModel):
@@ -144,6 +150,17 @@ class LevelPayload(BaseModel):
     rms: float = Field(ge=0.0, le=1.0)
     peak: float = Field(ge=0.0, le=1.0)
     bands: list[float] = Field(default_factory=list, max_length=16)   # 0..1, low -> high
+
+
+SPEECH_BANDS = 8
+_Level = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
+
+class SpeechLevelPayload(BaseModel):
+    """speech.level. All zeros = he has just stopped, and nothing follows it."""
+    rms: _Level
+    peak: _Level
+    bands: list[_Level] = Field(min_length=SPEECH_BANDS, max_length=SPEECH_BANDS)   # 80 Hz -> 8 kHz
 
 
 class SpeechPayload(BaseModel):

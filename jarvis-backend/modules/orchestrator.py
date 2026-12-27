@@ -26,7 +26,8 @@ _log = get_logger("ORCH")
 
 Verdict = Literal["PREEMPT", "SPEAK", "DEFER", "SHOW", "DROP"]
 
-BUSY_USER = frozenset({VoiceState.LISTENING, VoiceState.THINKING, VoiceState.EXECUTING})
+BUSY_USER = frozenset({VoiceState.LISTENING, VoiceState.FOLLOWUP_LISTENING, VoiceState.THINKING,
+                       VoiceState.EXECUTING})
 PRE_SESSION = frozenset({VoiceState.OFFLINE, VoiceState.AUTH, VoiceState.BOOTING})
 DEFAULT_COOLDOWN_S = 300.0
 DEFER_TTL_S = {Priority.TASK: 60.0, Priority.PROACTIVE: 30.0}
@@ -167,10 +168,14 @@ class Orchestrator:
         return len(self._deferred)
 
     async def set_voice_state(self, state: VoiceState, *, reason: str = "",
-                              user: Optional[str] = None, legacy: Optional[dict] = None) -> None:
+                              user: Optional[str] = None, legacy: Optional[dict] = None,
+                              followup_remaining_ms: Optional[int] = None) -> None:
         prev, self._state = self._state, state
-        payload = VoiceStatePayload(state=state, prev=prev, user=user, reason=reason,
-                                    legacy=legacy or {})
+        payload = VoiceStatePayload(
+            state=state, prev=prev, user=user, reason=reason, legacy=legacy or {},
+            followup_remaining_ms=followup_remaining_ms).model_dump(mode="json")
+        if followup_remaining_ms is None:
+            del payload["followup_remaining_ms"]       # it belongs to one state only
         self._bus.publish(make_event(Ev.VOICE_STATE, Source.SYSTEM, payload,
                                      priority=Priority.USER))
 
