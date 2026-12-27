@@ -311,18 +311,24 @@ def t_vosk_fallback():
     from modules import stt_route as r
     o_local, o_fac = r._local_transcribe, r._vosk_factory
     try:
-        r._local_transcribe = lambda audio: ""
+        r._local_transcribe = lambda audio: None
         v = FakeVosk()
         r._vosk_factory = lambda: v
         text, eng = r.transcribe(BadRec(sr.RequestError("down")), FakeAudio(), cloud_timeout=1)
-        check((text, eng) == ("hello from vosk", "vosk"), "cloud down + local empty -> vosk answers")
+        check((text, eng) == ("hello from vosk", "vosk"), "cloud down + no local model -> vosk answers")
         check(v.calls > 0, "vosk was fed the audio")
+
+        r._local_transcribe = lambda audio: ""
+        v1 = FakeVosk()
+        r._vosk_factory = lambda: v1
+        text, eng = r.transcribe(BadRec(sr.RequestError("down")), FakeAudio(), cloud_timeout=1)
+        check((text, eng) == ("", "local") and v1.calls == 0, "the local model heard no speech -> vosk may not guess")
 
         r._local_transcribe = lambda audio: "whisper text"
         text, eng = r.transcribe(BadRec(sr.RequestError("down")), FakeAudio(), cloud_timeout=1)
         check((text, eng) == ("whisper text", "local"), "local still comes before vosk")
 
-        r._local_transcribe = lambda audio: ""
+        r._local_transcribe = lambda audio: None
         v2 = FakeVosk()
         r._vosk_factory = lambda: v2
         text, eng = r.transcribe(BadRec(sr.UnknownValueError()), FakeAudio(), cloud_timeout=1)

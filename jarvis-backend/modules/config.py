@@ -54,6 +54,23 @@ def _kokoro_speed(value: Any) -> float:
     return min(2.0, max(0.5, speed)) if speed == speed else 1.0      # a NaN is no speed
 
 
+STT_ENGINES = ("auto", "google", "whisper")
+WHISPER_PORT = 8178
+
+
+def _stt_engine(value: Any) -> str:
+    name = str(value or "").strip().lower()
+    return name if name in STT_ENGINES else "auto"
+
+
+def _whisper_port(value: Any) -> int:
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return WHISPER_PORT
+    return port if 1024 <= port <= 65535 else WHISPER_PORT
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore",
                                       case_sensitive=False)
@@ -93,6 +110,10 @@ class Settings(BaseSettings):
     jarvis_kokoro_voice: Annotated[str, BeforeValidator(_kokoro_voice)] = "bm_george"
     jarvis_kokoro_speed: Annotated[float, BeforeValidator(_kokoro_speed)] = 1.0
     jarvis_kokoro_pronunciations: str = ""                 # "Word=Respelling; Other=Respelling"
+    # M1B.3, modules/whisper_stt.py: speech recognition on the graphics card
+    jarvis_stt_engine: Annotated[str, BeforeValidator(_stt_engine)] = "auto"
+    jarvis_whisper_port: Annotated[int, BeforeValidator(_whisper_port)] = WHISPER_PORT
+    jarvis_whisper_prompt: str = ""                        # empty = one sentence with the owner and the city
     jarvis_audio_in_device: str = ""                       # empty = system default
     # eyes
     jarvis_cam_sources: str = ""

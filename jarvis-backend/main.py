@@ -1295,9 +1295,11 @@ async def lifespan(app: FastAPI):
     # voice fails. With JARVIS_TTS_ENGINE=auto or kokoro it loads now, and the end of the
     # load stops every other thread for a second, so it should be over before the microphone
     # opens. Serving only: a harness that runs lifespan must not load a model.
-    from modules import kokoro_tts
+    # The local speech recogniser is a program of its own and stops nothing.
+    from modules import kokoro_tts, whisper_stt
     if stall_monitor.is_server_process():
         kokoro_tts.voice.start()
+        whisper_stt.server.start()
 
     # G5.7: report missing keys/models up front so a misconfig shows as a clear
     # boot line, not a confusing runtime failure later. Never blocks startup.
@@ -1725,6 +1727,7 @@ async def lifespan(app: FastAPI):
     if _VOICE_SESSION is not None:
         await _bounded(_VOICE_SESSION.close(), "voice_session")
     await _bounded(asyncio.to_thread(kokoro_tts.voice.unload), "local_voice")
+    await _bounded(asyncio.to_thread(whisper_stt.server.stop), "whisper_server")
     if _audio_stack is not None:
         await _bounded(_vs.stop_audio_stack(_audio_stack), "audio_stack")
     if _screen_ctx is not None:
