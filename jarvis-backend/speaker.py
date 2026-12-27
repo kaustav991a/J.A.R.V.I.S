@@ -648,6 +648,7 @@ _live_sink: contextvars.ContextVar = contextvars.ContextVar("tts_live_sink", def
 # connection. edge_tts opens a new WebSocket for every clip and does not say when it is
 # up. It does read its own `partial_text` to write the request, and that is the first
 # thing it does on an open socket. Measured only: no request, byte or wait changes.
+# No connection can be kept: edge_tts 7.3.1 takes a `connector` and closes it after one clip.
 class _WatchedState(dict):
     """edge_tts.Communicate.state, which remembers when the request was written."""
     opened_t: Optional[float] = None

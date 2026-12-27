@@ -136,7 +136,7 @@ class _Rec:
         self.behaviour = behaviour
         self.calls = 0
 
-    def recognize_google(self, audio):
+    def recognize_google(self, audio, language="en-US"):
         self.calls += 1
         return self.behaviour()
 

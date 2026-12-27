@@ -1,6 +1,7 @@
 """config.py — one typed view of .env. New code reads settings; it never calls os.getenv."""
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
@@ -22,6 +23,15 @@ def _followup_ms(value: Any) -> int:
         return FOLLOWUP_WINDOW_MS
 
 
+STT_LANG = "en-IN"
+
+
+def _stt_lang(value: Any) -> str:
+    """A language tag. A typo in .env must not cost him his hearing: it gives the default."""
+    tag = str(value or "").strip()
+    return tag if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", tag) else STT_LANG
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore",
                                       case_sensitive=False)
@@ -34,6 +44,8 @@ class Settings(BaseSettings):
     jarvis_stt_phrase_limit_s: float = Field(30.0, ge=10.0)
     jarvis_stt_start_timeout_s: float = Field(12.0, ge=5.0)
     jarvis_stt_provisional_s: float = Field(0.7, ge=0.3)   # silence that starts speculative work
+    # what Google is told it hears. en-IN: his English, and names such as Kaustav or Ichhapur
+    jarvis_stt_lang: Annotated[str, BeforeValidator(_stt_lang)] = STT_LANG
     # after a reply he may go on without the wake word for this long; 0 = never (modules/followup.py)
     jarvis_followup_window_ms: Annotated[int, BeforeValidator(_followup_ms)] = FOLLOWUP_WINDOW_MS
     jarvis_kws: bool = True

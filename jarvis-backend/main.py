@@ -1039,6 +1039,15 @@ def _remember_screen_answer(batched: list, answer: str, user: str) -> None:
         memory.note_action_answer("read_screen", answer, read, user=user)
 
 
+async def _reply_frames(send_fn, shown: dict, text: str) -> None:
+    """One more sentence of a reply, on the HUD: `shown` puts the text where this reply
+    has its place, "speaking" says that he is saying it. Second, because the pill shows
+    the newest status. Without it the orb stayed EXECUTING and the pill said READY while
+    he gave the weather (run 182700)."""
+    await send_fn(shown)
+    await send_fn({"status": "speaking", "message": text})
+
+
 async def _stream_synthesize_speak(
     original_query: str,
     raw_data: str,
@@ -1097,17 +1106,16 @@ async def _stream_synthesize_speak(
             # ── UI/Audio Concurrency: push text to UI BEFORE blocking on TTS ──────
             if has_web_search:
                 # Progressive satellite text update
-                await safe_send_fn(
-                    {
-                        "status": "search_result",
-                        "message": "SATELLITE DATA LINK",
-                        "result": assembled,
-                    }
-                )
+                shown = {
+                    "status": "search_result",
+                    "message": "SATELLITE DATA LINK",
+                    "result": assembled,
+                }
             else:
                 # For non-web synthesis: stream each sentence progressively so the
                 # chat bubble builds up word-by-word as JARVIS speaks.
-                await safe_send_fn({"status": "complete", "result": assembled})
+                shown = {"status": "complete", "result": assembled}
+            await _reply_frames(safe_send_fn, shown, assembled)
 
             # Await TTS AFTER the UI has already received the text.
             # Phase 7.1.2 ordering: awaiting (not fire-and-forget) ensures concurrent
@@ -1117,7 +1125,10 @@ async def _stream_synthesize_speak(
         stop.set()  # also on cancellation: stop generating for a dead consumer
 
     await asyncio.to_thread(t.join, 3.0)
-    return " ".join(full_sentences)
+    full_text = " ".join(full_sentences)
+    if full_text:       # he is done: a typed turn has no later frame that ends "speaking"
+        await safe_send_fn({"status": "complete", "result": full_text})
+    return full_text
 
 
 async def _stream_briefing_speak(
@@ -1154,12 +1165,13 @@ async def _stream_briefing_speak(
         assembled = " ".join(full_sentences).strip()
         # ── UI/Audio Concurrency: update UI and start TTS simultaneously ──────
         await asyncio.gather(
-            safe_send_fn({"status": "complete", "result": assembled}),
+            _reply_frames(safe_send_fn, {"status": "complete", "result": assembled}, assembled),
             speaker.speak_text(sentence),
         )
 
     full_text = " ".join(full_sentences).strip()
     if full_text:
+        await safe_send_fn({"status": "complete", "result": full_text})
         episodic_memory.log_turn("assistant", _BRIEFING_EPISODIC_PLACEHOLDER, active_user_)
     return full_text
 
@@ -1220,7 +1232,7 @@ async def _stream_deep_memory_speak(
             assembled = " ".join(full_sentences).strip()
             # ── UI/Audio Concurrency: push assembled text to UI BEFORE TTS blocks ─
             await asyncio.gather(
-                safe_send_fn({"status": "complete", "result": assembled}),
+                _reply_frames(safe_send_fn, {"status": "complete", "result": assembled}, assembled),
                 speaker.speak_text(sentence),
             )
     finally:
@@ -1229,6 +1241,7 @@ async def _stream_deep_memory_speak(
     await asyncio.to_thread(t.join, 3.0)
     full_text = " ".join(full_sentences).strip()
     if full_text:
+        await safe_send_fn({"status": "complete", "result": full_text})
         # SILENCE PROTOCOL: log terse placeholder — not the full monologue
         episodic_memory.log_turn("assistant", "[System: Delivered Deep Memory Profile to user.]", active_user_)
     return full_text
@@ -3861,6 +3874,13 @@ def _get_event_bus():
     return get_bus()
 
 
+def _runs_voice_loop(owns) -> bool:
+    """`owns()`, until the server stops. From then on every wait for a wake word returns at
+    once, and the session is closed only seconds later: run 182333 went round 483 times in
+    between, with a session digest each time."""
+    return owns() and not is_shutting_down.is_set()
+
+
 def _release_voice_loop(websocket) -> None:
     """Give the loop up, but only if this connection is what holds it."""
     _voice_ownership.release(websocket)
@@ -4353,7 +4373,9 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                 jarvis_called = True
             else:
                 jarvis_called = await asyncio.to_thread(wait_for_jarvis)
-                
+                if not jarvis_called and not owns():
+                    break               # nobody called: the top of the loop ends it
+
             from modules import absence_lock
             if jarvis_called and absence_lock.desk_locked():
                 # Whichever lock it is, whoever calls is not asked what they want,
@@ -5196,7 +5218,7 @@ async def _legacy_socket_voice(websocket, gone, safe_send, sync_status_update, _
         print("[VOICE] previous listener has not released the microphone "
               "in time — starting anyway.", flush=True)
     await _voice_turn_loop(
-        owns=lambda: _owns_voice_loop(websocket),
+        owns=lambda: _runs_voice_loop(lambda: _owns_voice_loop(websocket)),
         wake_wait=lambda: asyncio.to_thread(_wake_word_for, websocket),
         safe_send=safe_send, sync_status_update=sync_status_update,
         _weather_now=_weather_now)
@@ -5251,7 +5273,7 @@ async def _session_weather_now():
 async def _session_body(session) -> None:
     """What `VoiceSession` runs: the shared turn loop with session-owned I/O."""
     await _voice_turn_loop(
-        owns=session.owns,
+        owns=lambda: _runs_voice_loop(session.owns),
         wake_wait=lambda: asyncio.to_thread(_wake_word_for, session),
         safe_send=session.safe_send,
         sync_status_update=session.sync_status_update,

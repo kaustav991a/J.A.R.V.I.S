@@ -90,6 +90,16 @@ def _vosk_transcribe(audio) -> str:
         return ""
 
 
+def language() -> str:
+    """JARVIS_STT_LANG. It was the library's own en-US until 2026-12-27."""
+    from modules.config import STT_LANG, get_settings
+    try:
+        return get_settings().jarvis_stt_lang
+    except Exception as e:  # noqa: BLE001 -- another broken setting must not make him deaf
+        print(f"[STT] settings not readable ({type(e).__name__}): language {STT_LANG}.", flush=True)
+        return STT_LANG
+
+
 def transcribe_pcm(pcm: bytes, sample_rate: int = 16000, *, tag: str = "STT",
                    cloud_timeout: float = 7.0, prefer_local: bool = False) -> tuple[str, str]:
     """PCM int16 entry point (blueprint 5 WP-2.3). Never raises."""
@@ -119,7 +129,7 @@ def transcribe(recognizer, audio, *, cloud_timeout: float = 5.0,
             recognizer.operation_timeout = cloud_timeout
         except Exception:  # noqa: BLE001
             pass
-        future = _POOL.submit(recognizer.recognize_google, audio)
+        future = _POOL.submit(recognizer.recognize_google, audio, language=language())
         return future.result(timeout=cloud_timeout).strip(), "cloud"
     except sr.UnknownValueError:
         # Heard, judged, rejected. Not an outage — do not guess.

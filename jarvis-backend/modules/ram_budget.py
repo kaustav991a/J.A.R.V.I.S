@@ -56,6 +56,13 @@ and the local text leg is the offline fallback. At that point there is no cheape
 alternative left to escalate to, so refusing does not redirect the work — it
 throws the work away. This module therefore advises, and never blocks.
 
+WHERE REFUSAL IS RIGHT (2026-12-27)
+-----------------------------------
+A local speech or intent model is the other case: it is loaded to be FASTER than a cloud
+that already works, and it stays loaded. When it does not fit, the cloud answers and
+nothing is lost, while loading it anyway slows the whole desk. `can_load_local_model` is
+for those loaders, and it does say no. Not for the two legs above.
+
 FOOTPRINTS ARE READ, NOT HARDCODED
 ----------------------------------
 Sizes come from ollama's own endpoints, so they stay right when he pulls a
@@ -71,6 +78,7 @@ from __future__ import annotations
 
 import os
 import time
+from typing import NamedTuple, Optional
 
 #: Free RAM that should REMAIN after a model is resident for a load to count as
 #: comfortable. Not a hard floor — see the module docstring.
@@ -84,6 +92,13 @@ TIGHT_TIMEOUT_S = float(os.getenv("JARVIS_TIGHT_LOCAL_TIMEOUT_S", "240"))
 #: How long ollama should hold a model that only just fitted. Short, so a one-off
 #: screen read gives the memory back instead of sitting on it for five minutes.
 TIGHT_KEEP_ALIVE = os.getenv("JARVIS_TIGHT_KEEP_ALIVE", "30s")
+
+#: RAM that must still be free once a model that STAYS is loaded. With 2.6 GB free a load
+#: took 91.9 s (above); this leaves room for the HUD, the camera and a browser tab.
+RAM_RESERVE_MB = float(os.getenv("JARVIS_RAM_RESERVE_MB", "1536"))
+#: The same on the graphics card. A model that does not fit there is put into RAM by the
+#: driver without a word, which is how a "GPU" model fills the 16 GB.
+VRAM_RESERVE_MB = float(os.getenv("JARVIS_VRAM_RESERVE_MB", "512"))
 
 _CACHE_TTL_S = 20.0
 _cache: dict = {"tags": (0.0, None), "ps": (0.0, None)}
@@ -208,3 +223,66 @@ def apply(model: str, payload: dict, timeout: float, label: str = "",
         timeout = max(timeout, plan["timeout_floor_s"])
         print(f"[RAM] {label or model}: {plan['reason']}", flush=True)
     return timeout
+
+
+# ── may a model that stays be loaded at all? ────────────────────────────────
+
+class LoadCheck(NamedTuple):
+    """True in an `if` when the model may be loaded. `reason` is one line for a log."""
+    ok: bool
+    reason: str
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def available_vram_mb() -> Optional[float]:
+    """Free memory on the graphics card in MB, or None if Windows cannot say. AMD has no
+    tool like nvidia-smi: the size is in the registry, the use is a performance counter."""
+    try:
+        import winreg
+        import win32pdh
+        cards = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        total = 0
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cards) as root:
+            for i in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, i)) as card:
+                        total = max(total, int(winreg.QueryValueEx(
+                            card, "HardwareInformation.qwMemorySize")[0]))
+                except (OSError, TypeError, ValueError):    # no card, or not ours to read
+                    continue
+        paths = win32pdh.ExpandCounterPath(r"\GPU Adapter Memory(*)\Dedicated Usage")
+        if not total or not paths:
+            return None
+        query = win32pdh.OpenQuery()
+        try:
+            counters = [win32pdh.AddCounter(query, p) for p in paths]
+            win32pdh.CollectQueryData(query)
+            used = sum(win32pdh.GetFormattedCounterValue(c, win32pdh.PDH_FMT_LARGE)[1]
+                       for c in counters)
+        finally:
+            win32pdh.CloseQuery(query)
+        return max(0.0, (total - used) / (1024 ** 2))
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def can_load_local_model(required_ram_mb: float, required_vram_mb: float = 0) -> LoadCheck:
+    """May a local model that stays loaded be loaded now? Ask right before loading, and
+    use the cloud when the answer is no. What cannot be measured counts as not free."""
+    free_gb = available_gb() if required_ram_mb > 0 else None
+    needs = [("RAM", required_ram_mb, RAM_RESERVE_MB, None if free_gb is None else free_gb * 1024)]
+    needs.append(("VRAM", required_vram_mb, VRAM_RESERVE_MB,
+                  available_vram_mb() if required_vram_mb > 0 else None))
+    fits = []
+    for name, need, reserve, free in needs:
+        if need <= 0:
+            continue
+        if free is None or not free - need >= reserve:      # written so that a NaN is a no
+            has = "unknown" if free is None else f"{free:.0f} MB"
+            why = f"needs {need:.0f} MB {name} and {reserve:.0f} MB kept free; free: {has}"
+            print(f"[RAM] local model not loaded: {why}.", flush=True)
+            return LoadCheck(False, why)
+        fits.append(f"{need:.0f} of {free:.0f} MB {name}")
+    return LoadCheck(True, "fits: " + (", ".join(fits) or "it needs nothing"))

@@ -499,7 +499,7 @@ def _route_with(monkey, *, cloud=None, local=None):
     from modules import stt_route
 
     class _Rec:
-        def recognize_google(self, audio):
+        def recognize_google(self, audio, language="en-US"):
             if isinstance(cloud, Exception):
                 raise cloud
             return cloud

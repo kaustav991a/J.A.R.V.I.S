@@ -283,7 +283,7 @@ class BadRec:
     def __init__(self, exc):
         self.exc = exc
 
-    def recognize_google(self, audio):
+    def recognize_google(self, audio, language="en-US"):
         raise self.exc
 
 

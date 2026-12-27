@@ -284,6 +284,116 @@ def test_the_text_leg_is_left_alone_on_purpose():
           "and the text leg is in fact untouched, matching what is written")
 
 
+# ------------------------------------------- a model that stays: here it says no
+class _Machine:
+    """`ram_budget` with a given amount of free memory instead of this machine's."""
+
+    def __init__(self, ram_mb, vram_mb=None):
+        self.ram_mb, self.vram_mb, self.asked = ram_mb, vram_mb, []
+
+    def __enter__(self):
+        import contextlib
+        import io
+        rb = _rb()
+        self.real = rb.available_gb, rb.available_vram_mb
+
+        def ram():
+            self.asked.append("RAM")
+            return None if self.ram_mb is None else self.ram_mb / 1024
+
+        def vram():
+            self.asked.append("VRAM")
+            return self.vram_mb
+        rb.available_gb, rb.available_vram_mb = ram, vram
+        self.out = io.StringIO()
+        self.quiet = contextlib.redirect_stdout(self.out)
+        self.quiet.__enter__()
+        return rb
+
+    def __exit__(self, *exc):
+        self.quiet.__exit__(*exc)
+        rb = _rb()
+        rb.available_gb, rb.available_vram_mb = self.real
+
+
+def test_a_model_that_stays_is_refused_when_ram_is_tight():
+    """The other case than llava: with no local voice the cloud's voice answers, so a no
+    costs nothing, and a yes would slow down everything else on the desk."""
+    m = _Machine(6000)
+    with m as rb:
+        yes = rb.can_load_local_model(800)
+    check(bool(yes) and yes.ok, f"800 MB into 6000 MB free: yes ({yes.reason})")
+    check(m.out.getvalue() == "", "and a yes writes nothing")
+    m = _Machine(2000)
+    with m as rb:
+        no = rb.can_load_local_model(800)
+    check(not no and "800 MB RAM" in no.reason and "2000 MB" in no.reason, f"into 2000 MB: no, with the numbers ({no.reason})")
+    check(m.out.getvalue().count("\n") == 1 and "not loaded" in m.out.getvalue(), "and the log says it once")
+    edge = 800 + _rb().RAM_RESERVE_MB
+    with _Machine(edge) as rb:
+        at = rb.can_load_local_model(800)
+    with _Machine(edge - 1) as rb:
+        below = rb.can_load_local_model(800)
+    check(at.ok and not below.ok, "the limit is the model plus the reserve, to the megabyte")
+    check(_rb().RAM_RESERVE_MB / 1024 > _rb().HEADROOM_GB, "the reserve is more than what `advise` calls comfortable")
+
+
+def test_the_graphics_card_is_checked_when_it_is_asked_for():
+    m = _Machine(6000, 6000)
+    with m as rb:
+        check_yes = rb.can_load_local_model(300, 1500)
+    check(check_yes.ok and "VRAM" in check_yes.reason, f"both fit ({check_yes.reason})")
+    with _Machine(6000, 1000) as rb:
+        full = rb.can_load_local_model(300, 1500)
+    check(not full and "1500 MB VRAM" in full.reason, f"the card is full: no, however much RAM is free ({full.reason})")
+    with _Machine(1000, 8000) as rb:
+        low = rb.can_load_local_model(300, 1500)
+    check(not low and "300 MB RAM" in low.reason, f"an empty card does not make up for full RAM ({low.reason})")
+    m = _Machine(6000, None)
+    with m as rb:
+        ram_only = rb.can_load_local_model(300)
+    check(ram_only.ok and m.asked == ["RAM"], f"a CPU model does not ask about the card ({m.asked})")
+
+
+def test_what_cannot_be_measured_is_not_free():
+    """The opposite of `advise`, on purpose: there a guess of "tight" took a feature away,
+    here a no only means that the cloud goes on answering."""
+    with _Machine(None, 8000) as rb:
+        check_ram = rb.can_load_local_model(300)
+    check(not check_ram and "unknown" in check_ram.reason, f"unknown RAM: no ({check_ram.reason})")
+    with _Machine(8000, None) as rb:
+        check_vram = rb.can_load_local_model(300, 1500)
+    check(not check_vram and "unknown" in check_vram.reason, f"unknown VRAM: no ({check_vram.reason})")
+    with _Machine(8000, 8000) as rb:
+        nan = rb.can_load_local_model(float("nan"))
+    check(not nan, "a size that is no number: no")
+    with _Machine(100, 100) as rb:
+        check(rb.can_load_local_model(0, 0).ok, "a model that needs nothing always fits")
+
+
+def test_the_real_readers_answer_or_say_nothing():
+    """On this machine or any other: a number that makes sense, or None. Never an error."""
+    rb = _rb()
+    ram, vram = rb.available_gb(), rb.available_vram_mb()
+    check(ram is None or 0 < ram < 1024, f"free RAM ({ram})")
+    check(vram is None or 0 <= vram < 1024 * 1024, f"free VRAM ({vram})")
+    real = sys.modules.get("win32pdh")
+    sys.modules["win32pdh"] = None                          # Render, or a venv without pywin32
+    try:
+        check(rb.available_vram_mb() is None, "without the counters: None")
+    finally:
+        if real is None:
+            del sys.modules["win32pdh"]
+        else:
+            sys.modules["win32pdh"] = real
+
+
+def test_the_guard_does_not_touch_the_two_vision_legs():
+    src = (HERE / "modules" / "ram_budget.py").read_text(encoding="utf-8")
+    body = src[src.index("def advise("):src.index("class LoadCheck")]
+    check("can_load_local_model" not in body, "`advise` and `apply` do not refuse, as before")
+
+
 def test_no_control_bytes_in_the_module():
     """F-18's class: a heredoc ate a backslash and left 0x08 in a regex. It has
     happened three times in this project, twice in documents."""
