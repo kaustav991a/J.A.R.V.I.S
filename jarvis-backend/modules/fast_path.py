@@ -196,7 +196,27 @@ def look_intent(user_text: str) -> bool:
     text = re.sub(r"\s+", " ", text).strip()
     if not text or len(text) > _LOOK_MAX_CHARS:
         return False
-    return bool(_LOOK_RE.search(text)) and not _LOOK_NEGATE_RE.search(text)
+    if _LOOK_NEGATE_RE.search(text):
+        return False
+    if _LOOK_RE.search(text):
+        return True
+    if not _SHOWN_RE.fullmatch(spoken_question(text)):
+        return False
+    from modules import absence_lock
+    return not absence_lock.from_phone()
+
+
+# He holds something up and says only this. The whole request, so that "what is this song"
+# and "what does this say about me" stay with the model; and "this", never "that" or "it",
+# which point at something that was said. Not from his phone: there "what is this" is about
+# the chat, and a picture of the room would answer it.
+_THIS = r"this(?: (?:thing|object|label))?"
+_SHOWN_RE = re.compile(
+    r"(?:(?:can|could) you )?(?:"
+    r"(?:tell me )?(?:what(?:'?s| is) " + _THIS + r"|what does " + _THIS + r" say)|"
+    r"(?:tell me|read|see) what " + _THIS + r" (?:is|says)|"
+    r"read (?:me )?this (?:label|sticker|tag)(?: (?:to|for) me)?"
+    r")(?: (?:here|now))?")
 
 
 # "fix this error" must READ THE SCREEN, never ask him to paste it. Desk run
@@ -405,15 +425,20 @@ def settle_ack(fp, messages):
 # 'and what what is the time', 'what what day is it' and 'yeah what you know day is it' all
 # went to a model. It had the right time in its prompt, and twice "5:20 PM" and "5:22 PM" of
 # its own just above; at 17:27 it said "5:24 PM".
-_OPENER_RE = re.compile(r"^(?:(?:hey|yeah|yes|yep|ok|okay|and|so|now|well|right|then|alright|oh|but|hmm) )+")
-_REPEAT_RE = re.compile(r"\b([\w']+)(?: \1\b)+")
+# The run of 2026-12-28 had 'what time is it what time is it' and "it's what what time is it".
+_OPENER_RE = re.compile(
+    r"^(?:(?:hey|hi|hello|yeah|yes|yep|ok|okay|and|so|now|well|right|then|alright|oh|but|hmm|wait|"
+    r"listen|i said|i asked|it'?s(?= what\b)) )+")
+_REPEAT_RE = re.compile(r"\b([\w']+(?: [\w']+){0,7}?)(?: \1\b)+")
 
 
 def spoken_question(text: str) -> str:
-    """Lower case, without punctuation, fillers, openers and stuttered words."""
+    """Lower case, without punctuation, fillers, openers, stuttered words and phrases."""
     text = " ".join(re.sub(r"[^\w\s']", " ", (text or "").lower()).split())
     text = " ".join(_SPOKEN_FILLER_RE.sub(" ", text).split())
-    return _REPEAT_RE.sub(r"\1", _OPENER_RE.sub("", text + " ").strip())
+    while (once := _REPEAT_RE.sub(r"\1", text)) != text:
+        text = once
+    return _OPENER_RE.sub("", text + " ").strip()
 
 
 _CLOCK_ASK = r"(?:(?:can|could|will|would) you )?(?:do you know |(?:tell|give) me )?"

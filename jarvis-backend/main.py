@@ -1031,12 +1031,14 @@ async def _stream_voice_turn(command_text: str, active_user_: str, send_fn,
 #      interleave with a subsequent HTTP/command while earlier synthesis still runs.
 # =============================================================================
 def _remember_screen_answer(batched: list, answer: str, user: str) -> None:
-    """What he said about the screen, for the next turn: "show me the corrected line"
-    was answered "I didn't catch that" three times (WP-4.8 run 222558), because history
-    held only that the screen had been read."""
-    read = next((str(d) for at, d in batched if at == "read_screen"), None)
-    if read is not None:
-        memory.note_action_answer("read_screen", answer, read, user=user)
+    """What he said about the screen, or about what the camera saw, for the next turn:
+    "show me the corrected line" was answered "I didn't catch that" three times (WP-4.8
+    run 222558), because history held only that the screen had been read. "What brand is
+    it?" after a look had nothing to go on either."""
+    for kind in ("read_screen", "look"):
+        read = next((str(d) for at, d in batched if at == kind), None)
+        if read is not None:
+            memory.note_action_answer(kind, answer, read, user=user)
 
 
 async def _reply_frames(send_fn, shown: dict, text: str) -> None:
@@ -1295,11 +1297,9 @@ async def lifespan(app: FastAPI):
     # voice fails. With JARVIS_TTS_ENGINE=auto or kokoro it loads now, and the end of the
     # load stops every other thread for a second, so it should be over before the microphone
     # opens. Serving only: a harness that runs lifespan must not load a model.
-    # The local speech recogniser is a program of its own and stops nothing.
     from modules import kokoro_tts, whisper_stt
     if stall_monitor.is_server_process():
         kokoro_tts.voice.start()
-        whisper_stt.server.start()
 
     # G5.7: report missing keys/models up front so a misconfig shows as a clear
     # boot line, not a confusing runtime failure later. Never blocks startup.
@@ -1696,6 +1696,12 @@ async def lifespan(app: FastAPI):
         except Exception as e:  # noqa: BLE001 - keyword catalogue still works
             print(f"[ACTION_ROUTER] background warm-up not started: {e}", flush=True)
     stall_monitor.mark("server ready")
+    # The local speech recogniser last. It is a program of its own and stops nothing here,
+    # but it reads 574 MB, and on a cold disk everything above waited for that: 50 s
+    # between the first line of this function and "server ready", against 19 to 24 s
+    # without it (desk-20261228-115443.log).
+    if stall_monitor.is_server_process():
+        whisper_stt.server.start()
 
     yield
     print("\n[SYSTEM] Gracefully shutting down...")
@@ -1987,11 +1993,12 @@ async def vision_state():
         return {"camera_active": False, "stream_available": False,
                 "stream_path": "/api/camera/stream", "detections": [], "error": str(e)}
 
-def _refused_while_locked(what: str):
-    """The answer of a desk door while the absence lock is up, or None. The command
-    itself is not logged: it may be a mistyped code."""
+def _refused_while_locked(what: str, by_any_lock: bool = False):
+    """The answer of a desk door while the absence lock is up, or None. `by_any_lock`:
+    also behind a lock he asked for. The command itself is not logged: it may be a
+    mistyped code."""
     from modules import absence_lock
-    if not absence_lock.LOCK.up:
+    if not (absence_lock.desk_locked() if by_any_lock else absence_lock.LOCK.up):
         return None
     print(f"[LOCK] {what} refused: the desk is locked.", flush=True)
     return JSONResponse(status_code=423, content={
@@ -2688,6 +2695,16 @@ async def run_remote_command(command_text: str, channel) -> None:
             await channel.reply(f"Dropped, {honor} — '{_t['title']}' will not run.")
         return
 
+    # Standby empties his memory, and only a wake at the desk brought the recap back. A
+    # message from his phone to a sleeping desk was answered as if nothing had been said
+    # all day. A wake after this finds the recap there and does not add it again.
+    if tier == ADMIN_TIER:
+        try:
+            if not any(m.get("role") == "user" for m in memory.get_working_memory(user)):
+                await asyncio.to_thread(memory.seed_from_last_digest, user)
+        except Exception as _e:  # noqa: BLE001 -- the turn itself matters more
+            print(f"[MEMORY] Recap for the phone turn skipped: {type(_e).__name__}", flush=True)
+
     # ── Deterministic fast-lane (Roadmap §3.4) — skip the LLM entirely ───────
     _fp = fast_path.match(command_text)
     if _fp is not None and _fp.get("ack"):           # "ok thanks" may answer an offer
@@ -3042,6 +3059,12 @@ async def backdoor_command(req: BackdoorRequest):
               f"{backdoor_gate.ENV_FLAG} is off. Command dropped: "
               f"'{command_text[:60]}'", flush=True)
         return JSONResponse(status_code=_gate.status, content=_gate.as_payload())
+
+    # Behind a lock he asked for, typed commands still work, because one of them opens it.
+    # The camera is not one of those. ActionEngine._look asks again, for a look that a
+    # model decides on.
+    if absence_lock.desk_locked() and fast_path.look_intent(command_text):
+        return _refused_while_locked("typed look", by_any_lock=True)
 
     _last_command_time = _dt.datetime.now()
     print(f"\n[BACKDOOR] Received command: {command_text} [auth: {_gate.reason}]")

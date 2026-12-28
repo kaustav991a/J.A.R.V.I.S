@@ -55,8 +55,12 @@ START_S = 90.0
 ANSWER_S = 8.0
 #: After a start that failed, or a server that died, not before this.
 RETRY_S = 300.0
-#: Less speech than this in a clip, and Whisper is not asked. "Yes" has 380 ms.
-MIN_SPEECH_MS = 200
+#: Less speech than this in a clip, and Whisper is not asked. "Yes" has 380 ms. It was 200,
+#: and a clip with 192 ms, in which the wake word had just been heard, was not asked about
+#: (desk-20261228-160246.log).
+MIN_SPEECH_MS = 128
+#: Silero hears nothing in very quiet speech, so a quiet clip is made this loud for it.
+LOUD, MAX_GAIN = 0.3, 100.0
 #: Shorter clips are filled up with silence.
 MIN_CLIP_S = 1.1
 
@@ -98,6 +102,15 @@ def plain(text: str) -> str:
     no descriptions of sounds, nothing at all when it is in another script."""
     text = " ".join(_MARKS.sub(" ", _ASIDE.sub(" ", text)).split())
     return text if re.search(r"[A-Za-z0-9]", text) else ""
+
+
+def _raised(clip: np.ndarray) -> np.ndarray:
+    """A quiet clip, louder. `clip` is int16. Never made quieter. The level is that of the
+    loudest hundredth, so that one click does not pass for a loud voice."""
+    x = clip.astype(np.float32)
+    level = float(np.percentile(np.abs(x), 99)) / 32768.0 if len(x) else 0.0
+    gain = min(MAX_GAIN, LOUD / level) if level > 0 else 1.0
+    return clip if gain <= 1.0 else np.clip(x * gain, -32768, 32767).astype(np.int16)
 
 
 class _Ears:
@@ -291,7 +304,7 @@ class WhisperServer:
             if sample_rate != RATE:
                 n = int(len(clip) * RATE / sample_rate)
                 clip = np.interp(np.arange(n) * sample_rate / RATE, np.arange(len(clip)), clip).astype(np.int16)
-            speech = self._ears.speech_ms(clip)
+            speech = self._ears.speech_ms(_raised(clip))
             if speech < MIN_SPEECH_MS:
                 _log.info("whisper_vulkan not asked: no speech", audio_ms=len(clip) * 1000 // RATE, speech_ms=speech)
                 return ""

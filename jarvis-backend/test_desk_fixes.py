@@ -338,6 +338,7 @@ def test_look_is_decided_without_a_model():
 
 
 def test_look_uses_one_frame_from_the_bus():
+    import threading
     import numpy as np
     from modules import frame_bus, camera_owner, llm_router
     from action_engine import ActionEngine
@@ -354,6 +355,9 @@ def test_look_uses_one_frame_from_the_bus():
     try:
         frame_bus.clear()
         frame_bus.publish(np.zeros((480, 640, 3), dtype=np.uint8), source="test-cam")
+        # M2A: that one is older than the question. The camera's next picture is used.
+        threading.Timer(0.2, lambda: frame_bus.publish(
+            np.zeros((480, 640, 3), dtype=np.uint8), source="test-cam")).start()
         out = ActionEngine._look(None, "what am I holding")
         check("red mug" in out and out.startswith("CAMERA VIEW"), out)
         check("what am I holding" in asked["prompt"], "his question is in the vision prompt")

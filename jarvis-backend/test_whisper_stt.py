@@ -216,7 +216,7 @@ def t_it_is_started_asked_and_ended():
         check(got["temperature"] == "0.0" and got["response_format"] == "json" and got["language"] == "en", f"asked for one sure answer in English ({got})")
         d.server.transcribe(sound(2000, 44100).get_raw_data(), 44100)
         check(abs(d.asked()[1]["frames"] - 32000) < 3 and d.asked()[1]["rate"] == 16000, "44.1 kHz is brought down to 16")
-        check(d.server.transcribe(b"\0\0" * 32000) == "" and d.server.transcribe(sound(150).get_raw_data()) == "" and len(d.asked()) == 2, "no speech in it: Whisper is not even asked")
+        check(d.server.transcribe(b"\0\0" * 32000) == "" and d.server.transcribe(sound(100).get_raw_data()) == "" and len(d.asked()) == 2, "no speech in it: Whisper is not even asked")
         lines = [x for x in d.log.getvalue().splitlines() if "whisper_vulkan" in x]
         check(any(re.match(r"\[STT\] whisper_vulkan \d+ms ", x) for x in lines), f"a line with the time ({lines})")
         check("note-pad" not in d.log.getvalue() and "talking to" not in d.log.getvalue(), "which has neither the words nor the prompt")

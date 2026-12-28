@@ -144,6 +144,11 @@ def mark_phone_turn(on: bool = True) -> None:
     _from_phone.set(bool(on))
 
 
+def from_phone() -> bool:
+    """Is this turn one from his phone?"""
+    return _from_phone.get()
+
+
 def refuses() -> bool:
     """Must the caller refuse this turn? True at the desk while the lock is up."""
     return LOCK.up and not _from_phone.get()

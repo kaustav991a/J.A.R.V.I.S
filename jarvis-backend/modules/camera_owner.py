@@ -54,6 +54,11 @@ OPEN_LOCK = threading.Lock()
 OPEN_LOCK_TIMEOUT_S = 8.0
 
 
+#: fresh_frame() never returns a picture older than this.
+FRESH_S = 0.4
+#: A webcam that was just opened has not found its exposure yet. A guess, to be seen live.
+SETTLE_S = 0.5
+
 #: Slice of a stop-aware wait: how often a waiter re-checks its stop event.
 _STOP_POLL_S = 0.02
 
@@ -295,6 +300,32 @@ def ensure(wait_s: float = 8.0, *, open_fn: Optional[Callable[[], Any]] = None,
         while time.monotonic() < deadline and not frame_bus.active():
             time.sleep(0.05)
     return frame_bus.active()
+
+
+def fresh_frame(wait_s: float = 8.0):
+    """A picture taken after this call, or None: last_error() says why. Blocking.
+
+    "Look at this" used to get whatever the bus held, up to 3 s old: the desk before he
+    lifted the thing. The bus says how old a picture is, whoever took it, so one that is
+    younger than this call is new. It opens nothing itself: ensure() does, and only when
+    nobody has the camera."""
+    global _last_error
+    start = time.monotonic()
+    deadline = start + wait_s
+    touch()
+    while (now := time.monotonic()) < deadline:
+        if not frame_bus.active():
+            opened_for_this = holder() is None
+            if not ensure(wait_s=deadline - now):
+                return None
+            if opened_for_this:                 # the first pictures are dark
+                start = time.monotonic() + SETTLE_S
+        got = frame_bus.latest(max_age_s=min(FRESH_S, time.monotonic() - start))
+        if got is not None:
+            return got[0]
+        time.sleep(0.01)
+    _last_error = "it delivers no new picture"
+    return None
 
 
 def release(join_s: float = 2.0) -> None:

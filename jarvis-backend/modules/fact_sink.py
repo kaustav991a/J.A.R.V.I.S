@@ -221,6 +221,13 @@ def governed_write(payload: dict) -> bool:
     _governance_gate(who, tier, text)
     _require_unlocked_store()
 
+    # His own turn is kept as it was said, too, the answer included, so that he can go on
+    # with it at the desk. Before the extraction: that asks a model, and a record it could
+    # not read is held and comes again. A partner's turns are not kept.
+    if who == OWNER and tier == "admin":
+        import memory
+        memory.note_phone_turn(payload.get("id"), text, payload.get("reply"), payload.get("ts"))
+
     # The same call brain.extract_and_store_memory delegates to, minus that
     # wrapper's catch-all — see the module docstring.
     #

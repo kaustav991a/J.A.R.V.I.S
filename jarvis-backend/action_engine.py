@@ -3421,24 +3421,25 @@ class ActionEngine:
     def _look(self, target: str = "") -> str:
         """ONE look through the desk camera: "can you see me", "what am I holding".
 
-        Takes a single frame from the shared `frame_bus` and has the vision cascade
-        describe it. Needs neither the gesture daemon's continuous stream nor
-        JARVIS_AMBIENT_VISION: when nobody is publishing, `camera_owner.ensure`
-        opens the webcam for this one look and releases it a few seconds later.
+        Takes a single frame, newer than the question, from the shared `frame_bus` and
+        has the vision cascade describe it. Needs neither the gesture daemon's continuous
+        stream nor JARVIS_AMBIENT_VISION: when nobody is publishing,
+        `camera_owner.fresh_frame` has the webcam opened for this one look and released a
+        few seconds later. Behind any lock the camera stays off, except for his phone.
         Without this, "can you see me" was answered from an ambient cache that
         is empty whenever ambient vision is off - i.e. a guess about a room the
         camera was not looking at.
         """
         question = (target or "").strip() or "What can you see?"
         try:
-            from modules import camera_owner, frame_bus
-            if not frame_bus.active() and not camera_owner.ensure(wait_s=8.0):
+            from modules import absence_lock, camera_owner, frame_bus
+            if absence_lock.desk_locked() and not absence_lock.from_phone():
+                print("[ACTION ENGINE] look refused: the desk is locked.", flush=True)
+                return "LOOK FAILED: the desk is locked, so the camera stays off. Tell him to unlock it first."
+            frame = camera_owner.fresh_frame(wait_s=8.0)
+            if frame is None:
                 why = camera_owner.last_error() or "no camera could be opened"
-                return f"LOOK FAILED: I could not open the camera ({why}). Tell him you cannot see."
-            got = frame_bus.latest(max_age_s=3.0)
-            if got is None:
-                return "LOOK FAILED: the camera is open but delivered no frame. Tell him you cannot see."
-            frame, _seq = got
+                return f"LOOK FAILED: I got no picture from the camera ({why}). Tell him you cannot see."
             import base64
             import cv2
             h, w = frame.shape[:2]
@@ -3453,7 +3454,7 @@ class ActionEngine:
                 "You are the eyes of J.A.R.V.I.S., looking through the camera on his desk. "
                 f'He asked: "{question}". Answer from THIS frame only, concretely: is a person '
                 "in view, what they are doing, and exactly what is in their hands or held up "
-                "to the camera. Say plainly if nothing is visible, the image is dark or "
+                "to the camera, with its brand and any words on it as they are written. Say plainly if nothing is visible, the image is dark or "
                 "blurred, or you cannot tell. Do not guess. Two or three short sentences.")
             print(f"[ACTION ENGINE] look: one frame from {frame_bus.source()}, asking the vision cascade.",
                   flush=True)
