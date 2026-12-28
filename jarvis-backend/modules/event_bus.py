@@ -27,7 +27,7 @@ from modules.contracts import COALESCED, Ev, JarvisEvent, Priority
 from modules.jlog import get_logger
 
 STATE_TYPES = frozenset({Ev.VOICE_STATE, Ev.GESTURE_STATE, Ev.SYS_TELEMETRY,
-                         Ev.SCREEN_CONTEXT, Ev.VISION_PRESENCE})
+                         Ev.SCREEN_CONTEXT, Ev.VISION_PRESENCE, Ev.AMBIENT_STATE})
 STIMULUS_TYPES = frozenset({Ev.VOICE_FINAL, Ev.VOICE_WAKE, Ev.HUD_COMMAND, Ev.GESTURE_INTENT,
                             Ev.VISION_PRESENCE, Ev.VISION_STRANGER, Ev.STIMULUS, Ev.SYS_ALERT,
                             Ev.TOOL_RESULT})

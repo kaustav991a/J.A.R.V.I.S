@@ -71,6 +71,38 @@ def _whisper_port(value: Any) -> int:
     return port if 1024 <= port <= 65535 else WHISPER_PORT
 
 
+QUIET_HOURS = "00:30-08:00"
+
+
+def parse_quiet(text: Any) -> "tuple[int, int] | None":
+    """"00:30-08:00" as two minutes of the day. None when it is not a span of time."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", str(text or ""))
+    if not m:
+        return None
+    h1, m1, h2, m2 = map(int, m.groups())
+    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59 or (h1, m1) == (h2, m2):
+        return None
+    return h1 * 60 + m1, h2 * 60 + m2
+
+
+def _quiet_hours(value: Any) -> str:
+    """"HH:MM-HH:MM", or "off". A typo gives the default: the safe mistake is silence."""
+    text = str(value if value is not None else "").strip().lower()
+    if text in ("", "off", "none", "0"):
+        return ""
+    return text if parse_quiet(text) else QUIET_HOURS
+
+
+def _whole(default: int, low: int, high: int):
+    """A whole number in a range. Again a typo costs the setting, never the boot."""
+    def read(value: Any) -> int:
+        try:
+            return min(high, max(low, int(value)))
+        except (TypeError, ValueError):
+            return default
+    return read
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(BACKEND_DIR / ".env"), extra="ignore",
                                       case_sensitive=False)
@@ -131,6 +163,11 @@ class Settings(BaseSettings):
     # proactive
     jarvis_greet_after_s: float = 600.0
     jarvis_greet_cooldown_s: float = 1800.0
+    # M3A, modules/interruption_budget.py: when he may speak without being asked
+    jarvis_quiet_hours: Annotated[str, BeforeValidator(_quiet_hours)] = QUIET_HOURS   # "off" = none
+    jarvis_proactive_hourly_cap: Annotated[int, BeforeValidator(_whole(2, 0, 60))] = 2
+    jarvis_proactive_gap_s: Annotated[int, BeforeValidator(_whole(600, 0, 7200))] = 600
+    jarvis_late_night_max: Annotated[int, BeforeValidator(_whole(1, 0, 10))] = 1      # a night
     # hands
     jarvis_tv_ip: str = ""                                 # no default: an absent TV is absent
     jarvis_city: str = ""

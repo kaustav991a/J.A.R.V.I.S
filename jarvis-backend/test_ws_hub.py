@@ -276,8 +276,8 @@ async def t_stimulus_hud_frames():
     w = FakeWS()
     sm.register_client(w)
 
-    def stim(say, hud=None, key=None):
-        s = StimulusPayload(kind="reminder", say=say,
+    def stim(say, hud=None, key=None, kind="proactive"):
+        s = StimulusPayload(kind=kind, say=say,
                             hud=AlertPayload(level="warn", title="T-" + say, message=say) if hud else None)
         return make_event(Ev.STIMULUS, Source.SYSTEM, s, priority=Priority.TASK, dedup_key=key)
 
@@ -330,6 +330,19 @@ async def t_stimulus_hud_frames():
         await asyncio.sleep(0.2)
         check("spoken stimulus with no hud shows nothing", toast_keys() == [], str(toast_keys()))
         check("...but is still spoken", spoken[-1] == "spoken no hud")
+        # a reminder waits for his turn to end (M3A): on the HUD at once, said afterwards
+        await orch.set_voice_state(VoiceState.LISTENING)
+        await settle()
+        w.sent.clear()
+        bus.publish(stim("reminder", hud=True, key="k5", kind="reminder"))
+        await asyncio.sleep(0.2)
+        check("a reminder that waits is already on the HUD, unspoken",
+              len(toast_keys()) == 1 and spoken[-1] != "reminder", str(toast_keys()))
+        await orch.set_voice_state(VoiceState.STANDBY)
+        await orch.tick()
+        await asyncio.sleep(0.2)
+        check("...then it is said, and the toast is still one",
+              spoken[-1] == "reminder" and len(set(toast_keys())) == 1, str((spoken, toast_keys())))
     finally:
         orch.stop()
         task.cancel()

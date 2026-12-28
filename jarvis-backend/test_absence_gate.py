@@ -18,8 +18,8 @@ Now there is one gate:
   * Orchestrator.decide() turns every TASK / PROACTIVE line into HUD-only while
     that is true, except the lock announcement and the return greeting. An alarm
     and anything he asked for are not routine lines and are still spoken.
-  * The sources that speak without the bus (routine scheduler, morning briefing,
-    overnight worker) ask the same question.
+  * The sources that used to speak without the bus (routine scheduler, overnight
+    worker) hand their line to the same Orchestrator (M3A).
   * A reminder or a finished task goes to his phone, the path it already had for
     "he is away".
 
@@ -194,7 +194,6 @@ class Room:
             owner_at_desk_fn=lambda: room.at_desk,
             lock=absence_lock.AbsenceLock(code_fn=lambda: "a code", never_fn=lambda: False))
         self.agent._alert_phone = self._send_to_phone
-        self.agent.last_ambient_time = self.now.timestamp()      # no small talk unless asked
         self.agent.attach(self, self.orch)
         return self
 
@@ -322,17 +321,15 @@ async def t_being_away_is_the_break():
               f"at the desk for 3 h he is still told ({r.said})")
 
 
-async def t_weather_and_small_talk_wait():
+async def t_the_weather_waits():
     with Room(at(14)) as r:
         r.locked()
         r.agent.last_weather = {"temp": 30, "condition": "Clear"}
         r.weather = {"temp": 20, "condition": "Rain"}
-        r.agent.last_ambient_time = 0             # "guarantee a message on first boot"
         for _ in range(3):
             await r.cycle()
-        check(r.said == [], f"no weather and no small talk in an empty room ({r.said})")
-        check(r.agent.last_weather["temp"] == 30 and r.agent.last_ambient_time == 0,
-              "...and neither is used up")
+        check(r.said == [], f"no weather in an empty room ({r.said})")
+        check(r.agent.last_weather["temp"] == 30, "...and it is not used up")
         await r.comes_back()
         n = len(r.said)
         for _ in range(3):
@@ -350,19 +347,19 @@ async def t_morning_briefing():
               f"a locked desk reads no morning briefing to a stranger ({r.said}, {r.searches} searches)")
     with Room(at(8, 10)) as r:
         await r.cycle()
-        check(len(r.said) == 2 and r.said[0].startswith("Good morning") and "A headline" in r.said[1],
-              f"at the desk he gets it ({r.said})")
+        check(r.said == [] and r.searches == 0,
+              f"at the desk it is the routine scheduler's, and comes from nowhere else ({r.said})")
 
 
 async def t_routine_scheduler():
-    """The 8 AM and 10 PM lines never touch the bus: they go through global_speak."""
+    """The 8 AM and 10 PM lines go through global_speak, which asks the Orchestrator."""
     class Stop(Exception):
         pass
 
     async def stop(_s):
         raise Stop
 
-    for hour, want in ((22, "it is 10 PM"), (8, "Good morning")):
+    for hour, want, kind in ((22, "it is 10 PM", "routine"), (8, "Good morning", "briefing")):
         for away in (True, False):
             with Room(at(hour)) as r:
                 if away:
@@ -377,7 +374,7 @@ async def t_routine_scheduler():
                 if away:
                     check(r.said == [], f"{hour}:00, he is away: not spoken ({r.said})")
                     check(any(want in s for s in r.shown()), f"...it is on the HUD ({r.shown()})")
-                    check("[ORCH] decision SHOW why=owner-absent kind=routine" in r.log.getvalue(),
+                    check(f"[ORCH] decision SHOW why=owner-absent kind={kind}" in r.log.getvalue(),
                           "...and the log says why")
                 else:
                     check(any(want in s for s in r.said), f"{hour}:00, he is here: spoken ({r.said})")
@@ -615,7 +612,7 @@ def t_main_wiring():
           "so does the overwatch daemon")
     check(calls["OvernightWorker"][0][1].get("owner_absent_fn") == "owner_absent",
           "the overnight worker asks owner_absent")
-    check(sorted(raw) == ["Orchestrator.speak", "OvernightWorker.speak_fn"],
+    check(sorted(raw) == ["Orchestrator.speak"],
           f"nobody else in the lifespan is handed the ungated speaker ({sorted(raw)})")
 
 
@@ -635,7 +632,7 @@ def _run(fn):
 
 if __name__ == "__main__":
     for _fn in (t_the_004205_night, t_a_nudge_does_not_hold_back_the_lock, t_being_away_is_the_break,
-                t_weather_and_small_talk_wait, t_morning_briefing, t_routine_scheduler,
+                t_the_weather_waits, t_morning_briefing, t_routine_scheduler,
                 t_every_routine_line_is_hud_only, t_the_two_exemptions_and_what_is_not_routine,
                 t_a_line_waiting_when_he_leaves, t_who_counts_as_away, t_without_a_bus,
                 t_a_reminder_goes_to_his_phone, t_the_overnight_worker,

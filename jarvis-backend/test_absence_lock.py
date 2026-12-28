@@ -108,7 +108,6 @@ class Desk:
             self.said.append(text)
 
         self.agent._say = say                         # the Orchestrator has its own harness
-        self.agent.last_ambient_time = self.agent.last_calendar_check = 4e9
         self.agent.last_health_alert_time = self.agent.last_late_night_nudge = 4e9
         self.agent.last_email_digest = 4e9
         return self

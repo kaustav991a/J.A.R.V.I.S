@@ -201,7 +201,7 @@ async def t_threshold():
     check("alert is a threshold stimulus at PROACTIVE", st.payload["kind"] == "threshold"
           and st.priority == Priority.PROACTIVE)
     check("threshold alert did not call speak_callback", spoken == [])
-    check("threshold alert pushed to the phone once", len(phone) == 1)
+    check("he is at the desk: his phone stays out of it", phone == [], str(phone))
     clock.t = 1100.0
     await bus.fire(telemetry(cpu=40.0))
     clock.t = 1110.0
@@ -211,7 +211,14 @@ async def t_threshold():
     check("re-armed: not before 60 s sustained", len(bus.of(Ev.STIMULUS)) == 1)
     clock.t = 1170.0
     await bus.fire(telemetry(cpu=99.0))
-    check("re-armed after recovery: fires again", len(bus.of(Ev.STIMULUS)) == 2)
+    check("re-armed after recovery, but the same news within the hour is not news",
+          len(bus.of(Ev.STIMULUS)) == 1)
+    agent.was_absent = True
+    for t, cpu in ((4700.0, 40.0), (4710.0, 99.0), (4770.0, 99.0)):
+        clock.t = t
+        await bus.fire(telemetry(cpu=cpu))
+    check("an hour later it fires again", len(bus.of(Ev.STIMULUS)) == 2)
+    check("...and he is away now: pushed to the phone once", len(phone) == 1, str(phone))
     # a dip below critical mid-way resets the 60 s window
     agent, bus, orch, clock, *_ = mk()
     clock.t = 0.0
@@ -328,8 +335,8 @@ async def t_threshold_voice_suppression():
     await bus.fire(telemetry(cpu=99.0, ram=96.0))
     check("hot RAM during suppressed CPU is reported as memory",
           len(bus.of(Ev.STIMULUS)) == 1 and "memory" in bus.of(Ev.STIMULUS)[0].payload["say"])
-    check("sustain constant is 60 s and cooldown unchanged",
-          bm.CRITICAL_SUSTAIN_S == 60.0 and bm.THRESHOLD_COOLDOWN_S == 600.0)
+    check("sustain constant is 60 s, and one alert an hour",
+          bm.CRITICAL_SUSTAIN_S == 60.0 and bm.HEALTH_COOLDOWN_S == 3600.0)
 
 
 async def t_task_done_source():
@@ -526,8 +533,8 @@ def t_reminder_source_pins():
     check("Morning Briefing (RoutineEngine) still speaks via speak_callback, off the bus",
           "STIMULUS" not in routines and "get_bus" not in routines and "speak" in routines)
     main_src = (root / "main.py").read_text(encoding="utf-8")
-    check("main.py still builds RoutineEngine with global_speak",
-          "RoutineEngine(engine.execute, global_speak)" in main_src)
+    check("main.py builds RoutineEngine with global_speak and the shared budget",
+          "engine.execute, global_speak, budget=_budget" in main_src)
     wl = (root / "modules" / "worker_loop.py").read_text(encoding="utf-8")
     check("worker publishes through publish_threadsafe", "publish_threadsafe" in wl and "task_done" in wl)
 
@@ -539,7 +546,6 @@ class _FakeSpeaker(types.ModuleType):
 def quiet(agent):
     """Park every non-security branch so a full _check_cycle touches nothing live."""
     agent.is_focus_mode_active = True
-    agent.last_ambient_time = time.time()
     agent.last_health_alert_time = time.time()
     agent.last_weather = None
     return agent

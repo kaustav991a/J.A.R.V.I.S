@@ -5,14 +5,15 @@ Proactive background intelligence loop that monitors system health thresholds
 and pushes LLM-synthesized spoken alerts to the user via TTS + WebSocket HUD.
 
 Loop interval : asyncio.sleep(300)  — every 5 minutes
-Cooldown      : per-alert registry prevents repeat spam within each window
-Speech quality: synthesize_info_gen() — same LLM pipeline as user responses
+Cooldown      : CPU and RAM share theirs with the other monitors (interruption_budget)
+Speech quality: synthesize_info_gen() — same LLM pipeline as user responses, and only
+                when the Orchestrator would speak the line at all
 """
 
 import asyncio
 import time
-import threading
-import datetime
+
+from modules.interruption_budget import HEALTH_COOLDOWN_S
 
 try:
     import psutil
@@ -23,27 +24,27 @@ except ImportError:
 # Per-alert cooldown windows (seconds)
 # ---------------------------------------------------------------------------
 _COOLDOWN_SECS: dict = {
-    "cpu_high":       600,   # 10 min — CPU spikes can be transient
-    "ram_high":       600,   # 10 min
+    "cpu_high":       HEALTH_COOLDOWN_S,
+    "ram_high":       HEALTH_COOLDOWN_S,
     "battery_low":    900,   # 15 min — battery drains slowly
-    "midnight_nudge": 3600,  # 1 hour  — once per late-night session
 }
+#: ProactiveAgent watches these two as well. One key: whoever sees it first reports it.
+_SHARED_KEYS = {"cpu_high": "threshold:cpu", "ram_high": "threshold:ram"}
 
 
 class OverwatchDaemon:
     """
     J.A.R.V.I.S. Overwatch Daemon — Phase 8.7.
 
-    Monitors hardware thresholds and clock, fires a dynamically synthesised
+    Monitors hardware thresholds, fires a dynamically synthesised
     voice alert + HUD broadcast when a threshold is breached.  Each alert
     has an independent cooldown entry so only one alert fires per cycle and
     repeated identical alerts are suppressed.
 
     Thresholds:
-        CPU  > 90%          → thermal throttle warning
+        CPU  > 90%          → CPU load warning
         RAM  > 85%          → memory pressure warning
         Battery < 20% (discharging) → charge immediately
-        Hour in [0, 4)      → midnight wellness nudge
     """
 
     def __init__(
@@ -52,11 +53,15 @@ class OverwatchDaemon:
         speak_callback,            # async fn(text: str) → None       (TTS)
         is_system_online_fn=None,  # sync  fn() → bool  — skip when user is offline
         active_user_fn=None,       # sync  fn() → str   — returns "KAUSTAV" etc.
+        may_speak_fn=None,         # sync  fn(kind) → bool — Orchestrator.may_speak
+        budget=None,               # InterruptionBudget: the cooldown the monitors share
     ):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
         self.is_system_online_fn = is_system_online_fn
         self.active_user_fn = active_user_fn
+        self.may_speak_fn = may_speak_fn
+        self.budget = budget
         self.is_running = False
         self._cooldown_registry: dict = {}
         self._bus = None
@@ -85,11 +90,11 @@ class OverwatchDaemon:
         from modules.contracts import (AlertPayload, Ev, Priority, Source,
                                        StimulusPayload, make_event)
         stim = StimulusPayload(
-            kind="threshold" if key != "midnight_nudge" else "reminder", say=text,
+            kind="threshold", say=text,
             cooldown_s=float(_COOLDOWN_SECS.get(key, 600)),
             hud=AlertPayload(level="warn", title=text[:80], message=text))
         bus.publish(make_event(Ev.STIMULUS, Source.SYSTEM, stim, priority=Priority.PROACTIVE,
-                               ttl_s=30.0, dedup_key=f"overwatch:{key}"))
+                               ttl_s=30.0, dedup_key=_SHARED_KEYS.get(key, f"overwatch:{key}")))
         return True
 
     # ── Public entrypoint ──────────────────────────────────────────────────
@@ -128,103 +133,49 @@ class OverwatchDaemon:
     # ── Core alert dispatcher ──────────────────────────────────────────────
     async def _fire_alert(self, key: str, situation_brief: str, log_label: str):
         """
-        Generate a spoken alert via synthesize_info_gen() (same LLM pipeline
-        as regular JARVIS responses), then broadcast audio + HUD update.
+        Say it, in this order: is it news, may it be spoken, and only then how.
 
-        sass_index is hard-wired to 0 for all Overwatch alerts — these are
-        system health events and must always be strictly professional.
+        A model used to compose every alert first, also the ones that a lock, a call or a
+        cooldown then threw away. Now a line that would not be spoken is `log_label`, as a
+        toast.
         """
-        # Late import to avoid circular imports at module load time.
-        import speaker as _speaker
-        from brain import synthesize_info_gen
-
-        # Never interrupt an active TTS stream.
-        # (With a bus the Orchestrator defers instead; this guard is the legacy path.)
-        if self._resolve_bus() is None and getattr(_speaker, "is_system_speaking", False):
-            print(
-                f"[OVERWATCH] Suppressed '{key}' — system already speaking.",
-                flush=True,
-            )
+        shared = _SHARED_KEYS.get(key)
+        if shared and self.budget is not None and not self.budget.claim(shared, _COOLDOWN_SECS[key]):
+            self._mark_fired(key)            # another monitor reported it within the hour
             return
-
-        active_user = self._active_user()
         print(f"\n[OVERWATCH] ⚡ Alert: {log_label}", flush=True)
 
-        # 1. Visual HUD broadcast — fires immediately (no audio dependency)
-        await self.broadcast_callback({
-            "status": "speaking",
-            "message": f"⚡ OVERWATCH ALERT: {log_label}",
-            "is_proactive": True,
-            "source": "overwatch",
-        })
-
-        # 2. LLM synthesis — run blocking generator in background thread,
-        #    stream sentences back via queue (mirrors _stream_synthesize_speak).
-        spoken_parts: list = []
-        try:
-            loop = asyncio.get_event_loop()
-            sentence_queue: asyncio.Queue = asyncio.Queue()
-
-            def _producer():
-                try:
-                    for sentence in synthesize_info_gen(
-                        original_query="proactive system health alert",
-                        raw_data=situation_brief,
-                        active_user=active_user,
-                        sass_index=0,  # Always tactical — no sarcasm on health alerts
-                    ):
-                        loop.call_soon_threadsafe(sentence_queue.put_nowait, sentence)
-                except Exception as exc:
-                    fallback = f"I have detected a system anomaly, Sir. {situation_brief[:100]}"
-                    loop.call_soon_threadsafe(sentence_queue.put_nowait, fallback)
-                finally:
-                    loop.call_soon_threadsafe(sentence_queue.put_nowait, None)  # sentinel
-
-            t = threading.Thread(target=_producer, daemon=True)
-            t.start()
-
-            while True:
-                sentence = await sentence_queue.get()
-                if sentence is None:
-                    break
-                spoken_parts.append(sentence)
-                # Update HUD progressively as speech arrives
-                assembled = " ".join(spoken_parts).strip()
-                await self.broadcast_callback({
-                    "status": "complete",
-                    "result": assembled,
-                    "is_proactive": True,
-                    "source": "overwatch",
-                })
-                if self._resolve_bus() is None:
-                    await self.speak_callback(sentence)
-
-            await asyncio.to_thread(t.join, 5.0)
-            if spoken_parts and self._resolve_bus() is not None:
-                await self._say(key, " ".join(spoken_parts).strip())
-
-        except Exception as exc:
-            print(f"[OVERWATCH] Synthesis failed — using fallback: {exc}", flush=True)
-            fallback = f"Excuse me, Sir. {situation_brief[:120]}"
-            await self.broadcast_callback({
-                "status": "complete",
-                "result": fallback,
-                "is_proactive": True,
-                "source": "overwatch",
-            })
-            if not await self._say(key, fallback):
-                await self.speak_callback(fallback)
-
-        # 3. Restore standby state on HUD
-        await asyncio.sleep(4)
-        await self.broadcast_callback({
-            "status": "online",
-            "message": "SYSTEM ONLINE // STANDBY",
-            "is_proactive": True,
-        })
-
-        # 4. Stamp cooldown AFTER the alert fully fires
+        line = f"Sir, {log_label}."
+        if self.may_speak_fn is None or self.may_speak_fn("threshold"):
+            line = await self._compose(situation_brief) or line
+        if not await self._say(key, line):
+            await self._speak_without_a_bus(line)
         self._mark_fired(key)
+
+    async def _compose(self, situation_brief: str) -> str:
+        """The model's wording. sass_index 0: a health alert is strictly professional.
+        "" when it fails; the plain line is just as true."""
+        def words() -> str:
+            from brain import synthesize_info_gen      # late: circular import
+            return " ".join(synthesize_info_gen(
+                original_query="proactive system health alert", raw_data=situation_brief,
+                active_user=self._active_user(), sass_index=0)).strip()
+        try:
+            return await asyncio.to_thread(words)
+        except Exception as exc:
+            print(f"[OVERWATCH] Synthesis failed — using the plain line: {exc}", flush=True)
+            return ""
+
+    async def _speak_without_a_bus(self, line: str) -> None:
+        import speaker as _speaker
+        if getattr(_speaker, "is_system_speaking", False):
+            print("[OVERWATCH] Suppressed — system already speaking.", flush=True)
+            return
+        await self.broadcast_callback({"status": "speaking", "message": line,
+                                       "is_proactive": True, "source": "overwatch"})
+        await self.speak_callback(line)
+        await self.broadcast_callback({"status": "online", "message": "SYSTEM ONLINE // STANDBY",
+                                       "is_proactive": True})
 
     # ── Check cycle ────────────────────────────────────────────────────────
     async def _check_cycle(self):
@@ -241,9 +192,7 @@ class OverwatchDaemon:
             print("[OVERWATCH] psutil unavailable — hardware checks skipped.", flush=True)
             return
 
-        now_hour = datetime.datetime.now().hour
-
-        # ── Priority 1: CPU thermal alert ─────────────────────────────────
+        # ── Priority 1: CPU load ──────────────────────────────────────────
         if not self._is_on_cooldown("cpu_high"):
             try:
                 # interval=1 gives a 1-second blocking average — far more
@@ -251,16 +200,14 @@ class OverwatchDaemon:
                 cpu = await asyncio.to_thread(psutil.cpu_percent, 1)
                 if cpu > 90:
                     brief = (
-                        f"SYSTEM HEALTH ALERT: CPU utilisation is currently at {cpu:.0f}%. "
-                        f"Sustained usage at this level indicates thermal throttling or a "
-                        f"runaway process. The user should investigate and consider closing "
-                        f"resource-heavy applications such as VS Code, browsers, or "
-                        f"compilation tasks."
+                        f"SYSTEM HEALTH ALERT: CPU utilisation is at {cpu:.0f}%, averaged over "
+                        f"one second. The cause is not known. The user may want to look at "
+                        f"what is running."
                     )
                     await self._fire_alert(
                         "cpu_high",
                         brief,
-                        f"CPU at {cpu:.0f}% — thermal throttle warning",
+                        f"the CPU is at {cpu:.0f}%",
                     )
                     return
             except Exception as exc:
@@ -276,14 +223,12 @@ class OverwatchDaemon:
                     brief = (
                         f"SYSTEM HEALTH ALERT: RAM usage is at {vm.percent:.0f}% "
                         f"({used_gb:.1f} GB of {total_gb:.1f} GB consumed). "
-                        f"The system is under significant memory pressure. "
-                        f"The user should close unnecessary applications to prevent "
-                        f"performance degradation or system instability."
+                        f"The user may want to close applications that are not needed."
                     )
                     await self._fire_alert(
                         "ram_high",
                         brief,
-                        f"RAM at {vm.percent:.0f}% — memory pressure",
+                        f"memory is at {vm.percent:.0f}%",
                     )
                     return
             except Exception as exc:
@@ -308,27 +253,10 @@ class OverwatchDaemon:
                     await self._fire_alert(
                         "battery_low",
                         brief,
-                        f"Battery at {battery.percent:.0f}% — charger required",
+                        f"the battery is at {battery.percent:.0f}% and no charger is connected",
                     )
                     return
             except Exception as exc:
                 print(f"[OVERWATCH] Battery check failed: {exc}", flush=True)
 
-        # ── Priority 4: Midnight wellness nudge ───────────────────────────
-        if not self._is_on_cooldown("midnight_nudge"):
-            if 0 <= now_hour < 4:
-                time_str = datetime.datetime.now().strftime("%I:%M %p")
-                brief = (
-                    f"WELLNESS ALERT: The current time is {time_str}. "
-                    f"The user has been active past midnight. "
-                    f"Medical research consistently links sleep deprivation to reduced "
-                    f"cognitive performance, impaired decision-making, and long-term "
-                    f"health risks. It would be advisable to wrap up the current session "
-                    f"and rest. The work will still be here tomorrow."
-                )
-                await self._fire_alert(
-                    "midnight_nudge",
-                    brief,
-                    f"Midnight wellness check — {time_str}",
-                )
-                return
+        # The late-night line is ProactiveAgent's, once a night.

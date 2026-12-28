@@ -31,7 +31,7 @@ from __future__ import annotations
 import traceback
 from typing import Awaitable, Callable, Optional
 
-from modules.contracts import Ev, Priority, Source, StimulusPayload, make_event
+from modules.contracts import AlertPayload, Ev, Priority, Source, StimulusPayload, make_event
 
 # Injected from main.py at startup (same callbacks the daemons use).
 _broadcast_fn: Optional[Callable[[dict], Awaitable[None]]] = None
@@ -107,26 +107,37 @@ async def notify_owner(message: str, *, speak: bool | None = None,
         speak = route["speak"] if speak is None else speak
         phone = route["phone"] if phone is None else phone
 
-    if _broadcast_fn is not None:
-        try:
-            await _broadcast_fn(hud_payload or {
-                "status": "speaking", "message": clean, "is_proactive": True})
+    bus = None
+    try:
+        from modules.event_bus import get_bus
+        bus = get_bus()
+    except Exception:  # noqa: BLE001 -- no bus yet: fall back to the direct path
+        bus = None
+
+    # With a bus the HUD gets a toast now, and "speaking" from the Orchestrator if and when
+    # he speaks. Without one the line is spoken right here, so the old frame is true.
+    toast = AlertPayload(level="info", title=clean[:80], message=clean)
+    try:
+        if bus is not None and hud_payload is None:
+            if not speak:
+                bus.publish(make_event(Ev.SYS_ALERT, Source.SYSTEM, toast, priority=Priority.AMBIENT))
             report["hud"] = True
-        except Exception as e:  # noqa: BLE001
-            print(f"[NOTIFY] HUD leg failed: {e}", flush=True)
+        elif _broadcast_fn is not None:
+            await _broadcast_fn(hud_payload or {
+                "status": "speaking" if speak else "online", "message": clean, "is_proactive": True})
+            report["hud"] = True
+    except Exception as e:  # noqa: BLE001
+        print(f"[NOTIFY] HUD leg failed: {e}", flush=True)
 
     if speak:
-        bus = None
-        try:
-            from modules.event_bus import get_bus
-            bus = get_bus()
-        except Exception:  # noqa: BLE001 -- no bus yet: fall back to the direct path
-            bus = None
         if bus is not None:
+            alarm = priority is not None and priority < Priority.TASK
             try:
                 bus.publish(make_event(
                     Ev.STIMULUS, Source.SYSTEM,
-                    StimulusPayload(kind="notify", say=clean),
+                    StimulusPayload(kind="notify", say=clean, hud=None if hud_payload else toast,
+                                    private=not alarm,
+                                    public_say="There is something for you on the HUD, Sir."),
                     priority=priority if priority is not None else Priority.PROACTIVE,
                     dedup_key=None))
                 report["tts"] = True      # queued for the Orchestrator, not yet spoken

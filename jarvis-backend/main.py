@@ -1330,12 +1330,13 @@ async def lifespan(app: FastAPI):
     async def safe_send_all(payload):
         await send_ui_update(payload)
                 
-    async def global_speak(text):
+    async def global_speak(text, **about):
         # Every caller is a background source (the routine scheduler, the morning
-        # briefing, the daemons' no-bus legs), so it passes the Orchestrator's
-        # absence gate like a stimulus does: he is away, the HUD gets the line.
-        if _ORCHESTRATOR is not None and _ORCHESTRATOR.withhold(text):
-            return
+        # briefing, the overnight worker, the daemons' no-bus legs), so its line is a
+        # stimulus like any other: the Orchestrator says it, keeps it until he has
+        # finished talking, or shows it. Returns that verdict.
+        if _ORCHESTRATOR is not None:
+            return await _ORCHESTRATOR.deliver(text, **about)
         task = asyncio.create_task(speaker.speak_text(text))
         _BG_TASKS.add(task)
         task.add_done_callback(_BG_TASKS.discard)
@@ -1350,6 +1351,13 @@ async def lifespan(app: FastAPI):
         """Online AND here. SYSTEM_ONLINE alone stays true all through an
         absence, so a reminder never took its "he is away" path to the phone."""
         return SYSTEM_ONLINE and not owner_absent()
+
+    async def report_speak(text):
+        """The overnight worker's voice. A task is his own business: with a guest in view
+        he hears that there is news of one, and reads the rest."""
+        return await global_speak(text, kind="task_report", priority=_Priority.TASK, ttl_s=120.0,
+                                  private=True,
+                                  public_say="There is news of a task you queued, Sir. It is on the HUD.")
 
     # Phase 4.1: register desk delivery legs with the owner-notify fan-out so
     # proactive/worker alerts can reach HUD + TTS + phone from one call.
@@ -1383,7 +1391,7 @@ async def lifespan(app: FastAPI):
         p.pop("text", None)                 # what he was saying is not telemetry
         _int_log.info("stop", **p)
 
-    from modules.contracts import Ev as _Ev
+    from modules.contracts import Ev as _Ev, Priority as _Priority
     _BUS.subscribe(_Ev.VOICE_LATENCY, _log_latency, name="log.voice_latency")
     _BUS.subscribe(_Ev.SPEECH_INTERRUPTED, _log_interrupted, name="log.speech_interrupted")
 
@@ -1397,9 +1405,25 @@ async def lifespan(app: FastAPI):
 
     # WP-1.9: the one stimulus consumer / floor arbiter. Proactive sources publish
     # stimuli; only the Orchestrator decides what is spoken.
+    # M3A: ...and it asks two things first. What he is doing (modules/attention.py), and
+    # what has been said already (modules/interruption_budget.py).
+    from modules import absence_lock as _absence_lock, attention as _attention
+    from modules.context_state import WORKING as _WORKING, context_state as _context_state
+    from modules.interruption_budget import InterruptionBudget
     from modules.orchestrator import Orchestrator
+    from background_monitor import OWNER_NAME as _OWNER_NAME
+    _care_cfg = get_settings()
+    _budget = InterruptionBudget.from_settings(
+        _care_cfg, state_path=os.path.join(_care_cfg.jarvis_log_dir, "interruptions.json"))
+
+    def _focus_mode() -> bool:
+        return proactive_agent is not None and proactive_agent.is_focus_mode_active
+
+    _sensor = _attention.AttentionSensor(owner=_OWNER_NAME, focus_fn=_focus_mode)
     _ORCHESTRATOR = Orchestrator(_BUS, speak=speaker.speak_text,
-                                 cancel_all=lambda reason: speaker.stop_audio())
+                                 cancel_all=lambda reason: speaker.stop_audio(),
+                                 budget=_budget, attention_fn=_sensor.snapshot,
+                                 announce=safe_send_all, on_missed=owner_notify.send_to_phone)
     _orch_task = _spawn_lifespan_task(_ORCHESTRATOR.run(), "orchestrator")
     daemon_supervisor.adopt("orchestrator", lambda: _ORCHESTRATOR.run(), _orch_task)
 
@@ -1416,9 +1440,19 @@ async def lifespan(app: FastAPI):
         speak_callback=global_speak,
         is_system_online_fn=owner_engaged,
         active_user_fn=lambda: active_user,
+        may_speak_fn=_ORCHESTRATOR.may_speak,
+        budget=_budget,
     )
     daemon_supervisor.adopt("overwatch", lambda: overwatch_daemon.start(),
                             _spawn_lifespan_task(overwatch_daemon.start(), "overwatch"))
+
+    # M3A: ambient.state, for the HUD. Sent when it changes; the bus keeps the last one.
+    _ambient_reporter = _attention.AmbientReporter(
+        _BUS.publish_threadsafe, _sensor, _budget,
+        locked_fn=_absence_lock.desk_locked, away_fn=owner_absent,
+        working_fn=lambda: _context_state.current(focus_mode=_focus_mode()) == _WORKING)
+    daemon_supervisor.adopt("ambient_state", lambda: _ambient_reporter.run(),
+                            _spawn_lifespan_task(_ambient_reporter.run(), "ambient_state"))
     
     # --- Phase 5: Start Ambient Vision Daemon ---
     # JARVIS_AMBIENT_VISION=0 skips it entirely, the same opt-out the gesture
@@ -1510,7 +1544,9 @@ async def lifespan(app: FastAPI):
 
     # --- Phase 7: Start Zero-CPU Routine Scheduler ---
     from modules.routines import RoutineEngine
-    routine_engine = RoutineEngine(engine.execute, global_speak)
+    routine_engine = RoutineEngine(
+        engine.execute, global_speak, budget=_budget,
+        may_speak=lambda kind: proactive_agent.owner_active() and _ORCHESTRATOR.may_speak(kind))
     daemon_supervisor.adopt("routines", lambda: routine_engine.run_scheduler(),
                             _spawn_lifespan_task(routine_engine.run_scheduler(), "routines"))
 
@@ -1521,7 +1557,7 @@ async def lifespan(app: FastAPI):
     overnight_worker = OvernightWorker(
         execute_fn=engine.execute_with_retry,
         broadcast_fn=safe_send_all,
-        speak_fn=speaker.speak_text,
+        speak_fn=report_speak,
         is_system_online_fn=lambda: SYSTEM_ONLINE,
         active_user_fn=lambda: active_user,
         # §1.1b: feed failures back to the brain for a new plan (bounded retries).
@@ -3075,6 +3111,8 @@ async def backdoor_command(req: BackdoorRequest, request: Request = None):
         return _refused_while_locked("typed look", by_any_lock=True)
 
     _last_command_time = _dt.datetime.now()
+    from modules.context_state import context_state
+    context_state.note_command()
     print(f"\n[BACKDOOR] Received command: {command_text} [auth: {_gate.reason}]")
     
     async def safe_send_all(payload):

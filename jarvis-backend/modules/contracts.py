@@ -52,6 +52,7 @@ class Ev(str, Enum):
     # system
     SYS_HELLO = "sys.hello"; SYS_TELEMETRY = "sys.telemetry"
     SYS_DAEMON = "sys.daemon"; SYS_ALERT = "sys.alert"
+    AMBIENT_STATE = "ambient.state"
 
 
 COALESCED: frozenset[Ev] = frozenset({
@@ -295,6 +296,35 @@ class StimulusPayload(BaseModel):
     prompt: Optional[str] = None       # or: ask the brain to phrase it
     hud: Optional[AlertPayload] = None
     cooldown_s: float = 300.0
+    #: Not for a guest's ears (an event title, a message he queued). With somebody else in
+    #: view `public_say` is spoken instead; without one the line stays on the HUD.
+    private: bool = False
+    public_say: Optional[str] = None
+
+
+AppCategory = Literal["coding", "browser", "gaming", "call", "media", "creative", "system", "idle"]
+AmbientMode = Literal["available", "focused", "busy", "quiet", "away", "locked"]
+
+
+class AmbientStatePayload(BaseModel):
+    """ambient.state. It goes to every HUD client, so it says what KIND of thing he is
+    doing and nothing about which: no window title, no program name, no event name."""
+    model_config = ConfigDict(extra="forbid")
+
+    app_category: AppCategory
+    mode: AmbientMode
+    fullscreen: bool = False
+    in_call: bool = False
+    in_meeting: bool = False
+    guest_present: bool = False
+    quiet_hours: bool = False
+    budget_used: int = Field(default=0, ge=0)     # routine lines spoken in the last hour
+    budget_cap: int = Field(default=0, ge=0)
+    idle_sec: Optional[int] = Field(default=None, ge=0)   # when it was sent; None = cannot tell
+
+
+def ambient_state_event(state: AmbientStatePayload) -> JarvisEvent:
+    return make_event(Ev.AMBIENT_STATE, Source.SYSTEM, state, priority=Priority.AMBIENT)
 
 
 # ── Tools and actions ───────────────────────────────────────────────────────

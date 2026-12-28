@@ -78,6 +78,34 @@ def _changed() -> None:
         print(f"[CALENDAR] change hook failed: {type(e).__name__}", flush=True)
 
 
+# When the event that is running now ends. Learned from the same reply as the upcoming ones
+# (the schedule daemon asks once a minute), so knowing it costs no request of its own.
+_meeting_ends: Optional[datetime.datetime] = None
+
+
+def in_meeting(now: Optional[datetime.datetime] = None) -> bool:
+    """Is one of his calendar events running? As of the last look at the calendar."""
+    ends = _meeting_ends
+    return ends is not None and (now or datetime.datetime.now(datetime.timezone.utc)) < ends
+
+
+def _running_until(events: list, now: datetime.datetime) -> Optional[datetime.datetime]:
+    """The end of the event that is running at `now`. An all-day event is not a meeting, and
+    neither is one he declined or that is marked as free time."""
+    ends = None
+    for event in events:
+        try:
+            start, end = (datetime.datetime.fromisoformat(event[k]["dateTime"].replace("Z", "+00:00"))
+                          for k in ("start", "end"))
+            mine = next((a.get("responseStatus") for a in event.get("attendees") or () if a.get("self")), "")
+            if (start <= now < end and event.get("transparency") != "transparent"
+                    and event.get("status") != "cancelled" and mine != "declined"):
+                ends = max(ends or end, end)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return ends
+
+
 def reset_service() -> None:
     """Forget this thread's service, so the next call builds a fresh one."""
     _tls.__dict__.pop("service", None)
@@ -243,11 +271,13 @@ class CalendarAgent:
                 calendarId="primary",
                 timeMin=now.isoformat(),
                 timeMax=window.isoformat(),
-                maxResults=5,
+                maxResults=15,      # all-day and running events come first and must not crowd out the next one
                 singleEvents=True,
                 orderBy="startTime",
             ).execute()
 
+            global _meeting_ends
+            _meeting_ends = _running_until(result.get("items", []), now)
             upcoming = []
             for event in result.get("items", []):
                 summary   = event.get("summary", "Untitled Event")

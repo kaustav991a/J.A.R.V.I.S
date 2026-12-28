@@ -98,14 +98,21 @@ class ContextStateMachine:
         self.state = IDLE
         self.changed_at = time.time()
         self._last_intent: str | None = None
+        self._last_command: float | None = None
 
     def note_intent(self, intent: str | None) -> None:
         if intent:
             self._last_intent = intent
 
+    def note_command(self) -> None:
+        """He just asked for something, by voice or by keyboard."""
+        self._last_command = time.monotonic()
+
     def current(self, *, focus_mode: bool = False,
                 seconds_since_command: float | None = None) -> str:
         """Gather live signals and (re)classify. Returns the current state."""
+        if seconds_since_command is None and self._last_command is not None:
+            seconds_since_command = time.monotonic() - self._last_command
         hour = time.localtime().tm_hour
         absent, cam = False, True
         try:

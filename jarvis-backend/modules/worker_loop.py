@@ -67,6 +67,10 @@ def publish_task_done(task_id, title, ok=True, *, bus=None) -> bool:
         return False
 
 
+#: The Orchestrator's answers that mean he did not hear the line (it is on the HUD).
+_NOT_HEARD = frozenset({"SHOW", "DROP"})
+
+
 class OvernightWorker:
     # Phase 4 item 9: AUTO-tier actions that must NOT run unattended — they
     # drive the live GUI/autopilot with nobody watching. The worker treats
@@ -77,7 +81,7 @@ class OvernightWorker:
         self,
         execute_fn,                 # ActionEngine.execute_with_retry (async)
         broadcast_fn,               # async: send a dict payload to the HUD
-        speak_fn,                   # async: speak a line of text
+        speak_fn,                   # async: speak a line of text; may answer with a verdict
         is_system_online_fn,        # () -> bool
         active_user_fn,             # () -> str
         poll_interval: float = 8.0,
@@ -398,13 +402,17 @@ class OvernightWorker:
         msg = "While you were away, Sir, I worked through the queue. " + "; ".join(lines) + "."
         await self._notify({"status": "task_report", "count": len(items), "items": batch})
 
-        delivered = False
+        delivered = shown = False
         try:
             if not self.owner_absent():
-                await self.speak(msg)
-                delivered = True
+                shown = await self.speak(msg) in _NOT_HEARD
+                delivered = not shown
         except Exception as e:
             print(f"[WORKER] report_pending voice leg failed: {e}", flush=True)
+        if shown:
+            print("[WORKER] report_pending: not a moment to speak — on the HUD, and again on the next wake.",
+                  flush=True)
+            return
         if not delivered:
             delivered = await self._phone(msg)
         if not delivered:
@@ -441,17 +449,19 @@ class OvernightWorker:
         The task is marked reported only after a leg actually delivered
         (Phase 4 item 6) — otherwise report_pending() re-surfaces it on wake.
         `desk_via_bus`: the completion went out on the bus, so the Orchestrator
-        speaks it; the desk leg here is then counted delivered, not repeated."""
+        speaks it; the desk leg here is then counted delivered, not repeated.
+        A line the Orchestrator only showed (a call, quiet hours) stays unreported:
+        he is here, so his phone does not ring, and he hears it on the next wake."""
         await self._notify(payload)
-        delivered = False
+        delivered = shown = False
         try:
             if self.is_online() and not self.owner_absent():
                 if not desk_via_bus:
-                    await self.speak(line)
-                delivered = True
+                    shown = await self.speak(line) in _NOT_HEARD
+                delivered = not shown
         except Exception:
             pass
-        if not delivered:
+        if not delivered and not shown:
             delivered = await self._phone(line)
         if delivered:
             try:
