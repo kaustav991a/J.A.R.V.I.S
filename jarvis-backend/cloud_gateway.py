@@ -98,6 +98,14 @@ except Exception as _outbox_exc:  # noqa: BLE001
     print(f"[CLOUD] ⚠ sealed-fact outbox unavailable ({_outbox_exc}) — PC-off turns "
           f"will NOT be queued for the desk.", flush=True)
 
+# M2B — what was said at the desk, for his phone while the PC is off. Sealed, and guarded
+# for the same reason. Without it the gateway answers as it did before.
+try:
+    from modules import desk_sync
+except Exception as _sync_exc:  # noqa: BLE001
+    desk_sync = None
+    print(f"[CLOUD] ⚠ no copy of the desk's turns ({type(_sync_exc).__name__}).", flush=True)
+
 load_dotenv(override=True)
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -1244,7 +1252,8 @@ _LOOKUP_FAILED_NUDGE = (
 )
 
 
-async def _resolve_markers(reply: str, transcript: list, honorific: str) -> str:
+async def _resolve_markers(reply: str, transcript: list, honorific: str, *,
+                           desk: str = "", own: str = "") -> str:
     """Act on the machinery a reply carries, then remove every trace of it.
 
     Shared by `think()` and `see()` because it was NOT, and that cost a visible
@@ -1268,11 +1277,16 @@ async def _resolve_markers(reply: str, transcript: list, honorific: str) -> str:
     stand-in — the second pass runs on the text leg, which cannot read an image and
     would pay for the tokens anyway. What the model saw survives in its own first
     reply, which is appended here.
+
+    `desk` is what the prompt held of the desk's sealed turns, and `own` what he wrote on
+    the phone. The log and the facts table are plain text, so neither gets a word that
+    only the desk said.
     """
     asked = _LOOKUP_MARKER.search(reply or "")
     if asked and WEB_LOOKUP:
         query = asked.group(1).strip()[:200]
-        print(f"[CLOUD] model asked for a lookup: {query!r}", flush=True)
+        print(f"[CLOUD] model asked for a lookup: "
+              f"{'(words from the desk, not shown)' if desk else repr(query)}", flush=True)
         snippets = await asyncio.to_thread(_web_lookup, query)
         second = list(transcript)
         # its own request belongs in the transcript, or the second pass reads as
@@ -1290,6 +1304,9 @@ async def _resolve_markers(reply: str, transcript: list, honorific: str) -> str:
     # Stored before the marker is stripped, and stored even if the write fails, so a
     # fact he stated is at least true for this process.
     for fact in _REMEMBER_MARKER.findall(reply or ""):
+        if desk and desk_sync.borrowed(fact, desk, own):
+            print("[CLOUD] a fact from the desk's sealed turns was not stored as text.", flush=True)
+            continue
         await remember_fact(fact)
 
     # Stripped whether or not they were acted on. A marker that reaches the operator
@@ -1299,8 +1316,16 @@ async def _resolve_markers(reply: str, transcript: list, honorific: str) -> str:
     return _LOOKUP_MARKER.sub("", reply or "").strip()
 
 
+def _desk_words(history: list[dict], desk: str = "") -> str:
+    """Everything in this prompt that came out of the desk's sealed turns: the block itself,
+    and earlier replies that were written with it. While there is any, the next reply may
+    quote it, so that one is sealed as well."""
+    return "\n".join([desk] * bool(desk)
+                     + [m["content"] for m in history if isinstance(m.get("content"), _Private)])
+
+
 async def think(chat_id: int, text: str, who: str, honorific: str,
-                context: str = "", surface: str = "") -> str:
+                context: str = "", surface: str = "", desk: str = "") -> str:
     """Run one turn through the cloud brain, with rolling per-chat memory.
 
     `context` is per-turn background — the phone's location and measured weather.
@@ -1318,6 +1343,10 @@ async def think(chat_id: int, text: str, who: str, honorific: str,
     on its own. Ephemeral like `context` and for the same reason: the surface is
     true of this turn, not of the conversation, and a remembered copy would have
     him telling you tomorrow where you stood yesterday.
+
+    `desk` is what the owner last said at the desk (modules/desk_sync.py). Only
+    `_cloud_answer` passes it, and only for him. The reply is then sealed before it is
+    stored.
     """
     mem = _memory_key(chat_id)
     history = await _history_for(mem)
@@ -1355,6 +1384,8 @@ async def think(chat_id: int, text: str, who: str, honorific: str,
     said_surface = _surface_line(surface)
     if said_surface:
         messages.append({"role": "system", "content": said_surface})
+    if desk:
+        messages.append({"role": "system", "content": desk})
     if context:
         messages.append({"role": "system", "content": context})
     if _has_indic_script(text):
@@ -1372,11 +1403,12 @@ async def think(chat_id: int, text: str, who: str, honorific: str,
     #
     # `messages` unchanged: a text turn's transcript is already what the second
     # pass should read. See `see()` for the half that is not.
-    reply = await _resolve_markers(reply, messages, honorific)
+    secret = _desk_words(history[-_MAX_TURNS:], desk)
+    reply = await _resolve_markers(reply, messages, honorific, desk=secret, own=_own_words(history, text))
 
     # what he actually said, not what he said plus a page of coordinates
     await _history_add(mem, "user", text)
-    await _history_add(mem, "assistant", reply)
+    await _history_add(mem, "assistant", reply, private=bool(secret))
     return reply
 
 
@@ -1428,12 +1460,13 @@ async def see(chat_id: int, image_b64: str, caption: str, who: str, honorific: s
     # first reply, which `_resolve_markers` appends.
     grounded = [m for m in messages if not isinstance(m.get("content"), list)]
     grounded.append({"role": "user", "content": f"[sent a photo] {question}"})
-    reply = await _resolve_markers(reply, grounded, honorific)
+    secret = _desk_words(history[-_MAX_TURNS:])
+    reply = await _resolve_markers(reply, grounded, honorific, desk=secret, own=_own_words(history, question))
 
     # Store a text stand-in for the image so follow-up turns keep context
     # without re-sending base64 through the chat model.
     await _history_add(mem, "user", f"[sent a photo] {question}")
-    await _history_add(mem, "assistant", reply)
+    await _history_add(mem, "assistant", reply, private=bool(secret))
     return reply
 
 
@@ -1456,6 +1489,19 @@ async def see(chat_id: int, image_b64: str, caption: str, who: str, honorific: s
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
 
 _HISTORY: dict[int, list[dict]] = {}
+
+
+class _Private(str):
+    """A reply that may quote the desk's sealed turns. Text like any other to a model; the
+    type is how the next turn knows that it has to be sealed too."""
+
+
+def _own_words(history: list[dict], text: str) -> str:
+    """What he wrote himself, which the database holds as text already."""
+    return "\n".join([m["content"] for m in history
+                      if m.get("role") == "user" and isinstance(m.get("content"), str)] + [text])
+
+
 # which chats have been read back from the database, so it happens once per process
 _RECALLED: set[int] = set()
 _db_ready = False
@@ -1826,24 +1872,39 @@ async def _history_for(chat_id: int) -> list[dict]:
     except Exception as e:  # noqa: BLE001
         print(f"[CLOUD] memory recall failed ({e}); starting this chat empty.", flush=True)
         return hist
+    for row in rows:
+        if desk_sync is not None and desk_sync.is_sealed(row["content"]):
+            _desk_copy()                    # makes the key, if this is the first use of it
+            opened = desk_sync.open_text(row["content"])
+            row["content"] = _Private(opened) if opened else ""
+    rows = [r for r in rows if r["content"]]
     if rows:
         hist.extend(rows)
         print(f"[CLOUD] recalled {len(rows)} message(s) for chat {chat_id}", flush=True)
     return hist
 
 
-async def _history_add(chat_id: int, role: str, content: str) -> None:
+async def _history_add(chat_id: int, role: str, content: str, *, private: bool = False) -> None:
     """Append one message, in memory and on disk.
 
     The in-process cap stays: it bounds what goes into a prompt, which is a token
     budget rather than a storage one. The database keeps everything — a turn from
     last week costs nothing to store and is the only way a longer window, or the
     desk mining this later, ever becomes possible.
+
+    `private` is for a reply that may quote the desk. The database gets it sealed, or not
+    at all.
     """
     hist = _HISTORY.setdefault(chat_id, [])
-    hist.append({"role": role, "content": content})
+    hist.append({"role": role, "content": _Private(content) if private else content})
     if len(hist) > _MAX_TURNS * 2:
         del hist[: len(hist) - _MAX_TURNS * 2]
+    if private:
+        content = _desk_copy() and desk_sync.seal_text(content)
+        if not content:
+            print("[CLOUD] a reply that may quote the desk could not be sealed; "
+                  "it is in this process only.", flush=True)
+            return
     if await _memory_ready():
         try:
             await asyncio.to_thread(_db_append_blocking, chat_id, role, content)
@@ -1897,6 +1958,84 @@ async def _remember_said(text: str) -> None:
     said = (text or "").strip()
     if said:
         await _history_add(_memory_key(APP_CHAT_ID), "assistant", said)
+
+
+# ── What the desk left here (M2B) ────────────────────────────────────────────
+#
+# The key pair is made from a secret of this service, so it is in no row of the database.
+# `SYNC_SEAL_KEY` when it is set, else the bridge secret. Without either there is no key,
+# and without a key nothing of the desk is accepted, stored or shown.
+
+def _desk_copy():
+    """modules/desk_sync, able to seal and open, or None."""
+    if desk_sync is None:
+        return None
+    desk_sync.configure((os.getenv("SYNC_SEAL_KEY") or "").strip() or BRIDGE_SECRET)
+    return desk_sync if desk_sync.ready() else None
+
+
+_sync_writing = asyncio.Lock()
+
+
+def _save_desk_sync() -> None:
+    """Mirror the sealed records. One write at a time, each with the state of that moment, so
+    a slow old write cannot put back what a wipe took away."""
+    if not DATABASE_URL or _db_broken:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _write() -> None:
+        async with _sync_writing:
+            try:
+                if await _memory_ready():
+                    await asyncio.to_thread(_db_state_put_blocking, "desk_sync", desk_sync.state())
+            except Exception as e:  # noqa: BLE001
+                print(f"[CLOUD] desk copy not saved: {type(e).__name__}", flush=True)
+
+    loop.create_task(_write())
+
+
+async def _desk_sync_loop() -> None:
+    """A record leaves the database when its day is over, whether or not he asks anything."""
+    while True:
+        await asyncio.sleep(900)
+        try:
+            desk_sync.prune()
+        except Exception as e:  # noqa: BLE001
+            print(f"[CLOUD] desk copy sweep failed: {type(e).__name__}", flush=True)
+
+
+async def _cloud_answer(chat_id: int, text: str, ident: dict, *, surface: str,
+                        context: str = "", alone: bool = True) -> str:
+    """Answer a turn that the desk will not: his list if he asked for it, else the brain, with
+    what he last said at the desk in front of it.
+
+    Both are the owner's and nobody else's. `alone` is False in a group chat, where the
+    question is his and the readers are not."""
+    copy = _desk_copy() if alone and ident.get("tier") == _ADMIN_TIER else None
+    more = {}
+    if copy is not None:
+        listed = copy.list_answer(text, ident["honorific"], _OPERATOR_TZ)
+        if listed:
+            mem = _memory_key(chat_id)
+            await _history_add(mem, "user", text)
+            await _history_add(mem, "assistant", listed, private=True)
+            return listed
+        said = copy.context(_OPERATOR_TZ)
+        if said:
+            more["desk"] = said
+    if context:
+        more["context"] = context
+    return await think(chat_id, text, ident["who"], ident["honorific"], surface=surface, **more)
+
+
+def _alone(message) -> bool:
+    """Is this a private chat? Telegram gives that chat the id of the person in it."""
+    uid = getattr(getattr(message, "from_user", None), "id", None)
+    return uid is not None and getattr(getattr(message, "chat", None), "id", None) == uid
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1985,9 +2124,8 @@ def _build_dispatcher():
         if _desk_connected() and await _forward_to_desk(message, ident, text):
             return
         try:
-            reply = await think(message.chat.id, text,
-                                ident["who"], ident["honorific"],
-                                surface="telegram")
+            reply = await _cloud_answer(message.chat.id, text, ident,
+                                        surface="telegram", alone=_alone(message))
         except Exception as e:  # noqa: BLE001
             print(f"[CLOUD] think() fault: {e}\n{traceback.format_exc()}", flush=True)
             reply = "I hit a fault reaching my reasoning core just now — try again in a moment."
@@ -3633,6 +3771,12 @@ async def _restore_state() -> None:
                 if back["records"]:
                     recovered.append(f"{back['records']} sealed fact(s)")
 
+        if desk_sync is not None:
+            _desk_copy()
+            kept = desk_sync.restore(await asyncio.to_thread(_db_state_get_blocking, "desk_sync"))
+            if kept:
+                recovered.append(f"{kept} sealed desk record(s)")
+
         got = await asyncio.to_thread(_db_state_get_blocking, "briefing_voice")
         if got:
             # A cursor a deploy resets restarts the rotation at the same line every
@@ -3769,7 +3913,10 @@ async def health():
             },
             # Counts only — how deep the sealed backlog is and whether anything
             # was lost. No fact, sealed or otherwise, is exposed here.
-            "fact_outbox": fact_outbox.stats() if fact_outbox is not None else None}
+            "fact_outbox": fact_outbox.stats() if fact_outbox is not None else None,
+            # Can this gateway keep a sealed copy of the desk for his phone? Yes or no, and
+            # nothing about what is in it.
+            "desk_sync": _desk_copy() is not None}
 
 
 @app.post(WEBHOOK_PATH)
@@ -3840,9 +3987,8 @@ async def _forward_to_desk(message, ident: dict, text: str) -> bool:
                     print(f"[CLOUD] ⚠ Desk silent on req {req_id} for "
                           f"{_DESK_REPLY_TIMEOUT:.0f}s — answering from the cloud brain.", flush=True)
                     try:
-                        reply = await think(message.chat.id, text,
-                                            ident["who"], ident["honorific"],
-                                            surface="telegram")
+                        reply = await _cloud_answer(message.chat.id, text, ident,
+                                                    surface="telegram", alone=_alone(message))
                     except Exception:  # noqa: BLE001
                         reply = ("The desk link stalled on that one — I couldn't get "
                                  "an answer through. Try again in a moment.")
@@ -3917,7 +4063,9 @@ async def desk_link(websocket: WebSocket):
     asyncio.create_task(_announce_desk(True))
     bot, _ = _ensure_bot()
     try:
-        await websocket.send_json({"type": "welcome", "identities": roster})
+        copy = _desk_copy()
+        await websocket.send_json({"type": "welcome", "identities": roster,
+                                   **({"sync_key": copy.public_key()} if copy else {})})
         while True:
             frame = await websocket.receive_json()
             ftype = frame.get("type")
@@ -3926,6 +4074,11 @@ async def desk_link(websocket: WebSocket):
             # accepting the key is what triggers the flush of the sealed backlog.
             if fact_outbox is not None and await fact_outbox.handle_desk_frame(
                     frame, websocket.send_json):
+                continue
+            if ftype == "desk_sync":
+                if desk_sync is not None:
+                    _desk_copy()
+                    desk_sync.accept(frame)
                 continue
             # Desk-watch alerts belong to the phones, never to Telegram: this is a
             # webcam capture of whoever is at the machine, and the answer decides
@@ -4844,9 +4997,8 @@ async def app_link(websocket: WebSocket):
                         # note on APP_MEMORY_SHARED. The comment here used to say
                         # the phone got a thread of its own, which was true and
                         # was the problem.
-                        answer = await think(APP_CHAT_ID, text,
-                                             ident["who"], ident["honorific"],
-                                             context=ctx, surface="app")
+                        answer = await _cloud_answer(APP_CHAT_ID, text, ident,
+                                                     context=ctx, surface="app")
                     except Exception as e:  # noqa: BLE001
                         await say("error", _excuse("answer that", e))
                         await say("online")
@@ -4880,6 +5032,8 @@ async def _startup():
     # database, so this costs nothing on a gateway that has none.
     if fact_outbox is not None:
         fact_outbox.set_change_hook(lambda state: _persist("fact_outbox", state))
+    if desk_sync is not None:
+        desk_sync.set_change_hook(_save_desk_sync)
 
     # Before the loops, because a deploy is exactly when this matters: the
     # schedule, the addresses and today's markers all live in memory, and the
@@ -4895,6 +5049,8 @@ async def _startup():
     # Same placement and the same reason: speaking first has nothing to do with
     # Telegram, and every return below is about the bot.
     asyncio.create_task(_nudge_loop())
+    if desk_sync is not None:
+        asyncio.create_task(_desk_sync_loop())
 
     if not BOT_TOKEN:
         print("[CLOUD] ❌ TELEGRAM_BOT_TOKEN missing — gateway will not respond.", flush=True)

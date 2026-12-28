@@ -59,6 +59,25 @@ def _get_service():
         return None
 
 
+# Told after J.A.R.V.I.S. changed the calendar. The bridge listens: his phone has a copy of
+# what comes next.
+_on_change = None
+
+
+def set_change_hook(fn) -> None:
+    global _on_change
+    _on_change = fn
+
+
+def _changed() -> None:
+    if _on_change is None:
+        return
+    try:
+        _on_change()
+    except Exception as e:  # noqa: BLE001 -- the event is in the calendar either way
+        print(f"[CALENDAR] change hook failed: {type(e).__name__}", flush=True)
+
+
 def reset_service() -> None:
     """Forget this thread's service, so the next call builds a fresh one."""
     _tls.__dict__.pop("service", None)
@@ -253,6 +272,38 @@ class CalendarAgent:
             print(f"[CALENDAR] Error checking upcoming: {e}", flush=True)
             return []
 
+    def get_reminders(self, days: int = 7, limit: int = 20) -> Optional[list]:
+        """What he will be reminded of in the next `days` days, as {"title", "due", "status"}.
+        `due` is the event's own start, a time with its zone or a bare date. Nothing else of
+        the event is asked for. None when the calendar could not be read."""
+        if not is_calendar_available():
+            return None
+        service = _get_service()
+        if not service:
+            return None
+        try:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            result = service.events().list(
+                calendarId="primary",
+                timeMin=now.isoformat(),
+                timeMax=(now + datetime.timedelta(days=days)).isoformat(),
+                maxResults=limit,
+                singleEvents=True,
+                orderBy="startTime",
+                fields="items(summary,start)",
+            ).execute()
+            out = []
+            for event in result.get("items", []):
+                start = event.get("start") or {}
+                due = start.get("dateTime") or start.get("date")
+                if due:
+                    out.append({"title": event.get("summary") or "Untitled Event",
+                                "due": due, "status": "upcoming"})
+            return out
+        except Exception as e:  # noqa: BLE001
+            print(f"[CALENDAR] Error reading reminders: {type(e).__name__}", flush=True)
+            return None
+
     def get_week_preview(self) -> str:
         """
         TTS-ready summary of events for the next 7 days.
@@ -390,6 +441,7 @@ class CalendarAgent:
                     "overrides":  [{"method": "popup", "minutes": parsed["reminder_minutes"]}],
                 }
             service.events().insert(calendarId="primary", body=event).execute()
+            _changed()
             time_str = parsed["start"].strftime("%I:%M %p").lstrip("0")
             return f"Event '{parsed['title']}' scheduled for {time_str}, Sir."
         except Exception as e:
@@ -420,6 +472,7 @@ class CalendarAgent:
                     calendarId="primary", eventId=event["id"]
                 ).execute()
                 deleted += 1
+            _changed()
 
             plural = "s" if deleted != 1 else ""
             return f"I've cleared your schedule for today, Sir. {deleted} event{plural} deleted."

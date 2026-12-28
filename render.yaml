@@ -94,6 +94,15 @@ services:
       # connect still arriving on the old one, so this can be removed on evidence.
       - key: BRIDGE_SECRET_OLD
         sync: false
+      # What was said at the desk, for his phone while the PC is off. On when unset;
+      # `false` keeps it off and throws away what is held. The dashboard owns the
+      # value: one declared here would switch it back on at the next Blueprint sync.
+      - key: JARVIS_SYNC_DESK_TURNS
+        sync: false
+      # The secret its key pair is made from, 16 characters or more. Optional: unset,
+      # BRIDGE_SECRET is used. Never in the database, which holds only sealed records.
+      - key: SYNC_SEAL_KEY
+        sync: false
       # How long a CAPABILITY token minted from APP_TOKEN stays valid. The master
       # above still opens every route - his installed app presents it - but the
       # phone exchanges it at /app-tokens for one short-lived token per door, so

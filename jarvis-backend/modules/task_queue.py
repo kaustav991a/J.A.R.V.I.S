@@ -43,6 +43,24 @@ _FINISHED = (DONE, FAILED, NEEDS_CONFIRMATION)
 MAX_ATTEMPTS = 3
 
 
+# Told after every change to the queue. The bridge listens: his phone has a copy of the list.
+_on_change = None
+
+
+def set_change_hook(fn) -> None:
+    global _on_change
+    _on_change = fn
+
+
+def _changed() -> None:
+    if _on_change is None:
+        return
+    try:
+        _on_change()
+    except Exception as e:  # noqa: BLE001 -- the queue does not fail for its audience
+        print(f"[TASK_QUEUE] change hook failed: {type(e).__name__}", flush=True)
+
+
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(_DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -116,6 +134,7 @@ def enqueue(title: str, actions: list[dict], user: str = "KAUSTAV") -> str:
     finally:
         conn.close()
     print(f"[TASK_QUEUE] Enqueued task {tid}: {title}", flush=True)
+    _changed()
     return tid
 
 
@@ -158,6 +177,7 @@ def claim_next_pending() -> dict | None:
                 (RUNNING, datetime.datetime.now().isoformat(), tid),
             )
             conn.commit()
+            _changed()
             task = _row_to_dict(row)
             task["status"] = RUNNING
             task["attempts"] = (row["attempts"] or 0) + 1
@@ -176,6 +196,7 @@ def _finish(tid: str, status: str, result: str) -> None:
         conn.commit()
     finally:
         conn.close()
+    _changed()
 
 
 def mark_done(tid: str, result: str) -> None:
@@ -238,6 +259,7 @@ def approve_task(tid: str) -> bool:
         conn.commit()
         if cur.rowcount > 0:
             print(f"[TASK_QUEUE] ✅ Task {tid} approved — re-queued with authorisation.", flush=True)
+            _changed()
         return cur.rowcount > 0
     finally:
         conn.close()
@@ -308,6 +330,22 @@ def list_tasks(status: str | None = None, limit: int = 50) -> list[dict]:
         conn.close()
 
 
+def open_tasks(user: str, limit: int = 20) -> list[dict]:
+    """What `user` still has open, as {"title", "due", "status"}: waiting for his approval
+    first, then running, then the queue in its order. A task has no due time. Its actions and
+    results are not read, because this list goes to his phone."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT title, status FROM tasks WHERE user = ? AND status IN (?, ?, ?) "
+            "ORDER BY CASE status WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, created_at LIMIT ?",
+            (user, PENDING, RUNNING, NEEDS_CONFIRMATION, NEEDS_CONFIRMATION, RUNNING, limit),
+        ).fetchall()
+        return [{"title": r["title"], "due": "", "status": r["status"]} for r in rows]
+    finally:
+        conn.close()
+
+
 def cancel(tid: str) -> bool:
     """
     Cancel an in-flight task. Returns True if it was cancelled.
@@ -321,6 +359,8 @@ def cancel(tid: str) -> bool:
             (CANCELLED, datetime.datetime.now().isoformat(), tid, PENDING, RUNNING, NEEDS_CONFIRMATION),
         )
         conn.commit()
+        if cur.rowcount > 0:
+            _changed()
         return cur.rowcount > 0
     finally:
         conn.close()

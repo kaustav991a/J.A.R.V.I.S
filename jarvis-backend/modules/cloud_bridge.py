@@ -40,6 +40,8 @@ CONFIG (env)
     JARVIS_BRIDGE_URL       wss URL of the cloud desk-link endpoint, e.g.
                             wss://jarvis-cloud-gateway.onrender.com/desk-link
     BRIDGE_SECRET           shared secret; MUST match the cloud's BRIDGE_SECRET
+    JARVIS_SYNC_DESK_TURNS  "false" to keep desk turns, tasks and reminders off the
+                            cloud (default on; sealed, see modules/desk_sync.py)
 
 When the bridge is enabled, main.py starts it INSTEAD OF telegram_bot.start_bot()
 so the desk never contends with the cloud for the bot token.
@@ -55,7 +57,7 @@ import traceback
 from typing import Awaitable, Callable, Optional
 
 from modules.session_manager import OutputChannel
-from modules import fact_drain, fact_sink
+from modules import desk_sync, fact_drain, fact_sink
 
 # ── Permission tiers (mirror action_engine / telegram_bot literals) ──────────
 _ADMIN_TIER = "admin"
@@ -220,6 +222,92 @@ async def _handle_facts(ws, send_lock: asyncio.Lock, frame: dict) -> None:
         print(f"[BRIDGE] fact ack failed: {e}", flush=True)
 
 
+# ── his phone's copy of this desk (M2B) ──────────────────────────────────────
+_SYNC_SETTLE_S = 1.0        # several changes at once make one frame
+_SYNC_LOOK_S = 600.0        # an event he adds in the calendar itself tells nobody
+_SYNC_STAMP_S = 1800.0      # an unchanged list is sent again, so its time stays honest
+_last_reminders: Optional[list] = None
+
+
+def _tasks_and_reminders() -> tuple[str, list, Optional[list]]:
+    """(owner, open tasks, reminders). Blocking. A calendar that cannot be read just now
+    keeps the reminders it gave last."""
+    global _last_reminders
+    import memory
+    from modules import task_queue
+    tasks = task_queue.open_tasks(memory.OWNER_USER, desk_sync.MAX_ITEMS)
+    try:
+        from modules.calendar_agent import CalendarAgent
+        found = CalendarAgent().get_reminders(limit=desk_sync.MAX_ITEMS)
+        if found is not None:
+            _last_reminders = found
+    except Exception as e:  # noqa: BLE001 -- the tasks go out without it
+        print(f"[BRIDGE] reminders not read: {type(e).__name__}", flush=True)
+    return memory.OWNER_USER, tasks, _last_reminders
+
+
+def _watch_tasks() -> None:
+    try:
+        from modules import calendar_agent, task_queue
+        task_queue.set_change_hook(desk_sync.tasks_changed)
+        calendar_agent.set_change_hook(desk_sync.tasks_changed)
+    except Exception as e:  # noqa: BLE001 -- the ten-minute look still finds a change
+        print(f"[BRIDGE] no change hook on tasks: {type(e).__name__}", flush=True)
+
+
+async def _sync_desk(ws, send_lock: asyncio.Lock, key: str) -> None:
+    """Send what his phone may know of this desk, sealed to `key`, while the link lives."""
+    loop = asyncio.get_running_loop()
+    wake = asyncio.Event()
+
+    def waker():
+        loop.call_soon_threadsafe(wake.set)
+
+    async def send(frame: dict) -> None:
+        async with send_lock:
+            await ws.send(json.dumps({"type": desk_sync.FRAME, **frame}))
+
+    desk_sync.set_waker(waker)
+    sent: set = set()
+    shown, shown_at, looked_at = None, 0.0, None
+    try:
+        await asyncio.to_thread(_watch_tasks)
+        while True:
+            wake.clear()
+            if not desk_sync.enabled():
+                await send({"off": True})
+                return
+            frame: dict = {}
+            turns = await asyncio.to_thread(desk_sync.sealed_turns, key, sent)
+            if turns:
+                frame["turns"] = turns
+            now = loop.time()
+            if desk_sync.take_tasks_changed() or looked_at is None or now - looked_at >= _SYNC_LOOK_S:
+                looked_at = now
+                try:
+                    snap = await asyncio.to_thread(_tasks_and_reminders)
+                except Exception as e:  # noqa: BLE001 -- a locked queue does not stop the turns
+                    print(f"[BRIDGE] tasks not read: {type(e).__name__}", flush=True)
+                    snap = None
+                if snap and (snap != shown or now - shown_at >= _SYNC_STAMP_S):
+                    frame["tasks"] = await asyncio.to_thread(desk_sync.sealed_tasks, key, *snap)
+                    shown, shown_at = snap, now
+            if frame:
+                await send(frame)
+                sent.update(t["id"] for t in turns)
+            try:
+                await asyncio.wait_for(wake.wait(), _SYNC_LOOK_S)
+                await asyncio.sleep(_SYNC_SETTLE_S)
+            except asyncio.TimeoutError:
+                pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 -- nothing unsealed goes out instead
+        print(f"[BRIDGE] the phone's copy of this desk stopped: {type(e).__name__}", flush=True)
+    finally:
+        desk_sync.drop_waker(waker)
+
+
 async def _session(url: str, secret: str) -> None:
     """One connected lifetime: authenticate, then pump command frames."""
     global _active_ws, _active_lock
@@ -252,6 +340,7 @@ async def _session(url: str, secret: str) -> None:
         except Exception as e:  # noqa: BLE001
             print(f"[BRIDGE] fact-key handshake failed ({e}) — the cloud cannot queue "
                   f"PC-off facts until the next connect.", flush=True)
+        sync_task: Optional[asyncio.Task] = None
         try:
             async for raw in ws:
                 try:
@@ -273,8 +362,15 @@ async def _session(url: str, secret: str) -> None:
                 elif ftype == "welcome":
                     roster = frame.get("identities", "")
                     print(f"[BRIDGE] Cloud accepted the link. Identities: {roster}", flush=True)
+                    # A cloud that cannot seal, or an older one, names no key. Then the
+                    # desk sends nothing: there is no unsealed form of this.
+                    key = frame.get("sync_key")
+                    if isinstance(key, str) and key and sync_task is None:
+                        sync_task = asyncio.create_task(_sync_desk(ws, send_lock, key))
                 # ignore anything else (future frame types)
         finally:
+            if sync_task is not None:
+                sync_task.cancel()
             if _active_ws is ws:
                 _active_ws, _active_lock = None, None
 

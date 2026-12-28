@@ -38,6 +38,10 @@ from modules.event_bus import EventBus  # noqa: E402
 from modules.orchestrator import BUSY_USER, Orchestrator  # noqa: E402
 from modules.voice_session import VoiceSession  # noqa: E402
 
+# A desk turn that ends asks about the lock too, for the phone's copy of it (desk_sync.py).
+# lock() below counts who asks, so that copy is off here. test_m2b_desk_sync.py has it.
+os.environ["JARVIS_SYNC_DESK_TURNS"] = "false"
+
 FRONTEND = rig.HERE.parent / "jarvis-frontend"
 STANDBY = "RESUMING STANDBY PROTOCOLS."
 WEATHER = "what is the weather"

@@ -2705,6 +2705,11 @@ async def run_remote_command(command_text: str, channel) -> None:
         except Exception as _e:  # noqa: BLE001 -- the turn itself matters more
             print(f"[MEMORY] Recap for the phone turn skipped: {type(_e).__name__}", flush=True)
 
+    # The full-duplex microphone is at the desk: his phone gets a copy of those turns, as of
+    # the voice loop's. begin() turns down everything that came from the phone itself.
+    from modules import desk_sync
+    _copy = desk_sync.begin(user, command_text) if kind == "voice" else None
+
     # ── Deterministic fast-lane (Roadmap §3.4) — skip the LLM entirely ───────
     _fp = fast_path.match(command_text)
     if _fp is not None and _fp.get("ack"):           # "ok thanks" may answer an offer
@@ -2725,6 +2730,7 @@ async def run_remote_command(command_text: str, channel) -> None:
             async with COMMAND_LOCK:
                 await engine.execute_with_retry(fp_action, True, None, permission_tier=tier)
         await channel.reply(_fp.get("say") or f"Done, {honor}.")
+        desk_sync.finish(_copy, _fp.get("say"), [fp_action] if fp_action else ())
         return
 
     # ── Agentic core (Tier C #12, phase 5) — the wired intent, from the phone ─
@@ -2812,6 +2818,7 @@ async def run_remote_command(command_text: str, channel) -> None:
         if not spoken or spoken.lstrip().startswith(("{", "[")):
             spoken = f"Standing by, {honor}."
         await channel.reply(spoken)
+        desk_sync.finish(_copy, clean_response)
         return
 
     actions = _normalize_os_control_batch(_parsed.actions, command_text)
@@ -2964,6 +2971,7 @@ async def run_remote_command(command_text: str, channel) -> None:
                 final_answer = combined_raw
             if final_answer and final_answer.strip():
                 await channel.reply(answer_or_admission(final_answer))
+                desk_sync.finish(_copy, final_answer, actions)
                 replied = True
 
         if not replied:
@@ -3028,7 +3036,7 @@ async def remote_status() -> str:
 
 
 @app.post("/api/backdoor")
-async def backdoor_command(req: BackdoorRequest):
+async def backdoor_command(req: BackdoorRequest, request: Request = None):
     global active_user, _last_command_time
     command_text = req.command
 
@@ -3418,6 +3426,10 @@ async def backdoor_command(req: BackdoorRequest):
     # New valid command — clear any prior barge-in signal so streaming runs freely.
     interrupt_flag.clear()
     await safe_send_all({"status": "processing_llm", "message": command_text})
+    # For his phone, when the PC is off. The app types into this door too, over the home network.
+    from modules import desk_sync
+    _copy = desk_sync.begin(active_user, command_text,
+                            client=getattr(getattr(request, "client", None), "host", None))
     
     try:
         if not fast_path.farewell(command_text):          # no model, and no fact in it
@@ -3438,6 +3450,7 @@ async def backdoor_command(req: BackdoorRequest):
                 fast_path.note_reply(_fp_say)
             await safe_send_all({"status": "complete", "result": _fp_say})
             asyncio.create_task(speaker.speak_text(_fp_say))
+            desk_sync.finish(_copy, _fp_say, [_fp["action"]] if _fp.get("action") else ())
             return {"status": "success"}
 
         # ── Phase 5: "approve task <id>" also works AT THE DESK ──────────────
@@ -3828,6 +3841,7 @@ async def backdoor_command(req: BackdoorRequest):
                         safe_send_all, has_web_search, sass_index=_sass
                     )
                     _remember_screen_answer(batched_data, final_answer, active_user)
+                    desk_sync.finish(_copy, final_answer, actions)
                     # Web-search results are already progressively sent inside the function.
                     # For non-web, a final authoritative send ensures the complete text is
                     # committed even if a per-sentence send was dropped.
@@ -3847,6 +3861,7 @@ async def backdoor_command(req: BackdoorRequest):
             _said = answer_or_admission(clean_response)
             await safe_send_all({"status": "speaking", "message": _said})
             asyncio.create_task(speaker.speak_text(_said))
+            desk_sync.finish(_copy, clean_response)
     except Exception as e:
         print(f"[ERROR] EXECUTION FAULT: {e}", flush=True)
         import traceback
@@ -4854,6 +4869,8 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             break
 
                         await safe_send({"status": "processing_llm", "message": command_text})
+                        from modules import desk_sync         # for his phone, when the PC is off
+                        _copy = desk_sync.begin(active_user, command_text)
 
                         try:
                             # --- NEW: FIRE AUTONOMOUS BACKGROUND MEMORY EXTRACTION ---
@@ -5178,6 +5195,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                             safe_send, has_web_search, sass_index=_sass
                                         )
                                         _remember_screen_answer(batched_data, final_answer, active_user)
+                                        desk_sync.finish(_copy, final_answer, actions)
                                         if not has_web_search:
                                             await safe_send({"status": "complete", "result": final_answer})
                                 except json.JSONDecodeError:
@@ -5201,6 +5219,7 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                             # --- Phase 4: Log assistant response to episodic memory (skip JSON actions) ---
                             if not json_match:
                                 episodic_memory.log_turn("assistant", clean_response, active_user)
+                                desk_sync.finish(_copy, clean_response)
                         except Exception as e:
                             await safe_send({"status": "error", "message": f"EXECUTION FAULT: {e}"})
                             print(f"[ERROR] WS EXECUTION FAULT: {e}", flush=True)

@@ -94,6 +94,22 @@ PC is off. There is only one memory, and no bot-token contention.
    On boot the desk logs `[BRIDGE] ✅ Linked to cloud front door → …`; the cloud logs
    `[CLOUD] ✅ Desk linked — remote commands now route to the desk brain.`
 
+**What the phone knows of the desk while the PC is off.** The desk sends its last ten
+finished turns (owner only, at most 24 hours old) and a list of open tasks and calendar
+reminders over the same link. They are sealed on the desk, stored sealed, and opened in
+memory when the owner asks in a private chat or in the app. "What are my tasks?" and "what
+reminders do I have?" get that list, with the time it was sent.
+
+- `JARVIS_SYNC_DESK_TURNS=false` switches all of it off, on either side. Set on the desk,
+  it also makes the cloud throw away what it holds at the next connect.
+- `SYNC_SEAL_KEY` (Render only, optional, 16 characters or more) is the secret that the key
+  pair is made from. Unset, `BRIDGE_SECRET` is used. With neither, nothing is accepted or
+  stored. A new secret makes the old records unreadable, and they are dropped.
+- `/health` says `"desk_sync": true` when it works. It says nothing about what is held.
+- Mail, screen, camera, file, health and message turns stay at the desk, and so does any
+  turn with a guest, a lock, a password or a code in it. The list is in
+  `modules/desk_sync.py`.
+
 When the bridge is enabled, the desk starts the bridge **instead of** its own Telegram
 poller (`main.py`), so nothing competes for the token. Turn it off (`JARVIS_CLOUD_BRIDGE=0`)
 to revert to the desk polling directly.
