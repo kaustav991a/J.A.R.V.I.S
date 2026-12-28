@@ -47,7 +47,7 @@ except ImportError:                        # before M2B: every test below then f
 
 MAIN = ast.parse((rig.HERE / "main.py").read_text(encoding="utf-8"))
 OWNER, OWNER_ID, GUEST_ID = memory.OWNER_USER, 7001, 7002
-SECRET = "a-bridge-secret-for-this-harness"
+SECRET = "not a real one, only for this harness"
 FLAG = "JARVIS_SYNC_DESK_TURNS"
 ASKED, SAID = "which paint did we pick for the veranda", "The sea green one, Sir, two litres."
 UTC = datetime.timezone.utc
@@ -203,10 +203,13 @@ def t_what_an_action_brought():
               "the turn itself looked")
 
 
+#: Shaped like a key as far as desk_sync goes: one long run of letters, digits and dashes. It has
+#: no vendor's prefix, so a scanner of this repository has nothing to report.
+MADE_UP = "synthetic-example-value-1"
 SECRETS = ["my password is hunter two", "the Wi-Fi password is on the box", "the pass code for the gate", "my pin is 4821",
            "PIN code 4821", "the OTP is 553201", "your verification code came", "here is my API key", "the access token expired",
            "my aadhaar is with the agent", "the card number, please", "call me on 98300 12345", "it is 9830012345",
-           "pay 4111 1111 1111 1111", "4111-1111-1111-1111", "account 000123456789", "gsk_9aF3kQ7LmN2pX8rT5vW1",
+           "pay 4111 1111 1111 1111", "4111-1111-1111-1111", "account 000123456789", MADE_UP,
            "the backup codes are in the drawer", "my credentials"]
 PLAIN = ["pin the window to the top", "the meeting is at 10:30 on 28 December 2026", "it is 1,428,000,000 people",
          "a key change in the song", "that is a nice token of thanks", "Pass me the salt", "the code compiles now",
@@ -215,6 +218,8 @@ PLAIN = ["pin the window to the top", "the meeting is at 10:30 on 28 December 20
 
 def t_a_secret_stays():
     with Desk() as d:
+        check(ds._TOKEN.search(MADE_UP) and not ds._SECRET_WORDS.search(MADE_UP) and not ds._NUMBER.search(MADE_UP),
+              "the made-up key is caught by its shape alone")
         for text in SECRETS:
             check(d.turn(asked=text) is None, f"he says {text!r}")
             check(d.turn(said=text) is None, f"the answer is {text!r}")

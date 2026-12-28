@@ -106,6 +106,10 @@ reminders do I have?" get that list, with the time it was sent.
   pair is made from. Unset, `BRIDGE_SECRET` is used. With neither, nothing is accepted or
   stored. A new secret makes the old records unreadable, and they are dropped.
 - `/health` says `"desk_sync": true` when it works. It says nothing about what is held.
+- A phone question that the linked desk answers is kept in `chat_turns` with the same seal,
+  question and answer both, whatever it was about. If it cannot be sealed, or the switch is
+  off on Render, it is not stored: he can go on talking about it until the gateway restarts.
+  Rows written before this (August to December 2026) are plain text and stay so.
 - Mail, screen, camera, file, health and message turns stay at the desk, and so does any
   turn with a guest, a lock, a password or a code in it. The list is in
   `modules/desk_sync.py`.

@@ -1304,7 +1304,7 @@ async def _resolve_markers(reply: str, transcript: list, honorific: str, *,
     # Stored before the marker is stripped, and stored even if the write fails, so a
     # fact he stated is at least true for this process.
     for fact in _REMEMBER_MARKER.findall(reply or ""):
-        if desk and desk_sync.borrowed(fact, desk, own):
+        if desk and (desk_sync is None or desk_sync.borrowed(fact, desk, own)):
             print("[CLOUD] a fact from the desk's sealed turns was not stored as text.", flush=True)
             continue
         await remember_fact(fact)
@@ -1317,9 +1317,9 @@ async def _resolve_markers(reply: str, transcript: list, honorific: str, *,
 
 
 def _desk_words(history: list[dict], desk: str = "") -> str:
-    """Everything in this prompt that came out of the desk's sealed turns: the block itself,
-    and earlier replies that were written with it. While there is any, the next reply may
-    quote it, so that one is sealed as well."""
+    """Everything in this prompt that is sealed in the database: the block of desk turns, the
+    phone's turns that the desk answered, and earlier replies that were written with either.
+    While there is any, the next reply may quote it, so that one is sealed as well."""
     return "\n".join([desk] * bool(desk)
                      + [m["content"] for m in history if isinstance(m.get("content"), _Private)])
 
@@ -1492,14 +1492,16 @@ _HISTORY: dict[int, list[dict]] = {}
 
 
 class _Private(str):
-    """A reply that may quote the desk's sealed turns. Text like any other to a model; the
-    type is how the next turn knows that it has to be sealed too."""
+    """Something the desk said, or a reply that may quote it. Text like any other to a model;
+    the type is how the next turn knows that it has to be sealed too."""
 
 
 def _own_words(history: list[dict], text: str) -> str:
-    """What he wrote himself, which the database holds as text already."""
+    """What he wrote to this brain himself, which the database holds as text already. A
+    question that the desk answered is his too, but that one is sealed."""
     return "\n".join([m["content"] for m in history
-                      if m.get("role") == "user" and isinstance(m.get("content"), str)] + [text])
+                      if m.get("role") == "user" and isinstance(m.get("content"), str)
+                      and not isinstance(m["content"], _Private)] + [text])
 
 
 # which chats have been read back from the database, so it happens once per process
@@ -1873,9 +1875,9 @@ async def _history_for(chat_id: int) -> list[dict]:
         print(f"[CLOUD] memory recall failed ({e}); starting this chat empty.", flush=True)
         return hist
     for row in rows:
-        if desk_sync is not None and desk_sync.is_sealed(row["content"]):
+        if str(row["content"]).startswith("sealed1:"):      # see desk_sync.seal_text
             _desk_copy()                    # makes the key, if this is the first use of it
-            opened = desk_sync.open_text(row["content"])
+            opened = desk_sync.open_text(row["content"]) if desk_sync is not None else None
             row["content"] = _Private(opened) if opened else ""
     rows = [r for r in rows if r["content"]]
     if rows:
@@ -1892,8 +1894,8 @@ async def _history_add(chat_id: int, role: str, content: str, *, private: bool =
     last week costs nothing to store and is the only way a longer window, or the
     desk mining this later, ever becomes possible.
 
-    `private` is for a reply that may quote the desk. The database gets it sealed, or not
-    at all.
+    `private` is for what the desk said, and for a reply that may quote it. The database gets
+    it sealed, or not at all.
     """
     hist = _HISTORY.setdefault(chat_id, [])
     hist.append({"role": role, "content": _Private(content) if private else content})
@@ -1902,8 +1904,8 @@ async def _history_add(chat_id: int, role: str, content: str, *, private: bool =
     if private:
         content = _desk_copy() and desk_sync.seal_text(content)
         if not content:
-            print("[CLOUD] a reply that may quote the desk could not be sealed; "
-                  "it is in this process only.", flush=True)
+            print("[CLOUD] a message from the desk, or one that may quote it, could not be "
+                  "sealed; it is in this process only.", flush=True)
             return
     if await _memory_ready():
         try:
@@ -1934,12 +1936,16 @@ async def _remember_desk_turn(chat_id: int, asked: str, answered: str) -> None:
 
     The desk's own copy stays. These are two stores answering two questions, and
     the gateway's is the only one all three surfaces read.
+
+    Both halves are sealed. The desk answers from his mail, his screen, his camera and
+    his files, and nothing in the frame says which, so there is no sorting here that
+    could be wrong. The question goes the same way: it names what it asks about.
     """
     mem = _memory_key(chat_id)
     if (asked or "").strip():
-        await _history_add(mem, "user", asked.strip())
+        await _history_add(mem, "user", asked.strip(), private=True)
     if (answered or "").strip():
-        await _history_add(mem, "assistant", answered.strip())
+        await _history_add(mem, "assistant", answered.strip(), private=True)
 
 
 async def _remember_said(text: str) -> None:
