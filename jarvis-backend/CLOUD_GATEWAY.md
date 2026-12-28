@@ -109,7 +109,14 @@ reminders do I have?" get that list, with the time it was sent.
 - A phone question that the linked desk answers is kept in `chat_turns` with the same seal,
   question and answer both, whatever it was about. If it cannot be sealed, or the switch is
   off on Render, it is not stored: he can go on talking about it until the gateway restarts.
-  Rows written before this (August to December 2026) are plain text and stay so.
+- `chat_turns` rows from before that (August to December 2026) are plain text. What is typed
+  to the cloud brain itself still is. `tools/seal_legacy_chat_turns.py` seals every plain
+  row of the table in place. Nothing runs it by itself, and without `--apply` it only counts.
+  **Set a dedicated `SYNC_SEAL_KEY` on Render before running it with `--apply`**, and keep a
+  copy of that key: sealed rows open with nothing else, so a later change of the key loses
+  them. It needs `DATABASE_URL`, the same `SYNC_SEAL_KEY` as Render and `psycopg` (in
+  `requirements-cloud.txt`, not in the desk's), and it stops if its key does not open the
+  newest row that the gateway sealed.
 - Mail, screen, camera, file, health and message turns stay at the desk, and so does any
   turn with a guest, a lock, a password or a code in it. The list is in
   `modules/desk_sync.py`.

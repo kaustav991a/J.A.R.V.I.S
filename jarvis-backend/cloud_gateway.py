@@ -49,6 +49,8 @@ OPTIONAL ENV
     WEBHOOK_SECRET         path secret for the webhook   (default derived)
     WEBHOOK_SECRET_TOKEN   header secret Telegram echoes  (default derived)
     PORT                   bind port                     (default 8080; Render sets it)
+    CLOUD_BRAIN_TIMEOUT_SECS  seconds one request to Groq or Gemini may stay silent
+                           (default 30, at least 5)
     CLOUD_WEB_LOOKUP       1 to enable best-effort web lookups (default 1)
     TAVILY_API_KEY         optional; if set, lookups use Tavily (far better for live
                            scores/news) and fall back to DuckDuckGo. Same key the desk uses.
@@ -494,6 +496,11 @@ def _int_env(name: str, default: int, floor: int = 1) -> int:
 # not what is stored — raising it costs money per turn, which is why it is not 100.
 _MAX_TURNS = _int_env("CLOUD_MAX_TURNS", 12, floor=2)
 
+# How long one request to a brain may stay silent. No limit was set here before, which left
+# Groq at its SDK's 60 s and Gemini at whatever its SDK does. Per try: Groq's SDK makes two
+# more by itself.
+_BRAIN_TIMEOUT_S = _int_env("CLOUD_BRAIN_TIMEOUT_SECS", 30, floor=5)
+
 # Privileged intent the cloud brain cannot fulfil (PC is off / unreachable).
 _PC_DEFERRAL = (
     "That one needs the desk system, Sir — I can't reach the machine from here. "
@@ -637,6 +644,7 @@ def _looks_recoverable(exc: BaseException) -> bool:
 
 def _run_rotated(call_fn):
     """Run call_fn(groq_client), rotating through the key pool on 401/429."""
+    import httpx
     from groq import Groq
 
     global _active_idx
@@ -650,7 +658,8 @@ def _run_rotated(call_fn):
     for attempt in range(n):
         idx = (start + attempt) % n
         try:
-            out = call_fn(Groq(api_key=_KEYS[idx]))
+            out = call_fn(Groq(api_key=_KEYS[idx],
+                               timeout=httpx.Timeout(_BRAIN_TIMEOUT_S, connect=5.0)))
             with _key_lock:
                 _active_idx = idx
             return out
@@ -794,7 +803,8 @@ def _run_gemini(call_fn):
     for attempt in range(n):
         idx = (start + attempt) % n
         try:
-            out = call_fn(genai.Client(api_key=_GEMINI_KEYS[idx]))
+            out = call_fn(genai.Client(api_key=_GEMINI_KEYS[idx],
+                                       http_options={"timeout": _BRAIN_TIMEOUT_S * 1000}))  # in ms
             with _gemini_lock:
                 _gemini_idx = idx
             return out
@@ -2270,6 +2280,79 @@ _req_seq = itertools.count(1)
 # locally when a connected-but-wedged desk produces nothing within the window.
 _pending_reqs: dict[int, dict] = {}
 _DESK_REPLY_TIMEOUT = float(os.getenv("DESK_REPLY_TIMEOUT_SECS", "45"))
+
+# Requests that the cloud answered because the desk stayed silent, oldest first. A desk that
+# wakes up later still names the req_id, and by then he has his answer.
+_answered_here: dict[int, None] = {}
+_ANSWERED_KEPT = 500
+
+
+# ── Turns that run after their caller has returned ───────────────────────────
+_turns: set = set()
+_TURN_GRACE_S = 10.0
+
+
+def _in_background(work, what: str) -> "asyncio.Task":
+    """Run `work` as a task that is held, logged when it fails, and ended at shutdown.
+
+    Held, because asyncio keeps only a weak reference to a task: one that nobody holds can
+    be collected in the middle and stops without a word. The log names the kind of error
+    and the line. The message of an exception can quote a conversation, so it stays out.
+    """
+    async def _run():
+        try:
+            await work
+        except asyncio.CancelledError:
+            print(f"[CLOUD] {what} was cut off by the shutdown.", flush=True)
+            raise
+        except Exception as e:  # noqa: BLE001
+            at = traceback.extract_tb(e.__traceback__)[-1]
+            print(f"[CLOUD] ❌ {what} failed: {type(e).__name__} at "
+                  f"{os.path.basename(at.filename)}:{at.lineno}", flush=True)
+
+    task = asyncio.create_task(_run())
+    _turns.add(task)
+    task.add_done_callback(_turns.discard)
+    return task
+
+
+async def _finish_turns() -> None:
+    """Give the running turns a moment, then end them. Telegram has its 200 for them and
+    will not send them again."""
+    if not _turns:
+        return
+    _, late = await asyncio.wait(list(_turns), timeout=_TURN_GRACE_S)
+    for task in late:
+        task.cancel()
+    await asyncio.gather(*late, return_exceptions=True)
+
+
+# ── One turn for one Telegram update ─────────────────────────────────────────
+#
+# Telegram sends an update again when the 200 is late or does not come. The 200 used to wait
+# for the whole turn, and nothing looked at the update_id. That is the likely reason why one
+# question was answered twice on 2026-12-28, five minutes apart, in different words.
+#
+# In memory only. A restart forgets the ids, and `set_webhook` in `_startup` empties
+# Telegram's queue at the same moment.
+_updates_seen: dict[int, float] = {}
+_UPDATES_KEPT = 1000
+_UPDATE_TTL_S = 1800.0
+
+
+def _first_sight(update_id: int) -> bool:
+    """True once per update_id. Awaits nothing, so of two identical posts at once one wins."""
+    now = time.monotonic()
+    for seen, at in list(_updates_seen.items()):        # oldest first
+        if now - at < _UPDATE_TTL_S:
+            break
+        del _updates_seen[seen]
+    if update_id in _updates_seen:
+        return False
+    _updates_seen[update_id] = now
+    if len(_updates_seen) > _UPDATES_KEPT:
+        del _updates_seen[next(iter(_updates_seen))]
+    return True
 
 
 # Phone sessions waiting on a desk reply, keyed by the same req_id the desk
@@ -3938,9 +4021,16 @@ async def telegram_webhook(request: Request):
             print(f"[CLOUD] ⛔ webhook secret-token mismatch from {uid}", flush=True)
             return Response(status_code=403)
     bot, dp = _ensure_bot()
-    data = await request.json()
-    update = Update.model_validate(data, context={"bot": bot})
-    await dp.feed_update(bot, update)
+    try:
+        update = Update.model_validate(await request.json(), context={"bot": bot})
+    except ValueError as e:         # not JSON, or not an update
+        print(f"[CLOUD] a webhook post that is no update was refused ({type(e).__name__}).", flush=True)
+        return Response(status_code=400)
+    # The 200 goes out first and the turn runs after it: see _first_sight.
+    if _first_sight(update.update_id):
+        _in_background(dp.feed_update(bot, update), f"update {update.update_id}")
+    else:
+        print(f"[CLOUD] update {update.update_id} came again; it runs once.", flush=True)
     return {"ok": True}
 
 
@@ -3988,8 +4078,15 @@ async def _forward_to_desk(message, ident: dict, text: str) -> bool:
     async def _watchdog():
         try:
             while True:
+                if entry["evt"].is_set():
+                    return  # the desk answered in the moment the window closed
                 remaining = _DESK_REPLY_TIMEOUT - (time.monotonic() - entry["last"])
                 if remaining <= 0:
+                    # Before the first await below: a desk that wakes up while the cloud is
+                    # thinking is late too.
+                    _answered_here[req_id] = None
+                    if len(_answered_here) > _ANSWERED_KEPT:
+                        del _answered_here[next(iter(_answered_here))]
                     print(f"[CLOUD] ⚠ Desk silent on req {req_id} for "
                           f"{_DESK_REPLY_TIMEOUT:.0f}s — answering from the cloud brain.", flush=True)
                     try:
@@ -4004,12 +4101,16 @@ async def _forward_to_desk(message, ident: dict, text: str) -> bool:
                     # listening.
                     _queue_offline_fact(ident, text, reply)
                     bot, _ = _ensure_bot()
+                    told = False
                     for i in range(0, len(reply), 4000):
                         try:
                             await bot.send_message(message.chat.id, reply[i:i + 4000])
+                            told = True
                         except Exception as e:  # noqa: BLE001
                             print(f"[CLOUD] fallback send failed: {e}", flush=True)
                             break
+                    if not told:        # he has nothing yet, so a late desk is welcome
+                        _answered_here.pop(req_id, None)
                     return
                 try:
                     await asyncio.wait_for(entry["evt"].wait(), remaining)
@@ -4019,7 +4120,7 @@ async def _forward_to_desk(message, ident: dict, text: str) -> bool:
         finally:
             _pending_reqs.pop(req_id, None)
 
-    asyncio.create_task(_watchdog())
+    _in_background(_watchdog(), f"desk request {req_id}")
     return True
 
 
@@ -4108,6 +4209,13 @@ async def desk_link(websocket: WebSocket):
             # Belt and braces: a frame that lost its req_id must still never be
             # relayed to a chat id that was never a Telegram chat.
             if chat_id == APP_CHAT_ID:
+                continue
+            # The watchdog has answered this one from the cloud. A second answer, minutes
+            # later and in other words, is neither sent nor filed.
+            if rid in _answered_here:
+                if ftype == "reply":
+                    print(f"[CLOUD] late desk answer to request {rid} dropped "
+                          f"({len(frame.get('text') or '')} characters).", flush=True)
                 continue
             # Read BEFORE the first await below: setting `evt` releases the
             # watchdog, which pops this entry, and a streamed answer arrives as
@@ -5095,6 +5203,7 @@ async def _startup():
 @app.on_event("shutdown")
 async def _shutdown():
     global _poll_task
+    await _finish_turns()               # first: they still need the bot's session
     if _dp is not None and MODE == "polling":
         try:
             await _dp.stop_polling()
