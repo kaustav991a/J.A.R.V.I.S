@@ -4045,14 +4045,6 @@ async def health():
             "apps_linked": len(_app_clients),
             # how many phones can be reached while holding no socket
             "push_targets": len(_push_targets),
-            # Named rather than counted alone: "the phone thinks it told me" and
-            # "I have a schedule" have to be distinguishable from outside, or a
-            # briefing that never fires has no diagnosis but guesswork.
-            "commute": {
-                "tz": _commute.get("tz"),
-                "departures": len(_commute.get("departures") or []),
-                "days_on": sum(1 for d in (_commute.get("days") or []) if d),
-            },
             # Counts only — how deep the sealed backlog is and whether anything
             # was lost. No fact, sealed or otherwise, is exposed here.
             "fact_outbox": fact_outbox.stats() if fact_outbox is not None else None,

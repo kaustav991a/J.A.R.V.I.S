@@ -1179,6 +1179,8 @@ class ActionEngine:
         "save dialog not found", "save_dialog_not_found", "tavily_unconfigured",
         "no relevant data", "unable to reach", "failed to", "write refused",
         "read refused", "but couldn't open", "i couldn't", "i could not",
+        # the GUI agent's own endings (modules/human_gui_agent.py)
+        "visual processors encountered an error", "hit my iteration limit", "failsafe was triggered",
     )
 
     def _is_failure(self, result, action_type=None) -> bool:
@@ -1988,7 +1990,8 @@ class ActionEngine:
             return f"The self-improvement engine is unavailable, sir: {e}"
         engine = SelfImprovementEngine(self.github_agent, self.workspace_agent)
         report = await engine.run(instruction.strip())
-        return report.get("message", "Self-improvement run finished, sir.")
+        said = report.get("message", "Self-improvement run finished, sir.")
+        return said if report.get("success") else f"Error: {said}"
 
     def _search_documents(self, target) -> str:
         """
@@ -3242,7 +3245,14 @@ class ActionEngine:
         file_key = parts[0] if parts else ""
         if not file_key:
             return "No Figma file key provided for the autopilot, Sir."
-        out_dir = parts[1] if len(parts) > 1 and parts[1] else "autopilot_output"
+        out_dir = "autopilot_output"
+        if len(parts) > 1 and parts[1]:
+            # A model chose this folder, and since M4A nobody is watching: the same confinement
+            # as POST /api/autopilot (finding R6).
+            confined = self.workspace_agent._resolve_within_roots(parts[1])
+            if confined is None:
+                return "Error: that folder is outside the places I may write to, Sir."
+            out_dir = str(confined)
         token = parts[2] if len(parts) > 2 and parts[2] else None
         try:
             from modules import agent_worker
@@ -3251,10 +3261,12 @@ class ActionEngine:
             files = list((final.get("code") or {}).keys())
             if status == "saved":
                 return f"Autopilot complete. Generated {', '.join(files) or 'files'} in {out_dir}."
-            return f"Autopilot finished with status '{status}', Sir."
+            # "Error:" is what the queue and the engine read as a failure. Without it a build
+            # that crashed was reported to him as completed.
+            return f"Error: the autopilot finished with status '{status}', Sir."
         except Exception as e:
             print(f"[ACTION ENGINE] Autopilot run failed: {e}", flush=True)
-            return f"Autopilot failed: {e}"
+            return f"Error: the autopilot failed: {e}"
 
     def _web_search(self, query: str) -> str:
         print(f"[ACTION ENGINE] Initiating research for: {query}")

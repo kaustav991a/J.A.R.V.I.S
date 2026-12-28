@@ -168,6 +168,10 @@ class Settings(BaseSettings):
     jarvis_proactive_hourly_cap: Annotated[int, BeforeValidator(_whole(2, 0, 60))] = 2
     jarvis_proactive_gap_s: Annotated[int, BeforeValidator(_whole(600, 0, 7200))] = 600
     jarvis_late_night_max: Annotated[int, BeforeValidator(_whole(1, 0, 10))] = 1      # a night
+    # M4A, modules/worker_loop.py: how long one step of a queued task may take, in seconds.
+    # The long tools (modules/task_control.py: LONG_TOOLS) have a limit of their own.
+    jarvis_worker_step_timeout_secs: Annotated[int, BeforeValidator(_whole(90, 5, 3600))] = 90
+    jarvis_worker_long_step_timeout_secs: Annotated[int, BeforeValidator(_whole(1800, 60, 14400))] = 1800
     # hands
     jarvis_tv_ip: str = ""                                 # no default: an absent TV is absent
     jarvis_city: str = ""

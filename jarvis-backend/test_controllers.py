@@ -48,6 +48,8 @@ class FakeBus:
         self.events.append(evt)
         return evt
 
+    publish_threadsafe = publish
+
 
 class FakeEngine:
     def __init__(self, out="done, sir.", exc=None, failing=False):

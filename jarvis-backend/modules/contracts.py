@@ -46,7 +46,7 @@ class Ev(str, Enum):
     VISION_AUTH = "vision.auth"; VISION_STRANGER = "vision.stranger"
     SCREEN_CONTEXT = "screen.context"
     # mind / hands
-    TOOL_START = "tool.start"; TOOL_RESULT = "tool.result"
+    TOOL_START = "tool.start"; TOOL_RESULT = "tool.result"; TOOL_PROGRESS = "tool.progress"
     AGENT_STEP = "agent.step"; AGENT_CONFIRM = "agent.confirm"; AGENT_PARKED = "agent.parked"
     MEMORY_WRITE = "memory.write"; STIMULUS = "brain.stimulus"
     # face
@@ -377,6 +377,39 @@ def ambient_state_event(state: AmbientStatePayload) -> JarvisEvent:
 
 
 # ── Tools and actions ───────────────────────────────────────────────────────
+ToolStatus = Literal["running", "done", "failed", "timed_out", "cancelled", "refused"]
+
+
+class ToolProgressPayload(BaseModel):
+    """tool.start and tool.progress of a queued step or a long tool. Every HUD client gets
+    these, so they say which KIND of work is going on and nothing about its content: there
+    is no field for an argument, a result, a file name or an error text, and an unknown
+    field is refused. Built by modules/tool_events.py, which also keeps them apart in time."""
+    model_config = ConfigDict(extra="forbid")
+
+    trace_id: str                                  # one card on the HUD: start, progress, result
+    task_id: str = ""                              # "" = not from the queue
+    tool: str                                      # the name the HUD reads
+    tool_name: str                                 # the same name
+    step_index: int = Field(default=1, ge=1)
+    step_total: int = Field(default=1, ge=1)
+    label: str = Field(default="", max_length=60)
+    stage: str = Field(default="", max_length=60)  # one of tool_events.STAGES
+    percent: Optional[int] = Field(default=None, ge=0, le=100)
+    status: ToolStatus = "running"
+    elapsed_ms: int = Field(default=0, ge=0)
+    summary: str = Field(default="", max_length=80)
+
+
+class ToolResultPayload(ToolProgressPayload):
+    """tool.result: the last one, always sent."""
+    ok: bool
+    verified: bool = False                         # as ActionResult.verified: somebody looked
+    denied: bool = False
+    error: Optional[str] = Field(default=None, max_length=80)
+    duration_ms: int = Field(default=0, ge=0)
+
+
 Tier = Literal["AUTO", "CONFIRM", "BLOCK"]
 
 

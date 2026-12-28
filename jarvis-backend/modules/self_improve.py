@@ -28,6 +28,8 @@ import asyncio
 import subprocess
 from pathlib import Path
 
+from modules.tool_events import report, stop_requested
+
 try:
     from modules.llm_router import universal_llm_call as _default_llm_call
 except Exception:  # pragma: no cover
@@ -77,6 +79,7 @@ class SelfImprovementEngine:
             return self._fail("Working tree isn't clean. Commit or stash your changes first, Sir.")
 
         # 2. Propose the change.
+        report("writing the proposal", 10)
         proposal = self._propose(instruction)
         if not proposal or not proposal.get("file"):
             return self._fail("I couldn't form a concrete change proposal for that, Sir.")
@@ -85,12 +88,15 @@ class SelfImprovementEngine:
             branch = "jarvis/" + branch
 
         # 3. Fresh branch off the base.
+        if stop_requested():                    # it runs in a thread: only it can stop itself
+            return self._fail("Stopped before I changed anything, Sir.")
         ok, out = self.gh._run_git(["checkout", "-b", branch], repo)
         if not ok:
             return self._fail(f"Couldn't create branch '{branch}': {out}")
 
         try:
             # 4. Apply the change via the workspace-confined agent.
+            report("applying the change", 40)
             applied = self._apply(proposal)
             if not applied.startswith("Created") and "Overwritten" not in applied and "patched" not in applied.lower() and "replacement" not in applied.lower():
                 self._abort(repo, branch, base_branch)
@@ -98,6 +104,7 @@ class SelfImprovementEngine:
 
             # 5. Run the test suite. A failure rolls everything back — nothing is pushed.
             if run_tests:
+                report("running the tests", 50)
                 tok, tout = self._run_tests(repo, proposal.get("file"))
                 if not tok:
                     self._abort(repo, branch, base_branch)
@@ -106,7 +113,12 @@ class SelfImprovementEngine:
                         branch=branch, tests_passed=False,
                     )
 
+            if stop_requested():
+                self._abort(repo, branch, base_branch)
+                return self._fail("Stopped and rolled back, Sir. Nothing was pushed.", branch=branch)
+
             # 6. Commit on the branch.
+            report("opening the pull request", 90)
             self.gh._run_git(["add", "."], repo)
             ok, cout = self.gh._run_git(["commit", "-m", self._safe_msg(proposal.get("commit_message", instruction))], repo)
             if not ok and "nothing to commit" not in cout.lower():

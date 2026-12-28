@@ -526,10 +526,11 @@ class ProactiveAgent:
             return None
         if not (p.get("kind") == "task_done" or p.get("status") == "task_done" or p.get("worker")):
             return None
-        title = str(p.get("title") or p.get("tool") or "your task").strip()
-        return StimulusPayload(kind="task_done", say=f"I've completed the task you queued, Sir: {title}.",
-                               cooldown_s=60.0, private=True,
-                               public_say="I've completed a task you queued, Sir.")
+        public = "I've completed a task you queued, Sir."
+        title = str(p.get("title") or ("" if "title" in p else p.get("tool") or "your task")).strip()
+        return StimulusPayload(kind="task_done",
+                               say=f"I've completed the task you queued, Sir: {title}." if title else public,
+                               cooldown_s=60.0, private=True, public_say=public)
 
     async def _welcome_back(self, person: str, *, via: str, away_s: float = 0.0) -> None:
         """Lift the absence lock for a known person and greet them, once.

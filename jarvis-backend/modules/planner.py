@@ -24,7 +24,7 @@ DESIGN PRINCIPLES
 - **Governance is never bypassed.** Every planned action runs through
   `execute_with_retry`, which applies the governance gate. CONFIRM/BLOCK signals are
   honoured: the planner will NOT auto-approve a CONFIRM-tier step.
-- **Shared-engine safety.** Each Act is taken under `COMMAND_LOCK`, so a planner run
+- **Shared-engine safety.** Each Act is taken under `engine_turn` (`COMMAND_LOCK`), so a planner run
   interleaves safely with HUD/voice/Telegram conversations.
 - **Self-correction is intrinsic.** A failed step lands in the scratchpad as a failed
   observation, so the next Think naturally re-plans around it. `replan_after_failure()`
@@ -38,7 +38,7 @@ import json
 import asyncio
 from typing import Awaitable, Callable, Optional
 
-from modules.session_manager import COMMAND_LOCK
+from modules.session_manager import engine_turn
 
 # Lazy/soft import: the planner degrades to a clear error rather than crashing if the
 # router is unavailable.
@@ -277,7 +277,7 @@ async def run_react(
 
         # ── ACT (governance enforced by execute_with_retry; serialised) ──────
         try:
-            async with COMMAND_LOCK:
+            async with engine_turn(atype, wait_s=60.0):
                 meta = await execute_fn(action, True, None)
         except Exception as e:
             observation = f"action raised {type(e).__name__}: {e}"

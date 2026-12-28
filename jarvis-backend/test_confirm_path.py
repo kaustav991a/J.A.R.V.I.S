@@ -200,10 +200,10 @@ def test_the_word_lists_themselves_were_not_rewritten():
 # ── F-43: the third branch ───────────────────────────────────────────────────
 
 def _voice_confirm_block(src: str) -> str:
-    """The voice loop's governance intercept, from its guard to the sleep
-    phrases that follow it."""
+    """The voice loop's governance intercept, from its guard to the section
+    that follows it: his word on a queued task (M4A)."""
     start = src.index("GOVERNANCE CONFIRMATION INTERCEPT (voice / WS path)")
-    end = src.index("sleep_phrases = [", start)
+    end = src.index("# M4A: his word on a queued task", start)
     return src[start:end]
 
 

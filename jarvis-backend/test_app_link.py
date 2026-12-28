@@ -722,8 +722,11 @@ def test_the_commute_schedule_is_gated_by_the_pairing_token():
     good = {"Authorization": f"Bearer {TOKEN}"}
     res = client.post("/app-commute", json=GOOD_COMMUTE, headers=good)
     assert res.status_code == 200 and res.json()["departures"] == 1
-    said = client.get("/health").json()["commute"]
-    assert said["tz"] == "Asia/Kolkata" and said["departures"] == 1 and said["days_on"] == 5
+    # His region and his working days are his: they are stored, and /health does not have them.
+    kept = cg._commute
+    assert kept["tz"] == "Asia/Kolkata" and len(kept["departures"]) == 1 and sum(map(bool, kept["days"])) == 5
+    said = client.get("/health")
+    assert "commute" not in said.json() and "Asia/" not in said.text and "days_on" not in said.text
 
 
 def test_a_schedule_replaces_the_last_one_rather_than_adding_to_it():
@@ -738,7 +741,7 @@ def test_a_schedule_replaces_the_last_one_rather_than_adding_to_it():
     off = dict(GOOD_COMMUTE, departures=[])
     res = client.post("/app-commute", json=off, headers=good)
     assert res.status_code == 200 and res.json()["departures"] == 0
-    assert client.get("/health").json()["commute"]["departures"] == 0
+    assert cg._commute["departures"] == []
 
 
 def test_a_schedule_that_cannot_be_trusted_is_refused_whole():

@@ -457,7 +457,8 @@ def test_health_names_nobody():
             check(known == [], f"GET {path} names nobody of the household ({len(known)} found)")
             check(body["identities"] == 3, f"it says how many people are set up ({body['identities']!r})")
             check(body["status"] == "ok" and {"commit", "mode", "desk_linked", "apps_linked", "push_targets",
-                                              "app_link", "app_auth", "bridge", "commute", "fact_outbox"} <= set(body)
+                                              "app_link", "app_auth", "bridge", "fact_outbox"} <= set(body)
+                  and "commute" not in body
                   and "state_durable" in body["memory"] and "facts_known" in body["memory"]
                   and {"gemini_ready", "gemini_keys", "usage"} <= set(body["brains"]),
                   f"and everything a deploy is checked by is still there ({sorted(body)})")

@@ -1569,6 +1569,8 @@ async def lifespan(app: FastAPI):
         # §1.1b: feed failures back to the brain for a new plan (bounded retries).
         replan_fn=planner.replan_after_failure,
         owner_absent_fn=owner_absent,
+        step_timeout_s=_care_cfg.jarvis_worker_step_timeout_secs,
+        long_step_timeout_s=_care_cfg.jarvis_worker_long_step_timeout_secs,
     )
     daemon_supervisor.adopt("overnight_worker", lambda: overnight_worker.start(),
                             _spawn_lifespan_task(overnight_worker.start(), "overnight_worker"))
@@ -2287,6 +2289,12 @@ async def create_task(req: TaskRequest):
 @app.get("/api/tasks")
 async def list_tasks(status: str | None = None, limit: int = 50):
     """List queued/finished tasks (optionally filtered by status)."""
+    # A title is what he asked for and a result is what came of it: his mail, his plans. Behind
+    # any lock there is no list. Not logged: the HUD asks every four seconds.
+    from modules import absence_lock
+    if absence_lock.desk_locked():
+        return JSONResponse(status_code=423, content={
+            "tasks": [], "count": 0, "locked": True, "reason": "desk_locked"})
     items = await asyncio.to_thread(task_queue.list_tasks, status, limit)
     return {"tasks": items, "count": len(items)}
 
@@ -2300,6 +2308,8 @@ async def cancel_task(task_id: str, request: Request):
         print(f"[API] /api/tasks/cancel refused: {_problem}", flush=True)
         return JSONResponse(status_code=403, content={"cancelled": False,
                                                       "reason": "cross_site"})
+    if _locked := _refused_while_locked("task cancel"):
+        return _locked
     cancelled = await asyncio.to_thread(task_queue.cancel, task_id)
     return {"cancelled": cancelled}
 
@@ -2344,7 +2354,10 @@ async def start_autopilot(req: AutopilotRequest):
         await send_ui_update(payload)
 
     async def _speak(text):
-        await speaker.speak_text(text)
+        # The build ends when it ends: at night, in a call, behind a lock. Through the
+        # Orchestrator, as the news of any queued task, and to his phone if he is out.
+        if overnight_worker is not None:
+            await overnight_worker.tell(text)
 
     agent_worker.launch_autopilot(
         req.file_key, out_dir=_out_dir, token=req.token, broadcast=_bcast, speak=_speak
@@ -2671,12 +2684,14 @@ async def run_remote_command(command_text: str, channel) -> None:
                     return
                 print(f"[REMOTE:{kind}] ✅ {user} approved '{conf_atype}' (id={cid}) — executing.", flush=True)
                 trace_id = engine.new_trace_id()
-                async with COMMAND_LOCK:
-                    exec_meta = await engine.execute_with_retry(
-                        approved_payload, True, trace_id,
-                        governance_bypass=True, permission_tier=tier,
-                    )
+                from modules import task_control
+                exec_meta = await task_control.run(
+                    engine, [approved_payload], trace_id, queue=task_queue, worker=overnight_worker,
+                    wait_s=task_control.WAIT_REMOTE_S, governance_bypass=True, permission_tier=tier)
                 result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
+                if _said := task_control.sentence(result):
+                    await channel.reply(_said)
+                    return
                 result_str = str(result)
                 spoken = _sanitize_for_speech(conf_atype, result_str) or result_str
                 await channel.reply(spoken or f"Done, {honor}.")
@@ -2710,31 +2725,8 @@ async def run_remote_command(command_text: str, channel) -> None:
                 "I'm afraid I cannot perform that action without direct authorization from Sir."
             )
             return
-        _verb, _tprefix = _task_m.group(1), _task_m.group(2)
-        matches = await asyncio.to_thread(task_queue.find_awaiting_confirmation, _tprefix)
-        if not matches:
-            await channel.reply(
-                f"No task awaiting authorisation matches '{_tprefix}', {honor}."
-            )
-            return
-        if len(matches) > 1:
-            ids = ", ".join(m["id"][:8] for m in matches)
-            await channel.reply(
-                f"That matches several waiting tasks ({ids}) — give me more of the id, {honor}."
-            )
-            return
-        _t = matches[0]
-        if _verb in _TASK_APPROVE_VERBS:
-            ok = await asyncio.to_thread(task_queue.approve_task, _t["id"])
-            await channel.reply(
-                f"Authorised, {honor} — resuming '{_t['title']}' in the background. "
-                f"I'll report when it's done."
-                if ok else
-                f"I couldn't resume that task, {honor} — it may have been cancelled already."
-            )
-        else:
-            await asyncio.to_thread(task_queue.cancel, _t["id"])
-            await channel.reply(f"Dropped, {honor} — '{_t['title']}' will not run.")
+        await channel.reply(await agent_yield.apply_approval(
+            _task_m.group(1), _task_m.group(2), queue=task_queue, honor=honor))
         return
 
     # Standby empties his memory, and only a wake at the desk brought the recap back. A
@@ -2769,8 +2761,12 @@ async def run_remote_command(command_text: str, channel) -> None:
                     "I'm afraid I cannot perform that action without direct authorization from Sir."
                 )
                 return
-            async with COMMAND_LOCK:
-                await engine.execute_with_retry(fp_action, True, None, permission_tier=tier)
+            from modules import task_control
+            _ran = await task_control.run(engine, [fp_action], None, queue=task_queue, worker=None,
+                                          wait_s=task_control.WAIT_REMOTE_S, permission_tier=tier)
+            if _said := task_control.sentence(_ran):
+                await channel.reply(_said)
+                return
         await channel.reply(_fp.get("say") or f"Done, {honor}.")
         desk_sync.finish(_copy, _fp.get("say"), [fp_action] if fp_action else ())
         return
@@ -2887,12 +2883,16 @@ async def run_remote_command(command_text: str, channel) -> None:
         for _idx, intent_json in enumerate(actions):   # F-34: index for the drop note
             atype = intent_json.get("action_type", "")
             trace_id = engine.new_trace_id()
-            # Serialise the shared engine across channels.
-            async with COMMAND_LOCK:
-                exec_meta = await engine.execute_with_retry(
-                    intent_json, True, trace_id, permission_tier=tier
-                )
+            # Serialise the shared engine across channels; a long tool goes to the queue.
+            from modules import task_control
+            exec_meta = await task_control.run(
+                engine, actions[_idx:], trace_id, queue=task_queue, worker=overnight_worker,
+                owner=tier == ADMIN_TIER, wait_s=task_control.WAIT_REMOTE_S, permission_tier=tier)
             result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
+            if _said := task_control.sentence(result):
+                await channel.reply(_said)
+                replied = True
+                break
             result_str = str(result)
 
             # ── Phase 4.5: tier-refusal sentinel (defence-in-depth) ───────────
@@ -3159,16 +3159,15 @@ async def backdoor_command(req: BackdoorRequest, request: Request = None):
                     print(f"[GOVERNANCE] ✅ User approved '{atype}' — executing now.", flush=True)
                     await safe_send_all({"status": "processing_llm", "message": f"Executing authorised action: {atype}…"})
                     trace_id = engine.new_trace_id()
-                    exec_meta = await engine.execute_with_retry(
-                        approved_payload,
-                        True,
-                        trace_id,
-                        governance_bypass=True,
-                    )
+                    from modules import task_control
+                    exec_meta = await task_control.run(
+                        engine, [approved_payload], trace_id, queue=task_queue, worker=overnight_worker,
+                        owner=active_user == task_control.OWNER, governance_bypass=True)
                     result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
-                    result_str = str(result)
+                    _said = task_control.sentence(result)
+                    result_str = _said or str(result)
                     await safe_send_all({"status": "complete", "result": result_str})
-                    spoken = _sanitize_for_speech(atype, result_str) or result_str
+                    spoken = _said or _sanitize_for_speech(atype, result_str) or result_str
                     asyncio.create_task(speaker.speak_text(spoken))
                 else:
                     msg = "No pending action to authorise, Sir."
@@ -3491,8 +3490,10 @@ async def backdoor_command(req: BackdoorRequest, request: Request = None):
             _fp = fast_path.settle_ack(_fp, memory.get_working_memory(active_user))
         if _fp is not None:
             if _fp.get("action"):
-                async with COMMAND_LOCK:
-                    await engine.execute_with_retry(_fp["action"], True, None)
+                from modules import task_control
+                _ran = await task_control.run(engine, [_fp["action"]], None, queue=task_queue, worker=None)
+                if _said := task_control.sentence(_ran):
+                    _fp = {**_fp, "say": _said, "action": None}
             _fp_say = _fp.get("say") or "Done, Sir."
             if _fp.get("farewell"):
                 if active_user == "MOUSUMI":
@@ -3644,9 +3645,17 @@ async def backdoor_command(req: BackdoorRequest, request: Request = None):
                         await asyncio.sleep(1.0)
                         
                     trace_id = engine.new_trace_id()
-                    await safe_send_all({"status": "executing", "intent": intent_json, "trace_id": trace_id})
-                    exec_meta = await engine.execute_with_retry(intent_json, True, trace_id)
+                    # The name of it. What it is about goes over the bus to every HUD client.
+                    await safe_send_all({"status": "executing", "intent": {"action_type": atype}, "trace_id": trace_id})
+                    from modules import task_control
+                    exec_meta = await task_control.run(
+                        engine, actions[_idx:], trace_id, queue=task_queue, worker=overnight_worker,
+                        owner=active_user == task_control.OWNER)
                     result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
+                    if _said := task_control.sentence(result):
+                        await safe_send_all({"status": "complete", "result": _said})
+                        asyncio.create_task(speaker.speak_text(_said))
+                        break
 
                     # ── DEEP MEMORY INTERCEPT — must check BEFORE the DATA_ACTIONS batch ──
                     if atype == "memory_recall":
@@ -4697,16 +4706,16 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                         print(f"[GOVERNANCE] ✅ User approved '{atype}' — executing now.", flush=True)
                                         await safe_send({"status": "processing_llm", "message": f"Executing authorised action: {atype}…"})
                                         trace_id = engine.new_trace_id()
-                                        exec_meta = await engine.execute_with_retry(
-                                            approved_payload,
-                                            True,
-                                            trace_id,
-                                            governance_bypass=True,
-                                        )
+                                        from modules import task_control
+                                        exec_meta = await task_control.run(
+                                            engine, [approved_payload], trace_id, queue=task_queue,
+                                            worker=overnight_worker, owner=active_user == task_control.OWNER,
+                                            governance_bypass=True)
                                         result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
-                                        result_str = str(result)
+                                        _said = task_control.sentence(result)
+                                        result_str = _said or str(result)
                                         await safe_send({"status": "complete", "result": result_str})
-                                        spoken = _sanitize_for_speech(atype, result_str) or result_str
+                                        spoken = _said or _sanitize_for_speech(atype, result_str) or result_str
                                         asyncio.create_task(speaker.speak_text(spoken))
                                     else:
                                         msg = "No pending action to authorise, Sir."
@@ -4769,6 +4778,27 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                 await safe_send({"status": "complete", "result": _dropped})
                                 await speaker.speak_text(_dropped)
                                 # deliberately NO `continue`: fall through
+
+                        # M4A: his word on a queued task. The phone and the keyboard give an
+                        # id; aloud it is "approve", "cancel the autopilot task". Before the
+                        # sleep phrases and the brain, behind the lock check above, and never
+                        # in place of an answer to something else he was asked.
+                        from modules import attention, task_control
+                        _task_said = await task_control.VOICE.heard(
+                            command_text, queue=task_queue, owner=active_user == task_control.OWNER,
+                            locked=absence_lock.desk_locked,
+                            guest=lambda: attention.guest_in_view(task_control.OWNER),
+                            answer=_read_confirmation_answer,
+                            open_question=(_DESK_PENDING["cid"] is not None
+                                           or engine._pending_notepad_decision is not None
+                                           or engine._pending_save_decision is not None))
+                        if _task_said == "":                    # locked while he was speaking
+                            await absence_lock.show_refusal(safe_send)
+                            break
+                        if _task_said is not None:
+                            await safe_send({"status": "complete", "result": _task_said})
+                            asyncio.create_task(speaker.speak_text(_task_said))
+                            continue
 
                         sleep_phrases = ["go to sleep", "shut down", "lock the system", "sleep now", "stand down", "power down"]
                         if any(x in command_lower for x in sleep_phrases) or command_lower == "sleep":
@@ -5032,9 +5062,18 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                                             await asyncio.sleep(1.0)
                                             
                                         trace_id = engine.new_trace_id()
-                                        await safe_send({"status": "executing", "intent": intent_json, "trace_id": trace_id})
-                                        exec_meta = await engine.execute_with_retry(intent_json, True, trace_id)
+                                        await safe_send({"status": "executing", "intent": {"action_type": atype}, "trace_id": trace_id})
+                                        from modules import task_control
+                                        exec_meta = await task_control.run(
+                                            engine, actions[_idx:], trace_id, queue=task_queue,
+                                            worker=overnight_worker, owner=active_user == task_control.OWNER)
                                         result = exec_meta.get("result", exec_meta) if isinstance(exec_meta, dict) else exec_meta
+                                        if _said := task_control.sentence(result):
+                                            # Handed to the queue with the rest of the plan, or the
+                                            # desk is busy: this turn is over, and he has his answer.
+                                            await safe_send({"status": "complete", "result": _said})
+                                            asyncio.create_task(speaker.speak_text(_said))
+                                            break
 
                                         # ── DEEP MEMORY INTERCEPT ──────────────────────────────────────────
                                         if atype == "memory_recall":

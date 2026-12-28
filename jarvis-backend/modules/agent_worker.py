@@ -30,6 +30,8 @@ import asyncio
 import traceback
 from typing import TypedDict
 
+from modules import tool_events
+
 MAX_RETRIES = 3
 _ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")  # current, capable default
 
@@ -165,6 +167,7 @@ def _validate_code(code: dict) -> str:
 async def _node_parse_figma(state: AutopilotState) -> dict:
     from modules import figma_parser
     print("[AUTOPILOT] node: parse_figma", flush=True)
+    tool_events.report("reading the design", 5)
     tokens = await figma_parser.extract_from_figma(state["file_key"], state.get("token"))
     return {"figma_tokens": tokens, "status": "parsed"}
 
@@ -172,6 +175,7 @@ async def _node_parse_figma(state: AutopilotState) -> dict:
 async def _node_retrieve_standards(state: AutopilotState) -> dict:
     from modules import rag_cortex
     print("[AUTOPILOT] node: retrieve_standards", flush=True)
+    tool_events.report("reading the standards", 20)
     hits = await rag_cortex.aquery_standards(
         "BEM SCSS naming, auto-layout to flexbox, spacing tokens, typography scale", n_results=6
     )
@@ -180,6 +184,7 @@ async def _node_retrieve_standards(state: AutopilotState) -> dict:
 
 async def _node_generate_code(state: AutopilotState) -> dict:
     print(f"[AUTOPILOT] node: generate_code (attempt {state.get('retries', 0) + 1})", flush=True)
+    tool_events.report("writing the code", 30 + 15 * state.get("retries", 0))
     prompt = _build_prompt(state)
     raw = await asyncio.to_thread(_generate_with_llm, prompt)
     code = _parse_code_response(raw)
@@ -188,6 +193,7 @@ async def _node_generate_code(state: AutopilotState) -> dict:
 
 async def _node_validate_syntax(state: AutopilotState) -> dict:
     print("[AUTOPILOT] node: validate_syntax", flush=True)
+    tool_events.report("checking the code", 40 + 15 * state.get("retries", 0))
     errors = await asyncio.to_thread(_validate_code, state.get("code", {}))
     return {
         "errors": errors,
@@ -197,6 +203,7 @@ async def _node_validate_syntax(state: AutopilotState) -> dict:
 
 
 async def _node_save_files(state: AutopilotState) -> dict:
+    tool_events.report("saving the files", 95)
     out_dir = os.path.abspath(state.get("out_dir") or "autopilot_output")
     os.makedirs(out_dir, exist_ok=True)
     written = []
@@ -254,7 +261,21 @@ async def run_autopilot_task(
     """
     Run the full Figma→code pipeline once. Returns the final state.
     Fully sandboxed: any failure is trapped and reported, never propagated to the loop.
+
+    In the queue it reports to the card of its step (modules/tool_events.py). Started from the
+    HUD it has no step, and gets a card of its own.
     """
+    if tool_events.current() is None:
+        feed = tool_events.ToolFeed("run_autopilot").start()
+        status = "cancelled"
+        try:
+            with tool_events.carrying(feed):
+                final = await run_autopilot_task(file_key, out_dir, token, broadcast, speak)
+            status = "done" if final.get("status") == "saved" else "failed"
+            return final
+        finally:
+            feed.result(status)
+
     async def _notify(payload):
         if broadcast:
             try:
@@ -262,7 +283,7 @@ async def run_autopilot_task(
             except Exception:
                 pass
 
-    await _notify({"status": "autopilot_started", "file_key": file_key})
+    await _notify({"status": "autopilot_started"})
     try:
         graph = _build_graph()
         initial: AutopilotState = {
@@ -273,8 +294,6 @@ async def run_autopilot_task(
         ok = final.get("status") == "saved"
         await _notify({
             "status": "autopilot_done" if ok else "autopilot_failed",
-            "file_key": file_key,
-            "files": list((final.get("code") or {}).keys()),
             "retries": final.get("retries", 0),
         })
         if speak:
@@ -290,7 +309,7 @@ async def run_autopilot_task(
     except Exception as e:
         tb = traceback.format_exc()
         print(f"[AUTOPILOT] pipeline crashed: {e}\n{tb}", flush=True)
-        await _notify({"status": "autopilot_failed", "file_key": file_key, "error": str(e)})
+        await _notify({"status": "autopilot_failed"})
         return {"status": "crashed", "error": str(e)}
 
 

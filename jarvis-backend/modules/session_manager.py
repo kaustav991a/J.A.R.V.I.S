@@ -25,20 +25,60 @@ a process-wide singleton with GUI focus state and pending-decision slots that ar
 not safe to mutate from two coroutines at once, so any path that drives the engine
 acquires this lock first. Per-session scoping handles *routing*; this lock handles
 *shared hardware/engine state*.
+
+M4A: take it with `engine_turn(action_type)`. The voice loop and the queue's worker did not
+take it at all, so a queued step could type into a window that a spoken command had just
+moved. They do now, and that needs two things the bare lock does not have: an action that only
+reads (a search, his mail) does not wait and makes nobody wait, and whoever talks to him waits
+a few seconds at most and then says so, instead of leaving him in silence behind a queued job.
+Nothing takes the lock twice: a step holds it around one engine call and starts no other.
 """
 
 from __future__ import annotations
 
 import abc
 import asyncio
+import contextlib
 import datetime
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 
 # Serialises access to the shared ActionEngine (GUI focus, pending decisions,
 # trace ring). Held only for the duration of a single engine action so the two
 # channels interleave fairly rather than racing engine state.
 COMMAND_LOCK = asyncio.Lock()
+
+#: Touches no window, no pending question and no shared browser page. An action that is not
+#: listed takes the lock. The two long ones build files and a git branch, for many minutes.
+LOCK_FREE = frozenset({
+    "web_search", "tavily_search", "web_search_image", "search_documents", "memory_recall",
+    "check_email", "read_email", "search_email", "gmail_read_unread", "gmail_read",
+    "check_calendar", "check_vitals", "system_status", "get_telemetry", "morning_briefing",
+    "find_file", "list_directory", "list_processes", "workspace_read", "read_screen", "look",
+    "github_status", "github_log", "github_diff", "summarize_partner_chat",
+    "partner_contact_status", "hud_retrieve_sensors",
+    "run_autopilot", "self_improve",
+})
+
+
+class EngineBusy(RuntimeError):
+    """Somebody else is driving the desk, and the wait is over. Nothing was started."""
+
+
+@contextlib.asynccontextmanager
+async def engine_turn(action_type: Any, wait_s: Optional[float] = None) -> AsyncIterator[None]:
+    """The engine, for one action. `wait_s` None = as long as it takes."""
+    if str(action_type or "").strip().lower() in LOCK_FREE:
+        yield
+        return
+    try:
+        await asyncio.wait_for(COMMAND_LOCK.acquire(), wait_s)
+    except asyncio.TimeoutError:
+        raise EngineBusy("the desk is busy with another action") from None
+    try:
+        yield
+    finally:
+        COMMAND_LOCK.release()
 
 
 class OutputChannel(abc.ABC):

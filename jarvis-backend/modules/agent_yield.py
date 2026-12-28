@@ -153,13 +153,18 @@ async def apply_approval(verb: str, prefix: str, *, queue: Any | None = None,
                          honor: str = "Sir") -> str:
     """Resolve "approve/deny task <id>" and return the sentence to say back.
 
-    The remote (Telegram) path in main.py has had this since Phase 4 item 5; this
-    is the same behaviour available to any caller, so the phrase now also works at
-    the desk — where the owner ends up after his phone told him to say it.
+    The remote (Telegram) path in main.py had this first, since Phase 4 item 5, and calls
+    it too now: the phrase works on his phone and at the desk, where the owner ends up after
+    his phone told him to say it. "Cancel" also reaches a task that is running or queued.
     """
     if queue is None:
         from modules import task_queue as queue
     matches = await asyncio.to_thread(queue.find_awaiting_confirmation, prefix)
+    if not matches and verb not in APPROVE_VERBS:
+        under_way = await asyncio.to_thread(queue.find_open, prefix)
+        if len(under_way) == 1 and await asyncio.to_thread(queue.cancel, under_way[0]["id"]):
+            return f"Stopped, {honor} — '{under_way[0]['title']}' is cancelled."
+        matches = under_way if len(under_way) > 1 else []
     if not matches:
         return f"No task awaiting authorisation matches '{prefix}', {honor}."
     if len(matches) > 1:

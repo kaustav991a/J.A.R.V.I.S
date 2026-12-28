@@ -24,6 +24,7 @@ from modules.groq_key_manager import (
     run_with_key_rotation,
 )
 from modules import gesture_arbiter  # G4: suspend hand gestures while we drive the cursor
+from modules.tool_events import report, stop_requested
 
 pyautogui.FAILSAFE = True
 
@@ -1261,6 +1262,9 @@ Estimate X/Y coordinates from the red coordinate grid overlaid on the screenshot
         action_history = []
 
         while iteration < max_iterations:
+            if stop_requested():               # a thread cannot be cancelled, only asked
+                return "Stopped, Sir. The desktop is as I left it."
+            report("looking at the screen", 100 * iteration // max_iterations)
             print(f"[HUMAN GUI AGENT] --- Iteration {iteration + 1} / {max_iterations} ---")
             
             # --- Vision Agent Fail-Safe (The Handoff) ---
@@ -1311,7 +1315,9 @@ Estimate X/Y coordinates from the red coordinate grid overlaid on the screenshot
             action = response.get("action")
             action_history.append(response)
             
-            # d. Execute physical action
+            # d. Execute physical action. He may have cancelled while the model was looking.
+            if stop_requested():
+                return "Stopped, Sir. The desktop is as I left it."
             try:
                 if action == "move_mouse":
                     # Scale LLM coordinates back up to physical screen resolution

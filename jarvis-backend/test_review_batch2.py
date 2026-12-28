@@ -399,6 +399,17 @@ class _FakeQueue:
         self.remaining = actions
         self.calls.append(("set_remaining_actions", tid))
 
+    REPEAT_SAFE = frozenset({"web_search"})
+    NEEDS_RECONFIRM = "needs_reconfirm"
+
+    def begin_step(self, tid, index, spend_approval=False):
+        self.calls.append(("begin_step", index, spend_approval))
+        return True
+
+    def finish_step(self, tid, index, log):
+        self.calls.append(("finish_step", index))
+        return True
+
     def clear_approval(self, tid):
         self.calls.append(("clear_approval", tid))
 

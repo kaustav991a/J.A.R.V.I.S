@@ -413,7 +413,8 @@ async def t_task_done_source():
             try:
                 await w._run_task({"id": "tid1", "title": "do a thing",
                                    "actions": [{"action_type": "x", "target": ""}]})
-                n_done = len(fb.events)
+                about = lambda: [e for e in fb.events if e.payload.get("kind") == "task_done"]  # noqa: E731
+                n_done = len(about())
                 await w._run_task({"id": "tid2", "title": "blocked thing",
                                    "actions": [{"action_type": "nope", "target": ""}]})
             finally:
@@ -422,8 +423,8 @@ async def t_task_done_source():
             if use_bus:
                 check("bus: exactly one event for the completed task", n_done == 1, str(n_done))
                 check("bus: the blocked/failed task adds one ok=False event",
-                      len(fb.events) == 2 and fb.events[1].payload["ok"] is False
-                      and fb.events[1].payload["task_id"] == "tid2")
+                      len(about()) == 2 and about()[1].payload["ok"] is False
+                      and about()[1].payload["task_id"] == "tid2")
                 check("bus: completion is not spoken a second time at the desk",
                       not any("completed the task" in s for s in said), str(said))
             else:

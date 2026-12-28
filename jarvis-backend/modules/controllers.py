@@ -15,6 +15,9 @@ all mean ``verified=False``. A handler's say-so is never evidence.
 Observers are injectable: ``observer(arguments, output_text) -> (bool, evidence)``
 or None for "cannot observe". They are blocking by nature and always run under
 ``asyncio.to_thread``.
+
+What goes on the bus is what `modules/tool_events.py` allows: the arguments, the output,
+the evidence (it has paths in it) and the text of an error stay in the ActionResult.
 """
 from __future__ import annotations
 
@@ -23,9 +26,9 @@ import os
 import time
 from typing import Any, Callable, Optional
 
-from modules.contracts import (ActionController, ActionResult, Ev, Priority, Source,
-                               ToolDefinition, make_event)
+from modules.contracts import ActionController, ActionResult, ToolDefinition
 from modules.jlog import get_logger
+from modules.tool_events import ToolFeed
 
 _log = get_logger("CONTROLLERS")
 
@@ -80,9 +83,7 @@ class EngineController(ActionController):
             if d.name == tool:
                 action_type = d.action_type
                 break
-        self._emit(Ev.TOOL_START, trace_id, {
-            "tool": tool, "action_type": action_type, "arguments": arguments,
-            "user": user, "trace_id": trace_id})
+        feed = ToolFeed(action_type, trace_id=trace_id, bus=self._bus).start()
 
         started = time.monotonic()
         try:
@@ -93,12 +94,8 @@ class EngineController(ActionController):
                 ok=False, tool=tool, action_type=action_type,
                 output=f"{tool} failed: {exc}", error=f"{type(exc).__name__}: {exc}",
                 duration_ms=(time.monotonic() - started) * 1000.0, trace_id=trace_id)
-        self._emit(Ev.TOOL_RESULT, trace_id, {
-            "tool": tool, "action_type": action_type, "ok": result.ok,
-            "verified": result.verified, "evidence": list(result.evidence),
-            "sentinel": result.sentinel, "denied": result.denied,
-            "error": result.error, "duration_ms": result.duration_ms,
-            "trace_id": trace_id})
+        feed.result("refused" if result.denied else "done" if result.ok else "failed",
+                    verified=result.verified)
         return result
 
     # ── internals ───────────────────────────────────────────────────────────
@@ -148,17 +145,6 @@ class EngineController(ActionController):
             return result.model_copy(update={"evidence": _evidence_list(evidence)})
         return result.model_copy(update={"verified": True,
                                          "evidence": _evidence_list(evidence)})
-
-    def _emit(self, ev: Ev, trace_id: str, payload: dict) -> None:
-        try:
-            bus = self._bus
-            if bus is None:
-                from modules.event_bus import get_bus
-                bus = get_bus()
-            bus.publish(make_event(ev, Source.TOOL, payload, priority=Priority.TASK,
-                                   corr=trace_id))
-        except Exception as exc:                       # no bus (headless) is not a tool failure
-            _log.info("event not published", event=ev.value, error=repr(exc))
 
     # ── default observers (blocking; always run via to_thread) ──────────────
     @staticmethod
