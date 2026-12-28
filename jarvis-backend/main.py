@@ -1415,6 +1415,9 @@ async def lifespan(app: FastAPI):
     _care_cfg = get_settings()
     _budget = InterruptionBudget.from_settings(
         _care_cfg, state_path=os.path.join(_care_cfg.jarvis_log_dir, "interruptions.json"))
+    # M3B: what he has been told today, shared with the gateway in the cloud. Keys, no text.
+    from modules.proactive_dedup import Ledger as _Ledger
+    _told = _Ledger(os.path.join(_care_cfg.jarvis_log_dir, "proactive_keys.json"))
 
     def _focus_mode() -> bool:
         return proactive_agent is not None and proactive_agent.is_focus_mode_active
@@ -1442,6 +1445,7 @@ async def lifespan(app: FastAPI):
         active_user_fn=lambda: active_user,
         may_speak_fn=_ORCHESTRATOR.may_speak,
         budget=_budget,
+        attention_fn=_ORCHESTRATOR.attention,
     )
     daemon_supervisor.adopt("overwatch", lambda: overwatch_daemon.start(),
                             _spawn_lifespan_task(overwatch_daemon.start(), "overwatch"))
@@ -1528,7 +1532,8 @@ async def lifespan(app: FastAPI):
     # --- Phase 7.2: Start Zero-CPU Proactive Scheduler ---
     from background_monitor import ScheduleDaemon
     scheduler_daemon = ScheduleDaemon(asyncio.get_running_loop(), active_user,
-                                      is_online_fn=owner_engaged)
+                                      is_online_fn=owner_engaged,
+                                      attention_fn=_ORCHESTRATOR.attention, ledger=_told)
     scheduler_daemon.start()
     _sched = {"d": scheduler_daemon}
     _sched_loop = asyncio.get_running_loop()
@@ -1536,7 +1541,8 @@ async def lifespan(app: FastAPI):
     def _restart_scheduler():
         # A threading.Thread can only start once - a restart is a fresh instance.
         _sched["d"] = ScheduleDaemon(_sched_loop, active_user,
-                                     is_online_fn=owner_engaged)
+                                     is_online_fn=owner_engaged,
+                                     attention_fn=_ORCHESTRATOR.attention, ledger=_told)
         _sched["d"].start()
     # ScheduleDaemon has no stop flag (daemon thread, dies with the process).
     daemon_supervisor.adopt_thread("scheduler", is_alive=lambda: _sched["d"].is_alive(),
@@ -1545,7 +1551,7 @@ async def lifespan(app: FastAPI):
     # --- Phase 7: Start Zero-CPU Routine Scheduler ---
     from modules.routines import RoutineEngine
     routine_engine = RoutineEngine(
-        engine.execute, global_speak, budget=_budget,
+        engine.execute, global_speak, budget=_budget, ledger=_told,
         may_speak=lambda kind: proactive_agent.owner_active() and _ORCHESTRATOR.may_speak(kind))
     daemon_supervisor.adopt("routines", lambda: routine_engine.run_scheduler(),
                             _spawn_lifespan_task(routine_engine.run_scheduler(), "routines"))
@@ -1649,7 +1655,7 @@ async def lifespan(app: FastAPI):
     try:
         from modules import cloud_bridge
         if cloud_bridge.is_enabled():
-            cloud_bridge.start_bridge(run_remote_command)
+            cloud_bridge.start_bridge(run_remote_command, _told)
         else:
             telegram_bot.start_bot(
                 run_remote_command,
@@ -3461,6 +3467,12 @@ async def backdoor_command(req: BackdoorRequest, request: Request = None):
             await safe_send_all({"status": "online", "user": active_user})
             return {"status": "success"}
 
+    # M3B: "not now", in answer to a line he did not ask for. No reply: he wants silence.
+    if (_DESK_PENDING["cid"] is None and _ORCHESTRATOR is not None
+            and _ORCHESTRATOR.heard_dismissal(command_text) is True):
+        await safe_send_all({"status": "online", "user": active_user})
+        return {"status": "success"}
+
     # New valid command — clear any prior barge-in signal so streaming runs freely.
     interrupt_flag.clear()
     await safe_send_all({"status": "processing_llm", "message": command_text})
@@ -4652,6 +4664,13 @@ async def _voice_turn_loop(owns, wake_wait, safe_send, sync_status_update,
                         if absence_lock.desk_locked():
                             print("[LOCK] voice command refused: the desk is locked.", flush=True)
                             await absence_lock.show_refusal(safe_send)
+                            break
+
+                        # M3B: "not now", in answer to a line he did not ask for. No reply,
+                        # and no more listening: he wants silence.
+                        if (_DESK_PENDING["cid"] is None and _ORCHESTRATOR is not None
+                                and _ORCHESTRATOR.heard_dismissal(command_text) is True):
+                            await safe_send({"status": "online", "message": "RESUMING STANDBY PROTOCOLS."})
                             break
 
                         # New valid command — clear any prior barge-in signal. Here, before

@@ -108,6 +108,14 @@ except Exception as _sync_exc:  # noqa: BLE001
     desk_sync = None
     print(f"[CLOUD] ⚠ no copy of the desk's turns ({type(_sync_exc).__name__}).", flush=True)
 
+# M3B — what he has been told today, by the desk or from here, and how an unprompted line may
+# sound. Both are standard library only; without them the gateway speaks first as it did before.
+try:
+    from modules import phrasing, proactive_dedup
+except Exception as _told_exc:  # noqa: BLE001
+    phrasing = proactive_dedup = None
+    print(f"[CLOUD] ⚠ no shared record of what he was told ({type(_told_exc).__name__}).", flush=True)
+
 load_dotenv(override=True)
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -2860,6 +2868,33 @@ def _save_briefed() -> None:
     _persist("briefed", _briefed)
 
 
+#: Keys only: a category, a UTC date and a hash (modules/proactive_dedup.py).
+_told = proactive_dedup.Ledger() if proactive_dedup is not None else None
+
+
+def _told_key(category: str, now, ref: str = "") -> str:
+    return proactive_dedup.day_key(category, ref, now=now) if _told is not None else ""
+
+
+def _was_told(key: str) -> bool:
+    """Has the desk said this already, or this gateway before a deploy?"""
+    return _told is not None and _told.seen(key)
+
+
+async def _tell_desk(key: str) -> None:
+    """He has it now. Kept for the next deploy, and passed on to the desk if it is linked;
+    a desk that is off gets it when it connects."""
+    if _told is None or not _told.mark(key):
+        return
+    _persist("told", _told.state())
+    ws = _desk_ws
+    if ws is not None:
+        try:
+            await ws.send_json({"type": proactive_dedup.FRAME, "keys": [key]})
+        except Exception as e:  # noqa: BLE001
+            print(f"[CLOUD] the desk was not told: {type(e).__name__}", flush=True)
+
+
 def _commute_zone(name: str):
     """The operator's zone, or UTC.
 
@@ -3046,6 +3081,13 @@ async def _commute_tick() -> None:
         return
 
     today = now.strftime("%Y-%m-%d")
+    # One key per departure. The desk's morning briefing does not stand in for it: that one is
+    # the news, this one is the weather on his way out, and he asked for it by name.
+    told = _told_key("commute", now, str(dep.get("place_id")))
+    if _was_told(told):
+        _briefed[dep.get("place_id")] = today
+        _save_briefed()
+        return
     data = await asyncio.to_thread(
         _forecast_blocking, float(dep["lat"]), float(dep["lon"]),
         _commute.get("tz") or "UTC")
@@ -3089,6 +3131,7 @@ async def _commute_tick() -> None:
     await _remember_said(f"{title} — {body}")
     _briefed[dep.get("place_id")] = today
     _save_briefed()
+    await _tell_desk(told)
     print(f"[CLOUD] briefing pushed for "
           f"{dep.get('label') or dep.get('place_id')} ({today})", flush=True)
 
@@ -3259,7 +3302,8 @@ async def _nudge_tick() -> None:
         return
 
     today = now.strftime("%Y-%m-%d")
-    if _nudge.get("day") == today:
+    told = _told_key("nudge", now)
+    if _nudge.get("day") == today or _was_told(told):
         return
 
     facts = await _facts()
@@ -3294,11 +3338,15 @@ async def _nudge_tick() -> None:
         print("[CLOUD] nudge declined by the brain; nothing sent.", flush=True)
         return
 
-    await _push_all("J.A.R.V.I.S.", said,
-                    data={"kind": "reply", "unprompted": True},
-                    kind="general", force=True)
+    if phrasing is not None:
+        said = phrasing.tidy(said) or said
+    went_out = await _push_all("J.A.R.V.I.S.", said,
+                               data={"kind": "reply", "unprompted": True},
+                               kind="general", force=True)
     _nudge.update({"day": today, "about": subject})
     _save_nudge()
+    if went_out:
+        await _tell_desk(told)
     print(f"[CLOUD] spoke first: {said[:80]}", flush=True)
 
 
@@ -3860,6 +3908,11 @@ async def _restore_state() -> None:
                 if back["records"]:
                     recovered.append(f"{back['records']} sealed fact(s)")
 
+        if _told is not None:
+            kept = _told.restore(await asyncio.to_thread(_db_state_get_blocking, "told"))
+            if kept:
+                recovered.append(f"{kept} thing(s) he was told")
+
         if desk_sync is not None:
             _desk_copy()
             kept = desk_sync.restore(await asyncio.to_thread(_db_state_get_blocking, "desk_sync"))
@@ -4172,7 +4225,8 @@ async def desk_link(websocket: WebSocket):
     try:
         copy = _desk_copy()
         await websocket.send_json({"type": "welcome", "identities": roster,
-                                   **({"sync_key": copy.public_key()} if copy else {})})
+                                   **({"sync_key": copy.public_key()} if copy else {}),
+                                   **({"told": _told.keys()} if _told is not None else {})})
         while True:
             frame = await websocket.receive_json()
             ftype = frame.get("type")
@@ -4186,6 +4240,10 @@ async def desk_link(websocket: WebSocket):
                 if desk_sync is not None:
                     _desk_copy()
                     desk_sync.accept(frame)
+                continue
+            if _told is not None and ftype == proactive_dedup.FRAME:
+                if _told.merge(frame.get("keys")):
+                    _persist("told", _told.state())
                 continue
             # Desk-watch alerts belong to the phones, never to Telegram: this is a
             # webcam capture of whoever is at the machine, and the answer decides
@@ -4248,13 +4306,12 @@ async def desk_link(websocket: WebSocket):
                     pass
             elif ftype == "alert":
                 # Unsolicited desk-originated alert (proactive detection, worker
-                # report). Relay to the given chat, or to the admin identity when
-                # the desk didn't include one.
+                # report, a reminder he could not see). It is his alone: it goes to the
+                # admin's private chat whatever chat the frame names, never to a guest
+                # and never to a group (a group has a negative id).
                 text = (frame.get("text") or "").strip()
-                target = chat_id
-                if target is None:
-                    target = next((uid for uid, i in _IDENTITIES.items()
-                                   if i["tier"] == _ADMIN_TIER), None)
+                target = next((uid for uid, i in _IDENTITIES.items()
+                               if i["tier"] == _ADMIN_TIER and uid > 0), None)
                 if text and target is not None:
                     for i in range(0, len(text), 4000):
                         try:

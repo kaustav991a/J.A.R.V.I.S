@@ -57,7 +57,7 @@ import traceback
 from typing import Awaitable, Callable, Optional
 
 from modules.session_manager import OutputChannel
-from modules import desk_sync, fact_drain, fact_sink
+from modules import desk_sync, fact_drain, fact_sink, proactive_dedup
 
 # ── Permission tiers (mirror action_engine / telegram_bot literals) ──────────
 _ADMIN_TIER = "admin"
@@ -77,6 +77,9 @@ _stop = False
 # socket. Set while a session is connected, cleared on disconnect.
 _active_ws = None
 _active_lock: Optional[asyncio.Lock] = None
+
+# What he has been told today, by this desk or by the cloud (proactive_dedup.Ledger).
+_ledger: Optional[proactive_dedup.Ledger] = None
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -308,6 +311,35 @@ async def _sync_desk(ws, send_lock: asyncio.Lock, key: str) -> None:
         desk_sync.drop_waker(waker)
 
 
+async def _share_told(ws, send_lock: asyncio.Lock, ledger: proactive_dedup.Ledger) -> None:
+    """Tell the cloud what he has been told here, now and whenever there is more. Only keys
+    go out: a category, a date and a hash."""
+    loop = asyncio.get_running_loop()
+    wake = asyncio.Event()
+
+    def more() -> None:
+        loop.call_soon_threadsafe(wake.set)
+
+    ledger.on_change = more
+    sent: set = set()
+    try:
+        while True:
+            wake.clear()
+            new = [k for k in ledger.keys() if k not in sent]
+            if new:
+                async with send_lock:
+                    await ws.send(json.dumps({"type": proactive_dedup.FRAME, "keys": new}))
+                sent.update(new)
+            await wake.wait()
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 -- the next connect sends all of them again
+        print(f"[BRIDGE] what he was told is not shared: {type(e).__name__}", flush=True)
+    finally:
+        if ledger.on_change is more:
+            ledger.on_change = None
+
+
 async def _session(url: str, secret: str) -> None:
     """One connected lifetime: authenticate, then pump command frames."""
     global _active_ws, _active_lock
@@ -341,6 +373,7 @@ async def _session(url: str, secret: str) -> None:
             print(f"[BRIDGE] fact-key handshake failed ({e}) — the cloud cannot queue "
                   f"PC-off facts until the next connect.", flush=True)
         sync_task: Optional[asyncio.Task] = None
+        told_task: Optional[asyncio.Task] = None
         try:
             async for raw in ws:
                 try:
@@ -367,10 +400,17 @@ async def _session(url: str, secret: str) -> None:
                     key = frame.get("sync_key")
                     if isinstance(key, str) and key and sync_task is None:
                         sync_task = asyncio.create_task(_sync_desk(ws, send_lock, key))
+                    # An older gateway does not mention it, and is told nothing.
+                    if _ledger is not None and isinstance(frame.get("told"), list) and told_task is None:
+                        _ledger.merge(frame["told"])
+                        told_task = asyncio.create_task(_share_told(ws, send_lock, _ledger))
+                elif ftype == proactive_dedup.FRAME and _ledger is not None:
+                    _ledger.merge(frame.get("keys"))
                 # ignore anything else (future frame types)
         finally:
-            if sync_task is not None:
-                sync_task.cancel()
+            for task in (sync_task, told_task):
+                if task is not None:
+                    task.cancel()
             if _active_ws is ws:
                 _active_ws, _active_lock = None, None
 
@@ -385,7 +425,7 @@ async def send_alert_to_owner(text: str) -> bool:
         return False
     frame: dict = {"type": "alert", "text": text.strip()}
     owner_raw = os.getenv("TELEGRAM_USER_ID", "").strip()
-    if owner_raw.lstrip("-").isdigit():
+    if owner_raw.isdigit():              # a private chat; a group has a negative id
         frame["chat_id"] = int(owner_raw)
     try:
         async with lock:
@@ -421,14 +461,15 @@ def is_enabled() -> bool:
             and bool(os.getenv("BRIDGE_SECRET", "").strip()))
 
 
-def start_bridge(process_fn: Callable[[str, OutputChannel], Awaitable[None]]) -> bool:
+def start_bridge(process_fn: Callable[[str, OutputChannel], Awaitable[None]],
+                 ledger: Optional[proactive_dedup.Ledger] = None) -> bool:
     """Launch the cloud-bridge client as a background task.
 
     Returns True if started, False if not configured. Call from the FastAPI
     lifespan (needs a live event loop). When this starts, main.py should NOT also
     start telegram_bot.start_bot() — the cloud owns the Telegram token.
     """
-    global _process_fn, _task, _stop
+    global _process_fn, _task, _stop, _ledger
 
     if not is_enabled():
         print("[BRIDGE] Not enabled (need JARVIS_CLOUD_BRIDGE=1 + JARVIS_BRIDGE_URL "
@@ -437,7 +478,7 @@ def start_bridge(process_fn: Callable[[str, OutputChannel], Awaitable[None]]) ->
 
     url = os.getenv("JARVIS_BRIDGE_URL", "").strip()
     secret = os.getenv("BRIDGE_SECRET", "").strip()
-    _process_fn = process_fn
+    _process_fn, _ledger = process_fn, ledger
     _stop = False
     _task = asyncio.create_task(_run_forever(url, secret))
     print(f"[BRIDGE] ✅ Desk↔cloud bridge starting → {url}", flush=True)

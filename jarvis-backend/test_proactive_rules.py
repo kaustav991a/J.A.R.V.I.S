@@ -159,16 +159,20 @@ async def t_guards():
 
 
 async def t_queue_line():
+    agent, bus, *_ = mk(queue=[{"title": "overnight build", "status": "done"}])
+    await bus.fire(presence("KAUSTAV", away_s=899.0))
+    check("under a quarter of an hour: a greeting and no more",
+          "While you were away" not in bus.of(Ev.STIMULUS)[0].payload["say"])
     agent, bus, *_ = mk(queue=[{"title": "overnight build", "status": "done"},
                                {"title": "x", "status": "failed"}])
-    await bus.fire(presence("KAUSTAV"))
+    await bus.fire(presence("KAUSTAV", away_s=900.0))
     say = bus.of(Ev.STIMULUS)[0].payload["say"]
     check("completed-while-away line with one result", "'overnight build' completed" in say, say)
     agent, bus, *_ = mk(queue=[{"title": "a", "status": "done"}, {"title": "b", "status": "done"}])
-    await bus.fire(presence("KAUSTAV"))
+    await bus.fire(presence("KAUSTAV", away_s=900.0))
     check("count line with two results", "2 queued tasks completed" in bus.of(Ev.STIMULUS)[0].payload["say"])
     agent, bus, *_ = mk(queue=[{"title": "a", "status": "failed"}])
-    await bus.fire(presence("KAUSTAV"))
+    await bus.fire(presence("KAUSTAV", away_s=900.0))
     check("failed-only queue adds no line", "While you were away" not in bus.of(Ev.STIMULUS)[0].payload["say"])
 
 

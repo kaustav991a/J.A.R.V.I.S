@@ -65,6 +65,8 @@ def setup_function(_):
     # harness copies for the same reason the four in `test_app_link.py` are: a
     # test run must never write into state the live gateway would read back.
     cg._voice.clear()
+    # ...and what he has been told today, which the desk shares since M3B
+    cg._told = cg.proactive_dedup.Ledger()
     cg._BRIEFED_FILE = str(HERE / "app_briefed.test.json")
     cg._VOICE_FILE = str(HERE / "app_voice.test.json")
 
@@ -450,8 +452,9 @@ def test_the_cursor_is_spent_only_when_the_briefing_actually_went_out():
         assert cg._voice.get("rain") == 1, cg._voice
         assert cg._briefed.get("office") == today
 
-        # and the next briefing says it differently
+        # and the next briefing says it differently (tomorrow: today's is on the record)
         cg._briefed.clear()
+        cg._told = cg.proactive_dedup.Ledger()
         asyncio.run(cg._commute_tick())
         assert len(sent) == 3
         assert sent[2] != sent[1], "the briefing after a delivered one repeated it"

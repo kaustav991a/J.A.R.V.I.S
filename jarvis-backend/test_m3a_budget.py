@@ -279,7 +279,8 @@ def t_day_and_night():
     c.when += datetime.timedelta(days=1)
     check(c.budget.briefing_due(), "tomorrow it is due again")
     text = path.read_text(encoding="utf-8")
-    check(set(__import__("json").loads(text)) == {"briefing", "late_night"}, f"the file holds dates only ({text})")
+    check(set(__import__("json").loads(text)) == {"briefing", "late_night", "backoff"},
+          f"the file holds dates, counts and what he waved away ({text})")
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         for bad in ("{", "[1]", '{"late_night": 5}'):

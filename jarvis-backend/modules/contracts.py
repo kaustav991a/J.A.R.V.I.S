@@ -7,7 +7,9 @@ import uuid
 from enum import Enum, IntEnum
 from typing import Annotated, Any, Callable, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from modules import phrasing
 
 SCHEMA_VERSION = 1
 
@@ -275,10 +277,39 @@ class ScreenContextPayload(BaseModel):
     excluded: bool = False                   # privacy list matched; nothing was captured
 
 
+#: What an unprompted line is about, as `ambient.dismiss` names it. An intruder alarm is not
+#: on the list: it cannot be dismissed from here.
+ProactiveCategory = Literal["greeting", "absence", "briefing", "reminder", "break", "late_night", "weather",
+                            "routine", "task_done", "task_report", "proactive",
+                            "cpu", "ram", "disk", "battery"]
+
+
+class AmbientDismissArgs(BaseModel):
+    """ambient.dismiss: "not now", from a chip on the HUD. `event_id` is the id (`corr`) the
+    toast came with; `category` is enough when there is no toast to point at."""
+    model_config = ConfigDict(extra="forbid")
+
+    category: Optional[ProactiveCategory] = None
+    event_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_:\-]{1,64}$")
+
+    @model_validator(mode="after")
+    def _names_something(self) -> "AmbientDismissArgs":
+        if self.category is None and self.event_id is None:
+            raise ValueError("ambient.dismiss needs a category or an event_id")
+        return self
+
+
 class HudCommandPayload(BaseModel):
     cmd: Literal["stop", "listen", "text", "confirm", "deny", "set_gestures",
-                 "set_auto_lock", "open_widget", "close_widget", "snapshot", "ping"]
+                 "set_auto_lock", "open_widget", "close_widget", "snapshot", "ping",
+                 "ambient.dismiss"]
     args: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _args_fit(self) -> "HudCommandPayload":
+        if self.cmd == "ambient.dismiss":
+            self.args = AmbientDismissArgs(**self.args).model_dump(exclude_none=True)
+        return self
 
 
 class AlertPayload(BaseModel):
@@ -300,6 +331,24 @@ class StimulusPayload(BaseModel):
     #: view `public_say` is spoken instead; without one the line stays on the HUD.
     private: bool = False
     public_say: Optional[str] = None
+    # A reminder only. If a game hides the HUD or he is out, it is held until `starts_at`
+    # (seconds since 1970). `later_say` is the line that is still true by then.
+    subject: Optional[str] = None
+    starts_at: Optional[float] = None
+    later_say: Optional[str] = None
+    mirrored: bool = False             # his phone has it already
+
+    @field_validator("say", "public_say", "later_say")
+    @classmethod
+    def _tidy(cls, line: Optional[str]) -> Optional[str]:
+        return phrasing.tidy(line)
+
+    @field_validator("hud")
+    @classmethod
+    def _tidy_hud(cls, hud: Optional[AlertPayload]) -> Optional[AlertPayload]:
+        """The HUD shows this part the moment it is published, before anybody has judged it."""
+        return hud and hud.model_copy(update={"title": phrasing.tidy(hud.title),
+                                              "message": phrasing.tidy(hud.message)})
 
 
 AppCategory = Literal["coding", "browser", "gaming", "call", "media", "creative", "system", "idle"]

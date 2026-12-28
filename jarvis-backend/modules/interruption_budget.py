@@ -33,9 +33,25 @@ HEALTH_COOLDOWN_S = 3600.0
 UNCOUNTED = frozenset({"absence", "greeting", "reminder"})
 #: A reminder is what focus mode is for: he can stop watching the clock.
 HEARD_IN_FOCUS = frozenset({"reminder"})
+#: The first time he cuts a line off or waves it away, its subject is silent for two hours;
+#: again within a day, for four, then eight. Silent, not lost: the HUD still shows it.
+BACKOFF_S = 2 * HOUR_S
+BACKOFF_MAX_S = 8 * HOUR_S
+BACKOFF_FORGOTTEN_S = 24 * HOUR_S
+#: Waving one of these away settles that one and no other. A disk that is full and a battery
+#: that is empty do not wait for a better mood, and tomorrow's meeting is not today's.
+NEVER_BACKED_OFF = frozenset({"intruder", "disk", "battery", "reminder"})
+#: Four alarms share the kind "threshold". They are told apart by their key.
+_ALARMS = {"threshold:cpu": "cpu", "threshold:ram": "ram", "threshold:disk": "disk",
+           "overwatch:battery_low": "battery"}
 #: Attention's booleans that silence a routine line, and the reason written in the log.
 _GATES = (("in_call", "in-call"), ("in_meeting", "in-meeting"), ("gaming", "gaming"),
           ("fullscreen", "fullscreen"))
+
+
+def category(kind: Optional[str], key: Optional[str] = None) -> str:
+    """What a line is about (contracts.ProactiveCategory): what he waves away."""
+    return _ALARMS.get(key or "") or str(kind or "proactive")
 
 
 class InterruptionBudget:
@@ -51,7 +67,8 @@ class InterruptionBudget:
         self._claims: "dict[str, float]" = {}
         self._lock = threading.Lock()
         # Which day had its briefing and which night its nudge. On disk, because he restarts
-        # J.A.R.V.I.S. far more often than once a day. Dates and a count, nothing else.
+        # J.A.R.V.I.S. far more often than once a day. And which subjects he has waved away.
+        # Dates, counts and the words of `category()`, nothing else.
         self._path = Path(state_path) if state_path else None
         self._days = self._load()
 
@@ -79,8 +96,10 @@ class InterruptionBudget:
             self._spoken.popleft()
         return len(self._spoken)
 
-    def hush(self, priority: Priority, kind: Optional[str], seen: Any = None) -> Optional[str]:
-        """Why this line may not be spoken now, or None. `seen` is an `attention.Attention`."""
+    def hush(self, priority: Priority, kind: Optional[str], seen: Any = None,
+             about: Optional[str] = None) -> Optional[str]:
+        """Why this line may not be spoken now, or None. `seen` is an `attention.Attention`,
+        `about` its `category()` when that is not simply the kind."""
         if priority < Priority.TASK:
             return None
         if self.quiet_now():
@@ -91,6 +110,8 @@ class InterruptionBudget:
                     return why
             if getattr(seen, "focus_mode", False) and kind not in HEARD_IN_FOCUS:
                 return "focus-mode"
+        if self.backed_off(about or category(kind)):
+            return "backed-off"
         if kind in UNCOUNTED:
             return None
         now = self._clock()
@@ -107,6 +128,27 @@ class InterruptionBudget:
             self._last = self._clock()                 # a reminder also keeps the next nudge back
             if kind not in UNCOUNTED:
                 self._spoken.append(self._last)
+
+    # -- "not now" -----------------------------------------------------------
+    def back_off(self, about: str) -> float:
+        """He cut a line on this subject off, or waved it away. -> for how long it is silent
+        now, in seconds; 0 for one that is never silenced."""
+        if about in NEVER_BACKED_OFF:
+            return 0.0
+        now = self._wall().timestamp()
+        with self._lock:
+            offs = self._days.setdefault("backoff", {})
+            last, count = offs.get(about) or (0.0, 0)
+            count = count + 1 if now - last < BACKOFF_FORGOTTEN_S else 1
+            secs = min(BACKOFF_S * 2 ** (count - 1), BACKOFF_MAX_S)
+            offs[about] = [now, count]
+            self._save()
+        return secs
+
+    def backed_off(self, about: str) -> bool:
+        last, count = (self._days.get("backoff") or {}).get(about) or (0.0, 0)
+        return bool(count) and about not in NEVER_BACKED_OFF and \
+            0 <= self._wall().timestamp() - last < min(BACKOFF_S * 2 ** (count - 1), BACKOFF_MAX_S)
 
     # -- one alarm, however many monitors ------------------------------------
     def claim(self, key: str, cooldown_s: float) -> bool:
@@ -145,7 +187,8 @@ class InterruptionBudget:
             data = json.loads(self._path.read_text(encoding="utf-8")) if self._path else {}
             late = data.get("late_night")
             return {"briefing": str(data.get("briefing") or ""),
-                    "late_night": [str(late[0]), int(late[1])] if late else ["", 0]}
+                    "late_night": [str(late[0]), int(late[1])] if late else ["", 0],
+                    "backoff": {str(k): [float(v[0]), int(v[1])] for k, v in (data.get("backoff") or {}).items()}}
         except FileNotFoundError:
             return {}
         except Exception as exc:                       # noqa: BLE001 -- a bad file costs one repeat

@@ -330,7 +330,6 @@ async def t_direct_speakers():
 # ── one briefing a day ──────────────────────────────────────────────────────
 async def t_one_briefing():
     with Desk(at(7, 58)) as r:
-        r.agent.session_start_time = 4e9
         await r.day(r.scheduler(), at(10, 5), each=r.cycle)
         said = [s for s in r.said if "Good morning" in s or "headlines" in s]
         check(len(said) == 1 and "A headline" in said[0], f"07:58 to 10:05, scheduler and agent: one ({said})")
@@ -340,7 +339,6 @@ async def t_one_briefing():
         await r.day(again, at(9, 10))
         check(len([s for s in r.said if "Good morning" in s]) == 1, "a restart does not repeat it")
     with Desk(at(7, 58)) as r:
-        r.agent.session_start_time = 4e9
 
         async def busy():
             r.seen["in_call"] = r.now < at(8, 20)
@@ -391,7 +389,6 @@ async def t_one_late_night():
     async def night(**kw):
         r = Desk(at(0, 0), **kw)
         with r:
-            r.agent.session_start_time = 4e9
             w = r.overwatch(cpu=5.0)
             while r.now < at(5, 0):
                 await r.cycle(r.now + LATER(minutes=5))
@@ -418,7 +415,6 @@ async def t_one_cpu_alarm():
         with Desk(at(15), **seen) as r:
             if pushes:
                 r.locked()
-            r.agent.session_start_time = 4e9
             r._set(bm, "sensors", types.SimpleNamespace(
                 get_weather_data=bm.sensors.get_weather_data, get_system_telemetry=lambda: {
                     "cpu_percent": 99, "ram_percent": 96, "ram_used_gb": 31, "ram_total_gb": 32,
@@ -435,7 +431,6 @@ async def t_one_cpu_alarm():
             check(len(r.phone) == pushes, f"{who}: {pushes} pushes ({len(r.phone)})")
     for away, want in ((False, 0), (True, 2)):
         with Desk(at(9), quiet="") as r:
-            r.agent.session_start_time = 4e9
             if away:
                 r.locked()
             r._set(bm, "sensors", types.SimpleNamespace(
@@ -512,20 +507,21 @@ async def t_no_false_claims():
 
 # ── two hours of what? ──────────────────────────────────────────────────────
 async def t_break_timer():
-    for name, idle, want in (("he has not stopped", 2.0, 1), ("the machine was left alone", 400.0, 0)):
+    for name, idle, want in (("he has just stopped", 30.0, 1), ("the machine was left alone", 400.0, 0)):
         with Desk(at(15), idle_s=idle) as r:
-            r.agent.session_start_time = r.now.timestamp() - 3 * 3600
-            await r.cycle()
+            r.agent._work.worked_s = 3 * 3600.0
+            await r.quietly(r.agent._look())
             n = len([s for s in r.said if "two hours" in s.lower()])
-            check(n == want, f"up for three hours, {name}: {want} ({r.said})")
-            r.seen["idle_s"] = 2.0
-            await r.cycle()
+            check(n == want, f"three hours of work, {name}: {want} ({r.said})")
+            r.seen["idle_s"] = 30.0
+            await r.quietly(r.agent._look())
             check(len(r.said) == want, "...and it does not come up again a minute later")
     with Desk(at(15)) as r:
         sys.modules["modules.context_state"].context_state = types.SimpleNamespace(
             should_offer_proactive=lambda *a, **k: False)
-        r.agent.session_start_time = r.now.timestamp() - 3 * 3600
-        await r.cycle()
+        r.seen["idle_s"] = 30.0
+        r.agent._work.worked_s = 3 * 3600.0
+        await r.quietly(r.agent._look())
         check(r.said == [], "in the middle of something: the break can wait")
 
 

@@ -632,6 +632,9 @@ async def send_text_to_owner(text: str) -> bool:
     chunk was accepted by Telegram."""
     if _bot is None or _OWNER_ID is None or not text or not text.strip():
         return False
+    if _OWNER_ID <= 0:                   # a group has a negative id, and others read it
+        print("[TELEGRAM] owner alert not sent: the owner id is not a private chat.", flush=True)
+        return False
     for chunk in _chunk(text.strip(), 4000):
         try:
             await _bot.send_message(_OWNER_ID, chunk)

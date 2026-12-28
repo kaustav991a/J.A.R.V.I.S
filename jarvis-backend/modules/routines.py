@@ -3,6 +3,7 @@ import asyncio
 from ddgs import DDGS
 import json
 
+from modules import proactive_dedup
 from modules.interruption_budget import InterruptionBudget
 
 #: The briefing waits in this window for a moment when it may be spoken. If none came, it is
@@ -25,32 +26,48 @@ class RoutineEngine:
     verdict (main.py's global_speak does). `may_speak(kind)` says whether a line of that kind
     would be spoken now; `budget` remembers which day has had its briefing.
     """
-    def __init__(self, execute_callback, speak_callback, *, budget=None, may_speak=None):
+    def __init__(self, execute_callback, speak_callback, *, budget=None, may_speak=None, ledger=None):
         self.execute_callback = execute_callback
         self.speak_callback = speak_callback
         self.budget = budget or InterruptionBudget()
         self.may_speak = may_speak or (lambda kind: True)
+        self.ledger = ledger               # proactive_dedup.Ledger: also what the cloud has said
 
     async def run_morning_briefing(self, last_call: bool = False) -> bool:
         """The news headlines, once a day. -> were they given?
 
         Nothing is fetched before it is known that he would hear it, and a day is used up
         only by a briefing that was spoken, or shown at the last call. One line, so nothing
-        gets in between.
+        gets in between: the first headline aloud, all of them on the HUD.
         """
-        if not self.budget.briefing_due() or not (last_call or self.may_speak("briefing")):
+        if not self.budget.briefing_due():
             return False
+        today = proactive_dedup.day_key("briefing")
+        if self.ledger is not None and self.ledger.seen(today):
+            self.budget.briefing_given()
+            return False
+        if not (last_call or self.may_speak("briefing")):
+            return False
+        show = None
         try:
             headlines = await asyncio.to_thread(_fetch_headlines)
-            news = ("Here are the top headlines: " + ". ".join(headlines) if headlines
-                    else "The news search came back empty.")
+            if headlines:
+                first = headlines[0].replace('"', "'")
+                rest = {1: "", 2: " One more is on the HUD."}.get(len(headlines), " The others are on the HUD.")
+                news = f'the news is led by "{first}".' + rest
+                show = "Good morning, Sir. The headlines: " + " / ".join(headlines)
+            else:
+                news = "the news search came back empty."
         except Exception as e:
             print(f"[ROUTINES] News retrieval failed: {e}")
             news = "I could not reach the news this morning."
-        verdict = await self.speak_callback(f"Good morning, Sir. {news}", kind="briefing", ttl_s=300.0)
+        about = {"show": show} if show else {}
+        verdict = await self.speak_callback(f"Good morning, Sir: {news}", kind="briefing", ttl_s=300.0, **about)
         if verdict in ("SHOW", "DROP") and not last_call:
             return False
         self.budget.briefing_given()
+        if self.ledger is not None:
+            self.ledger.mark(today)
         return True
 
     async def enable_focus_mode(self, proactive_agent):

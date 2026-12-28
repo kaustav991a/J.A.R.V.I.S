@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import inspect
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, Optional
 
-from modules.contracts import (AlertPayload, Ev, JarvisEvent, Priority, Source,
+from modules import phrasing
+from modules.contracts import (AlertPayload, Ev, JarvisEvent, Priority, Source, StimulusPayload,
                                VoiceState, VoiceStatePayload, make_event)
+from modules.interruption_budget import category
 from modules.jlog import get_logger
 
 try:  # never speak unguarded: if this import fails, speaking is disabled (SHOW instead)
@@ -39,6 +43,18 @@ WAITS_FOR_TURN = frozenset({"greeting", "reminder", "task_report"})
 #: ...and the ones that go to his phone when that chance never came: he left while the line
 #: waited, or it went stale.
 MIRRORED_WHEN_MISSED = frozenset({"reminder", "task_report"})
+#: A held reminder is said this long after the game was left (not at an Alt+Tab), and this
+#: long after he came back, so that the greeting goes first and can take it along.
+SETTLE_S = 2.0
+RETURN_SETTLE_S = 15.0
+#: One he missed while he was out is kept this long for the line he hears on his return.
+MISSED_KEPT_S = 12 * 3600.0
+#: Said on its own in this time after a line, these words are an answer to it.
+DISMISSALS = frozenset({"not now", "quiet", "be quiet", "dismiss", "dismiss it", "dismiss that", "dismissed"})
+DISMISS_WITHIN_S = 30.0
+#: Who stopped him: he himself, not an alarm that went first or the shutdown.
+CUT_OFF_BY_HIM = frozenset({"voice", "gesture", "hud"})
+LINES_KEPT = 40
 
 
 @dataclass
@@ -46,6 +62,27 @@ class Floor:
     utterance_id: str
     priority: Priority
     since: float
+
+
+@dataclass
+class Line:
+    """An unprompted line that he heard or saw a moment ago, so that "not now" has a subject."""
+    id: str
+    about: str
+    key: Optional[str] = None
+    until: Optional[float] = None        # None: it is being said
+    settled: bool = False                # one line costs one backoff, however often he says no
+
+
+@dataclass
+class Held:
+    """A reminder that a game or his absence kept from him. His phone has it."""
+    evt: JarvisEvent
+    away: bool
+
+    @property
+    def starts_at(self) -> float:
+        return float(self.evt.payload["starts_at"])
 
 
 def hushed_while_absent(priority: Priority, kind: Optional[str]) -> bool:
@@ -143,10 +180,28 @@ def _show_text(evt: JarvisEvent) -> str:
     return str(p.get("say") or p.get("message") or p.get("title") or "").strip()
 
 
+def _whole_text(evt: JarvisEvent) -> str:
+    """All of it, for the HUD. What is said aloud may be shorter."""
+    hud = evt.payload.get("hud")
+    return phrasing.tidy(str((hud or {}).get("message") or "").strip() or _show_text(evt))
+
+
+def _takes_an_id(speak: Callable) -> bool:
+    try:
+        return "utterance_id" in inspect.signature(speak).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_reminder(evt: JarvisEvent) -> bool:
+    return evt.type == Ev.STIMULUS and evt.payload.get("kind") == "reminder" and bool(evt.payload.get("starts_at"))
+
+
 class Orchestrator:
     def __init__(self, bus, *, speak: Callable[[str], Awaitable[None]],
                  cancel_all: Callable[[str], None] = lambda reason: None,
                  clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time,
                  floor_watchdog_s: float = 60.0, requeue_every_s: float = 1.0,
                  on_user: Optional[Callable[[JarvisEvent], Any]] = None,
                  budget: Any = None, attention_fn: Optional[Callable[[], Any]] = None,
@@ -160,6 +215,7 @@ class Orchestrator:
         self._speak = speak
         self._cancel_all = cancel_all
         self._clock = clock
+        self._wall = wall
         self._watchdog_s = floor_watchdog_s
         self._requeue_every_s = requeue_every_s
         self._on_user = on_user
@@ -178,6 +234,12 @@ class Orchestrator:
         self._ticker: Optional["asyncio.Task[None]"] = None
         self._run_task: Optional["asyncio.Task[None]"] = None
         self._stopped = False
+        # M3B: what he may still have to be told, and what he may still say no to
+        self._held: dict[str, Held] = {}
+        self._clear_since: Optional[float] = None
+        self._mirrored: "deque[str]" = deque(maxlen=LINES_KEPT)
+        self._lines: dict[str, Line] = {}
+        self._when_said: dict[str, Callable[[], Any]] = {}
 
     # -- state ---------------------------------------------------------------
     def voice_state(self) -> VoiceState:
@@ -227,10 +289,11 @@ class Orchestrator:
             _log.error("attention unknown", error=repr(exc))
             return None
 
-    def _hush(self, priority: Priority, kind: Optional[str], seen: Any) -> Optional[str]:
+    def _hush(self, priority: Priority, kind: Optional[str], seen: Any,
+              key: Optional[str] = None) -> Optional[str]:
         if self.budget is None or priority < Priority.TASK:
             return None
-        return self.budget.hush(priority, kind, seen)
+        return self.budget.hush(priority, kind, seen, category(kind, key))
 
     def may_speak(self, kind: str, priority: Priority = Priority.PROACTIVE) -> bool:
         """Would a line of this kind be spoken now? For a source that has to compose its
@@ -242,13 +305,20 @@ class Orchestrator:
 
     async def deliver(self, text: str, *, kind: str = "routine",
                       priority: Priority = Priority.PROACTIVE, ttl_s: Optional[float] = None,
-                      private: bool = False, public_say: Optional[str] = None) -> Verdict:
+                      private: bool = False, public_say: Optional[str] = None,
+                      show: Optional[str] = None) -> Verdict:
         """A line from a source that used to call the speaker itself (the routine scheduler,
-        the overnight worker). Returns what became of it, after it has been spoken."""
-        return await self.handle(make_event(
+        the overnight worker). `show` is the longer version for the HUD. Returns what became
+        of it, after it has been spoken."""
+        evt = make_event(
             Ev.STIMULUS, Source.SYSTEM,
-            {"kind": kind, "say": text, "private": private, "public_say": public_say},
-            priority=priority, ttl_s=ttl_s))
+            StimulusPayload(kind=kind, say=text, private=private, public_say=public_say,
+                            hud=AlertPayload(level="info", title=show[:80], message=show) if show else None),
+            priority=priority, ttl_s=ttl_s)
+        verdict = await self.handle(evt)
+        if show and verdict not in ("SHOW", "DROP"):
+            self._show(evt)                  # it never was on the bus, so the HUD has only heard it
+        return verdict
 
     # -- floor ---------------------------------------------------------------
     async def request_floor(self, evt: JarvisEvent) -> bool:
@@ -280,7 +350,7 @@ class Orchestrator:
     def _show(self, evt: JarvisEvent) -> None:
         if evt.type == Ev.SYS_ALERT:
             return
-        text = _show_text(evt)
+        text = _whole_text(evt)
         if not text:
             return
         self._bus.publish(make_event(
@@ -311,6 +381,10 @@ class Orchestrator:
 
     async def handle(self, evt: JarvisEvent) -> Verdict:
         self._check_watchdog()
+        if evt.type == Ev.HUD_COMMAND and evt.payload.get("cmd") == "ambient.dismiss":
+            args = evt.payload.get("args") or {}
+            self.dismiss(args.get("category"), args.get("event_id"), how="hud")
+            return "DROP"
         now = self._clock()
         if evt.expired(now) or evt.priority >= Priority.AMBIENT or self._deduped(evt):
             why = ("expired" if evt.expired(now) else
@@ -321,7 +395,7 @@ class Orchestrator:
         absent = self.owner_absent()
         routine = evt.priority >= Priority.TASK
         seen = self.attention() if routine else None
-        hush = self._hush(evt.priority, evt.payload.get("kind"), seen)
+        hush = self._hush(evt.priority, evt.payload.get("kind"), seen, evt.dedup_key)
         verdict = decide(evt, self._state, self._floor, absent, hush)
         if verdict == "DEFER":
             if evt.ttl_s is None:
@@ -333,15 +407,15 @@ class Orchestrator:
             return "DEFER"
         if verdict in ("PREEMPT", "SPEAK"):
             masked = bool(evt.payload.get("private") and getattr(seen, "guest_present", False))
-            text = self._guarded(evt, masked)
-            if masked and text:
+            text, cut = self._guarded(evt, masked)
+            if (masked or cut) and text:
                 self._show(evt)              # he still gets the whole of it, in silence
             if not text:
                 verdict = "SHOW"
                 why = "guest-present" if masked else "guard-refused"
             else:
                 self._note(evt, verdict, _why(verdict, self._state, floor_held))
-                await self._say(evt, text, preempt=(verdict == "PREEMPT"))
+                await self._say(evt, text, preempt=(verdict == "PREEMPT"), masked=masked)
                 self._forward_user(evt)
                 return verdict
         else:
@@ -350,24 +424,34 @@ class Orchestrator:
                        hush)
         if verdict == "SHOW":
             self._note(evt, "SHOW", why)
-            self._show(evt)
+            hidden = bool(getattr(seen, "fullscreen", False) or getattr(seen, "gaming", False))
+            if _is_reminder(evt) and (absent or hidden):
+                self._hold(evt, absent)
+            if not (_is_reminder(evt) and absent):       # "starts in 8 minutes", read two hours later
+                self._show(evt)
+                if routine:
+                    self._remember(evt).until = now
             self._forward_user(evt)
         return verdict
 
-    def _guarded(self, evt: JarvisEvent, masked: bool = False) -> str:
+    def _guarded(self, evt: JarvisEvent, masked: bool = False) -> "tuple[str, bool]":
+        """(the words to say, is that less than all of them?)"""
         text = str(evt.payload.get("public_say") or "").strip() if masked else _speech_text(evt)
         if not text:
-            return ""
+            return "", False
         if guard_spoken is None:
             _log.error("reasoning_guard unavailable; refusing to speak unguarded")
-            return ""
+            return "", False
         try:
-            return (guard_spoken(text) or "").strip()
+            text, cut = (guard_spoken(text) or "").strip(), False
+            if evt.priority >= Priority.TASK:            # an alarm and an answer are said in full
+                text, cut = phrasing.brief(text)
+            return text, cut
         except Exception as exc:  # noqa: BLE001
             _log.error("guard_spoken failed; not speaking", error=repr(exc))
-            return ""
+            return "", False
 
-    async def _say(self, evt: JarvisEvent, text: str, *, preempt: bool) -> None:
+    async def _say(self, evt: JarvisEvent, text: str, *, preempt: bool, masked: bool = False) -> None:
         if preempt:
             try:
                 self._cancel_all("preempt")
@@ -381,6 +465,10 @@ class Orchestrator:
             self._spoken[evt.dedup_key] = (self._clock(), cooldown)
         if self.budget is not None:
             self.budget.spoken(evt.priority, evt.payload.get("kind"))
+        line = self._remember(evt) if evt.priority >= Priority.TASK else None
+        # With the id, a stop can be traced back to the line it cut off.
+        named = {"utterance_id": uid} if _takes_an_id(self._speak) else {}
+        told = self._when_said.pop(evt.id, None)
         # Only now is "speaking" true. It used to be sent by each source beforehand, so the
         # HUD showed him talking through lines that were never said. The lock and the
         # greeting have frames of their own, and an alarm must not lift the lockdown screen.
@@ -389,8 +477,12 @@ class Orchestrator:
         try:
             if framed:
                 await self._frame({"status": "speaking", "message": text, "is_proactive": True})
-            await self._speak(text)
+            await self._speak(text, **named)
+            if told is not None and not masked:
+                told()
         finally:
+            if line is not None:
+                line.until = self._clock()
             self.release_floor(uid)
             if framed:
                 self._spawn(self._frame_done(), "orch:frame")
@@ -408,10 +500,12 @@ class Orchestrator:
             _log.error("HUD frame failed", error=repr(exc))
 
     def _missed(self, evt: JarvisEvent) -> None:
-        """A line that waited for his turn to end was not heard: to his phone with it."""
-        text = _show_text(evt)
-        if self._on_missed is None or not text or evt.payload.get("kind") not in MIRRORED_WHEN_MISSED:
+        """A line that he could neither hear nor see: to his phone with it, once."""
+        text = phrasing.tidy(evt.payload.get("later_say") or _show_text(evt))
+        if self._on_missed is None or not text or evt.payload.get("kind") not in MIRRORED_WHEN_MISSED \
+                or evt.payload.get("mirrored") or evt.id in self._mirrored:
             return
+        self._mirrored.append(evt.id)
 
         async def mirror() -> None:
             try:
@@ -420,6 +514,116 @@ class Orchestrator:
                 _log.error("missed line not mirrored", error=repr(exc))
 
         self._spawn(mirror(), "orch:missed")
+
+    # -- a reminder that nobody could hear -------------------------------------
+    def _hold(self, evt: JarvisEvent, away: bool) -> None:
+        """A game hides the HUD, or he is out. The reminder goes to his phone, and waits here
+        for the game to end or for him to return."""
+        self._missed(evt)
+        self._held[evt.dedup_key or evt.id] = Held(evt, away)
+        while len(self._held) > LINES_KEPT:
+            del self._held[next(iter(self._held))]
+
+    def take_missed(self) -> "list[tuple[str, float]]":
+        """(name, start) of every reminder he has not heard. Whoever asks tells him: one line
+        on his return, instead of one for each."""
+        out = [(str(h.evt.payload.get("subject") or "an appointment"), h.starts_at)
+               for h in self._held.values()]
+        self._held.clear()
+        return out
+
+    async def _catch_up(self) -> None:
+        """Say a held reminder, once, as soon as he can hear it and while it still helps."""
+        wall = self._wall()
+        for key, held in list(self._held.items()):
+            if wall >= held.starts_at + (MISSED_KEPT_S if held.away else 0.0):
+                del self._held[key]
+        ahead = sorted((h.starts_at, key) for key, h in self._held.items() if h.starts_at > wall)
+        cannot = BUSY_USER | PRE_SESSION | {VoiceState.LOCKDOWN, VoiceState.SPEAKING}
+        if not ahead or self._state in cannot or self._floor is not None \
+                or self.owner_absent() or self._hush(Priority.TASK, "reminder", self.attention()):
+            self._clear_since = None
+            return
+        now = self._clock()
+        if self._clear_since is None:
+            self._clear_since = now
+        for _, key in ahead:
+            held = self._held[key]
+            if now - self._clear_since >= (RETURN_SETTLE_S if held.away else SETTLE_S):
+                del self._held[key]
+                p = held.evt.payload
+                await self.handle(held.evt.model_copy(update={"ttl_s": None, "payload": {
+                    **p, "say": p.get("later_say") or p.get("say"), "hud": None, "mirrored": True}}))
+                return
+
+    # -- "not now" -------------------------------------------------------------
+    def _remember(self, evt: JarvisEvent) -> Line:
+        uid = evt.corr or evt.id
+        self._lines.pop(uid, None)                       # the newest is last
+        line = self._lines[uid] = Line(uid, category(evt.payload.get("kind"), evt.dedup_key), evt.dedup_key)
+        while len(self._lines) > LINES_KEPT:
+            del self._lines[next(iter(self._lines))]
+        return line
+
+    def when_said(self, event_id: str, fn: Callable[[], Any]) -> None:
+        """Call `fn` once this line has been said to him, whole. Not when it was only shown."""
+        self._when_said[event_id] = fn
+        while len(self._when_said) > LINES_KEPT:
+            del self._when_said[next(iter(self._when_said))]
+
+    def _settle(self, line: Line, how: str) -> None:
+        """He does not want this one. The event it was about counts as acknowledged, and its
+        subject is silent for a while."""
+        if line.settled:
+            return
+        line.settled = True
+        self._held.pop(line.key or line.id, None)
+        kept = [item for item in self._deferred if (item[2].corr or item[2].id) != line.id]
+        if len(kept) != len(self._deferred):
+            self._deferred = kept
+            heapq.heapify(self._deferred)
+        secs = self.budget.back_off(line.about) if self.budget is not None else 0.0
+        _log.info("not now", about=line.about, how=how, silent_s=int(secs))
+
+    def dismiss(self, about: Optional[str] = None, event_id: Optional[str] = None, *, how: str = "hud") -> bool:
+        """`ambient.dismiss`. The line it names, else the latest on that subject, else the
+        subject alone. -> did it name anything?"""
+        line = self._lines.get(event_id or "") or next(
+            (self._remember(e) for _, _, e in self._deferred
+             if e.priority >= Priority.TASK and event_id == (e.corr or e.id)), None)
+        if line is None and about:
+            line = next((x for x in reversed(self._lines.values()) if x.about == about and not x.settled),
+                        None) or Line("", about)
+        if line is None:
+            _log.info("dismiss ignored: no such line", how=how)
+            return False
+        speaking = line.until is None and self._floor is not None and self._floor.utterance_id == line.id
+        self._settle(line, how)
+        if speaking:
+            try:
+                self._cancel_all("hud")
+            except Exception as exc:  # noqa: BLE001
+                _log.error("cancel_all failed", error=repr(exc))
+        return True
+
+    def heard_dismissal(self, said: str) -> bool:
+        """Is this "not now", in answer to a line from a moment ago? Then it is dealt with, and
+        there is nothing left to ask the brain."""
+        words = " ".join("".join(c if c.isalpha() else " " for c in str(said).lower()).split())
+        for name in ("hey jarvis ", "jarvis "):
+            words = words.removeprefix(name)
+        for name in (" jarvis", " please", " thanks", " thank you"):
+            words = words.removesuffix(name)
+        line = next(reversed(self._lines.values()), None)
+        if line is None:
+            return False
+        if words not in DISMISSALS:
+            if line.until is not None:                   # he has moved on: a later "quiet" is not about it
+                line.until = float("-inf")
+            return False
+        if line.until is not None and self._clock() - line.until > DISMISS_WITHIN_S:
+            return False
+        return self.dismiss(event_id=line.id, how="said")
 
     # -- deferred heap ---------------------------------------------------------
     async def _drain(self) -> None:
@@ -454,6 +658,7 @@ class Orchestrator:
         """One watchdog + requeue pass (the ticker task calls this)."""
         self._check_watchdog()
         await self._drain()
+        await self._catch_up()
 
     # -- run loop --------------------------------------------------------------
     def _spawn(self, coro, name: str) -> "asyncio.Task[Any]":
@@ -487,6 +692,9 @@ class Orchestrator:
 
     async def _speech_handler(self, evt: JarvisEvent) -> None:
         self._on_speech_done(evt)
+        line = self._lines.get(str(evt.payload.get("utterance_id")))
+        if evt.type == Ev.SPEECH_INTERRUPTED and line is not None and evt.payload.get("reason") in CUT_OFF_BY_HIM:
+            self._settle(line, "cut-off")
 
     async def _state_handler(self, evt: JarvisEvent) -> None:
         try:

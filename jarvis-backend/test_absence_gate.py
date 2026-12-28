@@ -305,18 +305,23 @@ async def t_a_nudge_does_not_hold_back_the_lock():
 
 async def t_being_away_is_the_break():
     with Room(at(14)) as r:
-        r.agent.session_start_time = r.now.timestamp() - 3 * 3600
+        r.agent._work.worked_s = 3 * 3600.0
+        r.orch._attention_fn = lambda: types.SimpleNamespace(idle_s=30.0)
         r.leaves()
         for _ in range(4):
             await r.cycle()
         check(r.said == [STEPPED_AWAY], f"3 h in, he takes a break: no 'take a break' ({r.said[1:]})")
+        await r.agent._look()
         await r.comes_back()
         n = len(r.said)
+        await r.agent._look()
         await r.cycle()
         check(r.said[n:] == [], f"...nor when he is just back from one ({r.said[n:]})")
     with Room(at(14)) as r:
-        r.agent.session_start_time = r.now.timestamp() - 3 * 3600
-        await r.cycle()
+        r.agent._work.worked_s = 3 * 3600.0
+        r.orch._attention_fn = lambda: types.SimpleNamespace(idle_s=30.0)
+        await r.agent._look()
+        await r.pump()
         check(len(r.said) == 1 and "two hours" in r.said[0].lower(),
               f"at the desk for 3 h he is still told ({r.said})")
 

@@ -50,6 +50,8 @@ CREATIVE_APPS = frozenset({"photoshop.exe", "illustrator.exe", "indesign.exe", "
                            "adobe audition.exe", "lightroom.exe", "figma.exe", "blender.exe", "resolve.exe",
                            "audacity.exe", "gimp.exe", "krita.exe", "inkscape.exe", "canva.exe", "obs64.exe",
                            "winword.exe", "excel.exe", "powerpnt.exe"})
+#: Creative as well, but a letter or a table does not keep the processor busy for an hour.
+_OFFICE = frozenset({"winword.exe", "excel.exe", "powerpnt.exe"})
 SYSTEM_APPS = frozenset({"explorer.exe", "taskmgr.exe", "systemsettings.exe", "applicationframehost.exe",
                          "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
                          "lockapp.exe", "mmc.exe", "control.exe", "notepad.exe", "steam.exe",
@@ -83,6 +85,7 @@ class Attention:
     guest_present: bool = False
     focus_mode: bool = False
     idle_s: Optional[float] = None       # None: nothing here can tell
+    heavy_work: bool = False             # a game or an editor that renders, touched or not
 
 
 # ── pure rules ────────────────────────────────────────────────────────────────
@@ -323,6 +326,7 @@ class AttentionSensor:
             holds_a_call(self._ask("mic", self._mic, ()))
         fullscreen = win.fills_screen and not is_own_hud(win)
         gaming = category == "gaming"
+        heavy = gaming or (category == "creative" and win.exe.lower() not in _OFFICE)
         # Somebody who watches a film or sits in a call touches nothing for an hour.
         if idle is not None and idle >= IDLE_AFTER_S and not (fullscreen or in_call or category == "media"):
             category = "idle"
@@ -330,7 +334,7 @@ class AttentionSensor:
             app_category=category, fullscreen=fullscreen, gaming=gaming, in_call=in_call,
             in_meeting=bool(self._ask("meeting", self._meeting, False)),
             guest_present=self._guest_present(),
-            focus_mode=bool(self._ask("focus", self._focus, False)), idle_s=idle)
+            focus_mode=bool(self._ask("focus", self._focus, False)), idle_s=idle, heavy_work=heavy)
 
 
 class AmbientReporter:

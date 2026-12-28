@@ -13,7 +13,8 @@ Speech quality: synthesize_info_gen() — same LLM pipeline as user responses, a
 import asyncio
 import time
 
-from modules.interruption_budget import HEALTH_COOLDOWN_S
+from modules import care_engine, phrasing
+from modules.interruption_budget import HEALTH_COOLDOWN_S, category
 
 try:
     import psutil
@@ -42,8 +43,8 @@ class OverwatchDaemon:
     repeated identical alerts are suppressed.
 
     Thresholds:
-        CPU  > 90%          → CPU load warning
-        RAM  > 85%          → memory pressure warning
+        CPU  > 90%          → CPU load warning, but not during a game or a render
+        RAM  > 85%          → memory pressure warning (97% during one)
         Battery < 20% (discharging) → charge immediately
     """
 
@@ -55,6 +56,7 @@ class OverwatchDaemon:
         active_user_fn=None,       # sync  fn() → str   — returns "KAUSTAV" etc.
         may_speak_fn=None,         # sync  fn(kind) → bool — Orchestrator.may_speak
         budget=None,               # InterruptionBudget: the cooldown the monitors share
+        attention_fn=None,         # sync  fn() → attention.Attention — is it a game or a render?
     ):
         self.broadcast_callback = broadcast_callback
         self.speak_callback = speak_callback
@@ -62,6 +64,7 @@ class OverwatchDaemon:
         self.active_user_fn = active_user_fn
         self.may_speak_fn = may_speak_fn
         self.budget = budget
+        self.attention_fn = attention_fn or (lambda: None)
         self.is_running = False
         self._cooldown_registry: dict = {}
         self._bus = None
@@ -146,7 +149,8 @@ class OverwatchDaemon:
         print(f"\n[OVERWATCH] ⚡ Alert: {log_label}", flush=True)
 
         line = f"Sir, {log_label}."
-        if self.may_speak_fn is None or self.may_speak_fn("threshold"):
+        waved_away = self.budget is not None and self.budget.backed_off(category("threshold", shared))
+        if not waved_away and (self.may_speak_fn is None or self.may_speak_fn("threshold")):
             line = await self._compose(situation_brief) or line
         if not await self._say(key, line):
             await self._speak_without_a_bus(line)
@@ -154,14 +158,16 @@ class OverwatchDaemon:
 
     async def _compose(self, situation_brief: str) -> str:
         """The model's wording. sass_index 0: a health alert is strictly professional.
-        "" when it fails; the plain line is just as true."""
+        "" when it fails, or when it names a figure that nobody measured; the plain line is
+        just as true."""
         def words() -> str:
             from brain import synthesize_info_gen      # late: circular import
             return " ".join(synthesize_info_gen(
                 original_query="proactive system health alert", raw_data=situation_brief,
                 active_user=self._active_user(), sass_index=0)).strip()
         try:
-            return await asyncio.to_thread(words)
+            line = await asyncio.to_thread(words)
+            return "" if phrasing.invents_numbers(line, situation_brief) else line
         except Exception as exc:
             print(f"[OVERWATCH] Synthesis failed — using the plain line: {exc}", flush=True)
             return ""
@@ -198,7 +204,7 @@ class OverwatchDaemon:
                 # interval=1 gives a 1-second blocking average — far more
                 # accurate than a snapshot (cpu_percent(interval=0)).
                 cpu = await asyncio.to_thread(psutil.cpu_percent, 1)
-                if cpu > 90:
+                if cpu > 90 and not care_engine.heavy_work(self.attention_fn()):
                     brief = (
                         f"SYSTEM HEALTH ALERT: CPU utilisation is at {cpu:.0f}%, averaged over "
                         f"one second. The cause is not known. The user may want to look at "
@@ -217,7 +223,7 @@ class OverwatchDaemon:
         if not self._is_on_cooldown("ram_high"):
             try:
                 vm = psutil.virtual_memory()
-                if vm.percent > 85:
+                if vm.percent > care_engine.ram_limit(self.attention_fn(), 85):
                     used_gb = vm.used / (1024 ** 3)
                     total_gb = vm.total / (1024 ** 3)
                     brief = (

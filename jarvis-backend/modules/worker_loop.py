@@ -71,6 +71,18 @@ def publish_task_done(task_id, title, ok=True, *, bus=None) -> bool:
 _NOT_HEARD = frozenset({"SHOW", "DROP"})
 
 
+def _counted(batch: "list[dict]") -> str:
+    """The report in one breath, when there are too many results to read out."""
+    of = [it.get("status") for it in batch]
+    done, waiting = of.count(task_queue.DONE), of.count(task_queue.NEEDS_CONFIRMATION)
+    failed = len(of) - done - waiting
+    parts = [text for n, text in (
+        (done, f"{done} queued task{'' if done == 1 else 's'} completed"),
+        (waiting, f"{waiting} await{'s' if waiting == 1 else ''} your authorisation"),
+        (failed, f"{failed} could not be completed")) if n]
+    return "While you were away, Sir, " + ", ".join(parts) + "."
+
+
 class OvernightWorker:
     # Phase 4 item 9: AUTO-tier actions that must NOT run unattended — they
     # drive the live GUI/autopilot with nobody watching. The worker treats
@@ -393,19 +405,21 @@ class OvernightWorker:
             status = it.get("status")
             t = it.get("title", "a task")
             if status == task_queue.DONE:
-                lines.append(f"{t} — done")
+                lines.append(f"'{t}' — done")
             elif status == task_queue.NEEDS_CONFIRMATION:
-                lines.append(f"{t} — awaiting your authorisation")
+                lines.append(f"'{t}' — awaiting your authorisation")
             else:
-                lines.append(f"{t} — couldn't be completed")
+                lines.append(f"'{t}' — couldn't be completed")
 
+        # Two results are read out; more are counted, and the HUD and the phone have the list.
         msg = "While you were away, Sir, I worked through the queue. " + "; ".join(lines) + "."
+        said = msg if len(lines) <= 2 else _counted(batch)
         await self._notify({"status": "task_report", "count": len(items), "items": batch})
 
         delivered = shown = False
         try:
             if not self.owner_absent():
-                shown = await self.speak(msg) in _NOT_HEARD
+                shown = await self.speak(said) in _NOT_HEARD
                 delivered = not shown
         except Exception as e:
             print(f"[WORKER] report_pending voice leg failed: {e}", flush=True)

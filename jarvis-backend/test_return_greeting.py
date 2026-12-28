@@ -59,8 +59,7 @@ from modules.contracts import DemandTier, Ev, Source, VoiceState, make_event  # 
 
 _checks = 0
 _fails: list[str] = []
-WELCOME_KAUSTAV = ("Welcome back, sir. I've been keeping the systems secure in your "
-                   "absence. Unlocking the interface now.")
+WELCOME_KAUSTAV = "Welcome back, sir. Unlocking the interface now."      # two sentences since M3B
 
 
 def check(cond, label):

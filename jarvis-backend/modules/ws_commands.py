@@ -109,6 +109,8 @@ def handle_command(websocket: Any, cmd: HudCommandPayload, deps: Deps) -> None:
                 deps.stop_audio()
             except Exception as exc:  # noqa: BLE001
                 _log.warn("stop_audio failed", error=f"{type(exc).__name__}: {exc}")
+        elif cmd.cmd == "ambient.dismiss" and absence_lock.desk_locked():
+            return                           # behind the lock there is no chip to click
         # ping/snapshot are answered locally only; everything else goes to the bus
         if cmd.cmd in ("ping", "snapshot"):
             return

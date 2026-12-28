@@ -6,8 +6,8 @@ import datetime
 import random
 import sensors
 from ambient_vision import shared_optical_cache
-from modules import absence_lock
-from modules.attention import ACTIVE_WITHIN_S, IDLE_AFTER_S, guest_in_view
+from modules import absence_lock, care_engine, phrasing, proactive_dedup
+from modules.attention import ACTIVE_WITHIN_S, guest_in_view
 from modules.config import get_settings
 from modules.contracts import (AlertPayload, Ev, Priority, Source, StimulusPayload,
                                VoiceState, make_event)
@@ -20,13 +20,13 @@ _plog = get_logger("PROACTIVE")
 OWNER_NAME = "KAUSTAV"
 #: Fixed persona lines (WP-4.1): a greeting never costs an LLM call.
 GREETING_LINES = ("Welcome back, Sir.", "Good to see you again, Sir.",
-                  "Welcome back, Sir. Everything is in order.")
+                  "Welcome back, Sir. At your service.")
 GREETING_TTL_S = 20.0
 #: An unnamed arrival followed by an "identified" inside this window is a return.
 RETURN_IDENTIFY_WINDOW_S = 120.0
 #: What a known person hears when they come back to the absence lock.
 _WELCOME_BACK = {
-    "KAUSTAV": "Welcome back, sir. I've been keeping the systems secure in your absence. Unlocking the interface now.",
+    "KAUSTAV": "Welcome back, sir. Unlocking the interface now.",
     "MOUSUMI": "Welcome back, Miss Mousumi. Unlocking the interface.",
     "KINSHUK": "Welcome back, Mr. Kinshuk. Unlocking the interface.",
 }
@@ -38,6 +38,10 @@ _WELCOME_BACK_OPEN = {
     "KINSHUK": "Welcome back, Mr. Kinshuk.",
 }
 CRITICAL_SUSTAIN_S = 60.0
+#: What he says when he has worked for two hours and just let go of the keyboard.
+BREAK_LINES = ("Two hours without a pause, sir. Might I suggest a brief recess?",
+               "Sir, you have been at it for two hours. A short break would do no harm.",
+               "Two hours and counting, sir. Even I collect my garbage now and then.")
 #: A due calendar reminder is TASK-class; if it cannot be spoken inside this it is stale.
 REMINDER_TTL_S = 120.0
 #: A local model / tool run is expected CPU load: the CPU sustain clock does not
@@ -104,6 +108,13 @@ def _default_queue_results(owner=OWNER_NAME):
     return task_queue.get_unreported_finished(owner)
 
 
+def _default_mark_reported(ids):
+    """He has been told of these; the next wake does not tell him again. Blocking sqlite."""
+    from modules import task_queue
+    for tid in ids:
+        task_queue.mark_reported(tid)
+
+
 class ProactiveAgent:
     """
     The autonomous background intelligence engine.
@@ -117,7 +128,7 @@ class ProactiveAgent:
     """
     def __init__(self, broadcast_callback, speak_callback, is_system_online_callback=None,
                  *, owner=OWNER_NAME, clock=time.monotonic, settings_fn=None,
-                 queue_results_fn=None, top_process_fn=None, rng=None,
+                 queue_results_fn=None, mark_reported_fn=None, top_process_fn=None, rng=None,
                  owner_at_desk_fn=None, desk_locked_fn=None, lock=None,
                  owner_match_age_fn=None):
         self.broadcast_callback = broadcast_callback
@@ -128,6 +139,7 @@ class ProactiveAgent:
         self._lock = lock if lock is not None else absence_lock.LOCK
         self._settings_fn = settings_fn or get_settings
         self._queue_results_fn = queue_results_fn or (lambda: _default_queue_results(self.owner))
+        self._mark_reported_fn = mark_reported_fn or _default_mark_reported
         self._top_process_fn = top_process_fn or _default_top_process
         self._rng = rng or random.Random()
         # event wiring (attach())
@@ -141,9 +153,9 @@ class ProactiveAgent:
         self._crit_fired = False
         self.is_running = False
         self.is_focus_mode_active = False
-        # Since when he has been at it without a break: the last pause at the keyboard,
-        # or the last time he was away. Not the uptime of this program.
-        self.session_start_time = time.time()
+        self._work = care_engine.WorkClock()     # how long he has been at it, hands on
+        self._left_t = None                      # when the desk was locked behind him
+        self._background = set()
         # Without an Orchestrator that has a budget the agent keeps its own count.
         self._own_budget = InterruptionBudget(clock=clock)
         
@@ -363,10 +375,14 @@ class ProactiveAgent:
     def _budget(self) -> InterruptionBudget:
         return getattr(self._orch, "budget", None) or self._own_budget
 
+    def _seen(self):
+        """What he is doing (attention.Attention), or None when nothing can tell."""
+        ask = getattr(self._orch, "attention", None)
+        return ask() if ask is not None else None
+
     def _idle_s(self):
         """Seconds since he touched the keyboard or the mouse. None: nothing can tell."""
-        ask = getattr(self._orch, "attention", None)
-        return getattr(ask(), "idle_s", None) if ask is not None else None
+        return getattr(self._seen(), "idle_s", None)
 
     def owner_active(self) -> bool:
         """Is there any sign of him at the desk? His hands on it in the last ten minutes, or
@@ -408,7 +424,7 @@ class ProactiveAgent:
             if hushed_while_absent(priority, kind) and self.owner_absent():
                 _plog.info("not spoken, he is away", kind=kind, text=repr(message[:60]))
                 return
-            framed = kind in ("proactive", "threshold")     # the others have frames of their own
+            framed = kind not in ("greeting", "absence", "intruder")     # these have frames of their own
             if framed:
                 await self._hud("speaking", message)
             await self.speak_callback(message)
@@ -432,23 +448,51 @@ class ProactiveAgent:
         if self.voice_state() != VoiceState.STANDBY:
             return None
         now = self._clock()
-        if self._last_greet_t is not None and (now - self._last_greet_t) < cfg.jarvis_greet_cooldown_s:
+        recently = self._last_greet_t is not None and (now - self._last_greet_t) < cfg.jarvis_greet_cooldown_s
+        news, tasks = await self._what_came_up(float(p.get("away_s") or 0.0))
+        if recently and not news:
             return None
-        text = greeting = self._rng.choice(GREETING_LINES)
+        greeting = self._rng.choice(GREETING_LINES)
+        text = news if recently else f"{greeting} {news}".strip()
+        self._last_greet_t = now
+        return self._greeting(text, greeting, tasks)
+
+    async def _what_came_up(self, away_s):
+        """(one sentence for all that came up while he was out, the tasks it mentions). Two
+        empty ones after a short absence: then a reminder that is still ahead of him is said
+        by the Orchestrator, and the rest is on his phone."""
+        if away_s < care_engine.CATCH_UP_AFTER_S:
+            return "", []
         try:
             items = await asyncio.to_thread(self._queue_results_fn)
         except Exception:  # noqa: BLE001
             items = []
         done = [i for i in (items or []) if not isinstance(i, dict) or i.get("status", "done") == "done"]
-        if done:
-            first = done[0].get("title") if isinstance(done[0], dict) else None
-            if len(done) == 1 and first:
-                text += f" While you were away, '{first}' completed."
-            else:
-                text += f" While you were away, {len(done)} queued tasks completed."
-        self._last_greet_t = now
-        return StimulusPayload(kind="greeting", say=text, cooldown_s=cfg.jarvis_greet_cooldown_s,
-                               private=text != greeting, public_say=greeting)
+        missed = getattr(self._orch, "take_missed", None)
+        return care_engine.while_you_were_away(missed() if missed else (), done, time.time()), done
+
+    def _greeting(self, text, greeting, tasks=()):
+        """(the stimulus, what to do once he has heard it). With a guest in view he is only
+        greeted, and the tasks stay to be reported."""
+        ids = [t["id"] for t in tasks if isinstance(t, dict) and t.get("id")]
+        return StimulusPayload(kind="greeting", say=text, private=text != greeting, public_say=greeting,
+                               cooldown_s=self._settings_fn().jarvis_greet_cooldown_s,
+                               hud=None if text == greeting else
+                               AlertPayload(level="info", title=text[:80], message=text)), ids
+
+    def _greet(self, stim, ids, key):
+        """The news is not held back by the cooldown of a "welcome back" from a while ago."""
+        evt = make_event(Ev.STIMULUS, Source.SYSTEM, stim, priority=Priority.PROACTIVE,
+                         ttl_s=GREETING_TTL_S, dedup_key=None if stim.private else key)
+        note = getattr(self._orch, "when_said", None)
+        if ids and note is not None:
+            note(evt.id, lambda: self._spawn(asyncio.to_thread(self._mark_reported_fn, ids)))
+        return self._publish(evt)
+
+    def _spawn(self, coro):
+        task = asyncio.ensure_future(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def _rule_critical(self, tele):
         """CPU/RAM critical sustained CRITICAL_SUSTAIN_S -> one alert; re-arms after recovery."""
@@ -457,9 +501,12 @@ class ProactiveAgent:
         # CPU load while the voice pipeline is THINKING/EXECUTING is expected: it
         # neither alerts nor accumulates (a window must be sustained OUTSIDE those
         # states). Memory exhaustion is real regardless, so RAM is never suppressed.
+        # M3B: a game or a render is expected load in the same way, and has a higher
+        # limit for memory. The disk and an intruder have no such excuse.
         cpu_hot = cpu >= CPU_CRITICAL_PCT
-        cpu_quiet = cpu_hot and self.voice_state() in CPU_SUPPRESSED_STATES
-        ram_hot = ram >= RAM_CRITICAL_PCT
+        seen = self._seen() if cpu_hot or ram >= RAM_CRITICAL_PCT else None
+        cpu_quiet = cpu_hot and (self.voice_state() in CPU_SUPPRESSED_STATES or care_engine.heavy_work(seen))
+        ram_hot = ram >= care_engine.ram_limit(seen, RAM_CRITICAL_PCT)
         crit = ((tele.get("status") == "CRITICAL" and not (cpu_quiet and not ram_hot))
                 or (cpu_hot and not cpu_quiet) or ram_hot)
         now = self._clock()
@@ -484,7 +531,7 @@ class ProactiveAgent:
                                cooldown_s=60.0, private=True,
                                public_say="I've completed a task you queued, Sir.")
 
-    async def _welcome_back(self, person: str, *, via: str) -> None:
+    async def _welcome_back(self, person: str, *, via: str, away_s: float = 0.0) -> None:
         """Lift the absence lock for a known person and greet them, once.
 
         Both doors use it: the presence event (as soon as the face is named)
@@ -503,6 +550,16 @@ class ProactiveAgent:
         await self.broadcast_callback({"status": "online", "message": "USER DETECTED. UNLOCKING UI.",
                                        "is_proactive": True, "unlock": True})
         line = (_WELCOME_BACK if locked else _WELCOME_BACK_OPEN)[person]
+        if self._left_t is not None:
+            away_s = max(away_s, self._clock() - self._left_t)
+        self._left_t = None
+        # What came up is his, and so is only told to him. It takes the place of the second
+        # sentence: he hears one line, not three in a row.
+        news, tasks = await self._what_came_up(away_s) if person == self.owner else ("", [])
+        if news and self._bus is not None:
+            greeting = _WELCOME_BACK_OPEN[person]
+            self._greet(*self._greeting(f"{greeting} {news}", greeting, tasks), "greeting:" + person)
+            return
         await self._say(line, kind="greeting", dedup_key="greeting:" + person,
                         ttl_s=GREETING_TTL_S,
                         cooldown_s=self._settings_fn().jarvis_greet_cooldown_s)
@@ -559,11 +616,11 @@ class ProactiveAgent:
         person = str(p.get("identity") or "").upper()
         if self.was_absent and person in _WELCOME_BACK:
             # The absence lock is up: lift it now, not at the next 60 s poll.
-            await self._welcome_back(person, via=p.get("via", "arrived"))
+            await self._welcome_back(person, via=p.get("via", "arrived"), away_s=float(p.get("away_s") or 0.0))
             return
-        stim = await self._rule_greeting(p)
-        if stim is not None:
-            self._emit(stim, Priority.PROACTIVE, GREETING_TTL_S, "greeting:" + self.owner)
+        said = await self._rule_greeting(p)
+        if said is not None:
+            self._greet(*said, "greeting:" + self.owner)
 
     async def _on_telemetry(self, evt):
         hit = self._rule_critical(evt.payload)
@@ -607,8 +664,27 @@ class ProactiveAgent:
             except Exception as e:
                 print(f"[PROACTIVE AGENT] Check cycle error: {e}", flush=True)
             
-            # Main loop interval: check every 60 seconds
-            await asyncio.sleep(60)
+            # Main loop interval: check every 60 seconds. In between he is looked at often
+            # enough to notice the moment he lets go of the keyboard.
+            for _ in range(12):
+                await asyncio.sleep(5)
+                try:
+                    await self._look()
+                except Exception as e:
+                    print(f"[PROACTIVE AGENT] Look error: {type(e).__name__}: {e}", flush=True)
+
+    async def _look(self):
+        """How long has he been at it, and is this a pause? The one moment to suggest a break
+        is when he has stopped by himself, and when it would be said and not just shown."""
+        idle = self._idle_s()
+        self._work.look(self._clock(), idle, here=not self.owner_absent())
+        if (not self._work.break_due(idle) or self.is_focus_mode_active or not self._welcome("low")
+                or (self.is_system_online_callback and not self.is_system_online_callback())):
+            return
+        may_speak = getattr(self._orch, "may_speak", None)
+        if may_speak is None or may_speak("break"):
+            await self._trigger_event(self._rng.choice(BREAK_LINES), kind="break")
+            self._work.suggested()
 
     async def _check_cycle(self):
         """Runs all environmental checks in priority order."""
@@ -701,7 +777,7 @@ class ProactiveAgent:
                 telemetry = await asyncio.to_thread(sensors.get_system_telemetry)
 
                 if telemetry["disk_percent"] > 90:
-                    message = f"Sir, disk utilisation has exceeded 90%. Only {telemetry['disk_free_gb']}GB remaining. I'd recommend some housekeeping."
+                    message = f"Sir, disk utilisation has exceeded 90%, with only {telemetry['disk_free_gb']}GB remaining. I'd recommend some housekeeping."
                     await self._trigger_event(message, critical=True, speak=online,
                                               dedup_key="threshold:disk")
                     self.last_health_alert_time = now
@@ -719,23 +795,9 @@ class ProactiveAgent:
         # with one event per cycle it would hold back the lock further down.
         absent = self.owner_absent(now)
         idle = self._idle_s()
-        if absent or (idle is not None and idle >= IDLE_AFTER_S):
-            self.session_start_time = now    # being away is the break it suggests
 
-        # ==========================================
-        # 2. WORK SESSION TIMER (Existing, improved)
-        # ==========================================
-        hours_active = (now - self.session_start_time) / 3600
-        if not self.is_focus_mode_active and hours_active > 2.0 and self._welcome("low"):
-            messages = [
-                "Pardon the interruption, sir, but you've been at this for over two hours. Even I run garbage collection periodically. Might I suggest a brief recess?",
-                "Sir, you've been working continuously for over two hours now. Your cognitive performance may benefit from a short break. Just a thought.",
-                "Two hours and counting, sir. I don't mean to nag, but your wellbeing is rather important to the continued operation of this household.",
-            ]
-            await self._trigger_event(random.choice(messages))
-            self.session_start_time = now  # Reset to avoid spamming
-            return
-            
+        # The break after two hours is suggested by `_look`, which looks more often.
+
         # ==========================================
         # 3. LATE NIGHT WELLNESS CHECK
         # ==========================================
@@ -746,11 +808,11 @@ class ProactiveAgent:
                 and now - self.last_late_night_nudge > self.late_night_cooldown
                 and self._budget.late_night_due()):
             late_messages = [
-                f"Sir, it is currently {datetime.datetime.now().strftime('%I:%M %p')}. I appreciate the dedication, but your body may have a dissenting opinion about this schedule.",
-                f"The time is {datetime.datetime.now().strftime('%I:%M %p')}, sir. I'm rather certain your circadian rhythm would prefer you horizontal at this hour.",
-                f"It's past {datetime.datetime.now().strftime('%I %p')}, sir. Even the most determined minds require rest. Shall I begin shutdown protocols?",
+                f"Sir, it is {datetime.datetime.now().strftime('%I:%M %p')}. Your body may have a dissenting opinion about this schedule.",
+                f"The time is {datetime.datetime.now().strftime('%I:%M %p')}, sir. Your circadian rhythm would prefer you horizontal.",
+                f"It's past {datetime.datetime.now().strftime('%I %p')}, sir. Even the most determined minds require rest.",
             ]
-            await self._trigger_event(random.choice(late_messages))
+            await self._trigger_event(random.choice(late_messages), kind="late_night")
             self.last_late_night_nudge = now
             self._budget.late_night_given()
             return
@@ -776,6 +838,7 @@ class ProactiveAgent:
                 await self._say(message, kind="absence", dedup_key="absence", ttl_s=30.0)
                 self.absence_notified = True
                 self.was_absent = True
+                self._left_t = self._clock()
                 return
             
             if not user_absent and self.was_absent:
@@ -855,8 +918,8 @@ class ProactiveAgent:
                 temp_delta = abs(current_weather["temp"] - self.last_weather["temp"])
                 if temp_delta >= 5:
                     direction = "risen" if current_weather["temp"] > self.last_weather["temp"] else "dropped"
-                    message = f"Sir, the temperature has {direction} significantly — now {current_weather['temp']}°C, a {temp_delta}° shift. You may want to adjust accordingly."
-                    await self._trigger_event(message)
+                    message = f"Sir, the temperature has {direction} to {current_weather['temp']}°C, a {temp_delta}° shift."
+                    await self._trigger_event(message, kind="weather")
                     self.last_weather = current_weather
                     return
                 
@@ -866,10 +929,10 @@ class ProactiveAgent:
                     new_cond = current_weather["condition"]
                     
                     if new_cond.lower() in ["rain", "thunderstorm", "drizzle"]:
-                        message = f"Weather advisory, sir. Conditions have shifted from {old_cond} to {new_cond}. You may want to ensure the windows are secured."
+                        message = f"Conditions have shifted from {old_cond} to {new_cond}, sir. You may want to see to the windows."
                     else:
-                        message = f"Weather update: conditions have changed from {old_cond} to {new_cond}. Currently {current_weather['temp']}°C."
-                    await self._trigger_event(message)
+                        message = f"Conditions have changed from {old_cond} to {new_cond}, sir. Currently {current_weather['temp']}°C."
+                    await self._trigger_event(message, kind="weather")
                     self.last_weather = current_weather
                     return
             
@@ -900,14 +963,15 @@ class ProactiveAgent:
         except Exception as e:
             print(f"[PROACTIVE AGENT] Phone alert failed: {e}", flush=True)
 
-    async def _trigger_event(self, message, *, critical=False, speak=True, dedup_key=None):
+    async def _trigger_event(self, message, *, critical=False, speak=True, dedup_key=None, kind="proactive"):
         """Hands a proactive message to the Orchestrator, which speaks it or shows it; the
         HUD is told "speaking" by whoever speaks. critical=True also sends it to the owner's
         phone when he is not at the desk; speak=False (standby) is a toast and nothing more."""
+        message = phrasing.tidy(message)
         print(f"\n[PROACTIVE AGENT] {message[:80]}...", flush=True)
         level = "warn" if critical else "info"
         if speak:
-            await self._say(message, kind="threshold" if critical else "proactive",
+            await self._say(message, kind="threshold" if critical else kind,
                             dedup_key=dedup_key, ttl_s=30.0,
                             cooldown_s=HEALTH_COOLDOWN_S if critical else 300.0, level=level)
         else:
@@ -921,10 +985,13 @@ class ScheduleDaemon(threading.Thread):
     """
     Zero-CPU Proactive Scheduler.
     Runs on a dedicated background thread, polling the calendar every 60 seconds
-    and triggering direct TTS alerts for events starting in 5 to 10 minutes.
+    and triggering direct TTS alerts for events starting within 10 minutes.
     """
-    def __init__(self, main_loop, active_user="KAUSTAV", is_online_fn=None):
+    def __init__(self, main_loop, active_user="KAUSTAV", is_online_fn=None, *,
+                 attention_fn=None, ledger=None):
         super().__init__(daemon=True)
+        self.attention_fn = attention_fn     # -> attention.Attention: is he absorbed in something?
+        self.ledger = ledger                 # proactive_dedup.Ledger: outlives a restart
         self.main_loop = main_loop
         self.active_user = active_user
         # Phase 4 item 11: () -> bool; when False (standby / user away) the
@@ -957,19 +1024,22 @@ class ScheduleDaemon(threading.Thread):
         except Exception:  # noqa: BLE001 -- legacy boot / tests
             return None
 
-    def _deliver_reminder(self, message, evt_id, online, speaker, public=""):
+    def _deliver_reminder(self, message, evt_id, online, speaker, public="", later="",
+                          subject="", starts_at=None):
         """One reminder, one line. With a bus the Orchestrator decides (a due
         reminder is TASK-class, deduped per event id): it waits for his turn to end, goes
-        to his phone if he leaves first, and says `public` when he is not alone. `speaker`
-        is only the no-bus fallback. The phone leg is kept for the away/standby case."""
+        to his phone if he leaves first or a game hides the HUD, and says `public` when he
+        is not alone. `speaker` is only the no-bus fallback. The phone leg is kept for the
+        away/standby case; there `later` is what he reads, because it stays true."""
         import asyncio
         bus = self._resolve_bus()
         published = False
         if bus is not None:
+            # With nobody here there is no toast: it would say "in 8 minutes" on his return.
+            hud = AlertPayload(level="info", title=message[:80], message=message) if online else None
             stim = StimulusPayload(kind="reminder", say=message, cooldown_s=1800.0,
-                                   private=True, public_say=public,
-                                   hud=AlertPayload(level="info", title=message[:80],
-                                                    message=message))
+                                   private=True, public_say=public, hud=hud, subject=subject or None,
+                                   starts_at=starts_at, later_say=later or None, mirrored=not online)
             try:
                 bus.publish_threadsafe(make_event(
                     Ev.STIMULUS, Source.SYSTEM, stim, priority=Priority.TASK,
@@ -980,14 +1050,21 @@ class ScheduleDaemon(threading.Thread):
         if published:
             if not online:
                 from modules.owner_notify import send_to_phone
-                asyncio.run_coroutine_threadsafe(send_to_phone(message), self.main_loop)
+                asyncio.run_coroutine_threadsafe(send_to_phone(later or message), self.main_loop)
         elif online:
             if guest_in_view(self.active_user):
                 message = public
             asyncio.run_coroutine_threadsafe(speaker.speak_text(message), self.main_loop)
         else:
             from modules.owner_notify import send_to_phone
-            asyncio.run_coroutine_threadsafe(send_to_phone(message), self.main_loop)
+            asyncio.run_coroutine_threadsafe(send_to_phone(later or message), self.main_loop)
+
+    def _starts_at(self, event):
+        """The start in seconds since 1970, from the event itself or from the minutes left."""
+        try:
+            return datetime.datetime.fromisoformat(str(event["start"]).replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError):
+            return time.time() + event["minutes_until"] * 60
 
     def _check_schedule(self):
         import speaker
@@ -1017,11 +1094,17 @@ class ScheduleDaemon(threading.Thread):
                 continue
                 
             mins = event['minutes_until']
-            if 5 <= mins <= 10 and evt_id not in self.notified_events:
-                # Prepare direct TTS
+            if 1 <= mins <= 10 and evt_id not in self.notified_events:
+                starts_at = self._starts_at(event)
+                told = proactive_dedup.key("reminder", evt_id, at=starts_at)
+                if self.ledger is not None and self.ledger.seen(told):
+                    self.notified_events.add(evt_id)     # said before this program was restarted
+                    continue
                 title = "Madam" if self.active_user == "MOUSUMI" else "Sir"
-                message = f"Pardon the interruption, {title}. Your '{event['summary']}' starts in {mins} minute{'s' if mins != 1 else ''}."
-                
+                line = care_engine.heads_up(event['summary'], mins, starts_at,
+                                            self.attention_fn and self.attention_fn(), title)
+                message = line.say
+
                 print(f"[SCHEDULE DAEMON] Triggering proactive alert: {message}", flush=True)
 
                 # Phase 4 item 11: reminders were desk-TTS-only — spoken to an
@@ -1032,10 +1115,12 @@ class ScheduleDaemon(threading.Thread):
                     online = self.is_online_fn() if self.is_online_fn else True
                 except Exception:
                     pass
-                self._deliver_reminder(message, evt_id, online, speaker,
-                                       f"You have an upcoming appointment shortly, {title}.")
+                self._deliver_reminder(message, evt_id, online, speaker, line.public, line.later,
+                                       " ".join(event['summary'].split()), starts_at)
 
                 # Mark as notified
                 self.notified_events.add(evt_id)
+                if self.ledger is not None:
+                    self.ledger.mark(told)
                 # Only announce one event at a time to prevent overlapping audio
                 return
