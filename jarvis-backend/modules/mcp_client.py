@@ -189,31 +189,24 @@ class _Tree:
     """The server, and whatever it starts, as one thing that can be ended."""
 
     def __init__(self, argv: list[str], env: dict, cwd: str) -> None:
-        pipes = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                     cwd=cwd, env=env, bufsize=0, shell=False)
         self._job: Any = None
         self._killed = False
         self._lock = threading.Lock()
         if not _WINDOWS:
-            self.proc = subprocess.Popen(argv, start_new_session=True, **pipes)
+            self.proc: Any = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=cwd, env=env, bufsize=0, shell=False, start_new_session=True)
             return
-        # It is born asleep (4 = CREATE_SUSPENDED) and put in the job before it can start
-        # anything of its own. Windows ends a job when its last handle goes, so also when
-        # J.A.R.V.I.S. is killed.
-        self.proc = subprocess.Popen(argv, creationflags=subprocess.CREATE_NO_WINDOW | 4, **pipes)
+        # It is born in the job. Windows ends a job when its last handle goes, so also when
+        # J.A.R.V.I.S. is killed, at whatever moment that is.
         try:
-            import psutil
-            import win32job
-            job = win32job.CreateJobObject(None, "")
-            limits = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
-            limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, limits)
-            win32job.AssignProcessToJobObject(job, int(self.proc._handle))
-            self._job = job
-            psutil.Process(self.proc.pid).resume()
-        except BaseException as exc:            # not under control: it does not run at all
-            self.kill()
-            raise OSError(f"it could not be put in a job object ({type(exc).__name__})") from exc
+            from modules import job_process
+            self._job = job_process.new_job()
+            self.proc = job_process.JobProcess(argv, env, cwd, self._job)
+        except (OSError, ValueError):
+            raise
+        except Exception as exc:                # not under control: it does not run at all
+            raise OSError(f"it could not be started in a job object ({type(exc).__name__})") from exc
 
     def kill(self) -> None:
         """End every process of it, now. As often as one likes, from any thread; only the first
@@ -230,8 +223,6 @@ class _Tree:
                     import win32job
                     win32job.TerminateJobObject(job, 1)
                     job.Close()
-                elif self.proc.poll() is None:
-                    self.proc.kill()
             except Exception:  # noqa: BLE001 -- it has ended by itself
                 pass
 
@@ -312,8 +303,11 @@ class StdioMcpClient:
 
     def _drop_folder(self) -> None:
         home, self._home = self._home, None
-        if home:
+        for _ in range(10):                     # not while one of them, about to end, still stands in it
+            if not home or not os.path.isdir(home):
+                return
             shutil.rmtree(home, ignore_errors=True)
+            time.sleep(0.02)
 
     def close(self) -> None:
         """Its input is closed, it has GRACE_S to end by itself, and then all of it is ended.

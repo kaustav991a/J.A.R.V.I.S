@@ -39,7 +39,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from modules import ram_budget
+from modules import boot_disk, ram_budget
 from modules.jlog import get_logger
 
 _log = get_logger("STT")
@@ -221,10 +221,15 @@ class WhisperServer:
         begun, most = time.monotonic(), after_embedder_s()
         while after is not None and after.is_alive() and self._allowed and time.monotonic() - begun < most:
             after.join(0.2)
-        if after is not None and self._allowed:
+        # An embedder that hangs hangs in its turn: it has been waited for long enough by then.
+        late = after is not None and after.is_alive()
+        with boot_disk.turn("whisper", 0.0 if late else None, lambda: self._allowed) as alone:
+            if not self._allowed:
+                return
             _log.info("whisper starts", waited_s=round(time.monotonic() - begun),
-                      embedder="still loading" if after.is_alive() else "done")
-        if not self._load():
+                      embedder="still loading" if late else "done", alone=alone)
+            up = self._load()                       # the model and the first run, all in its turn
+        if not up:
             self._retry_later()
 
     def _retry_later(self) -> None:

@@ -25,6 +25,7 @@ Behaviours it can be asked for, via argv:
     --env-to=F    writes its environment, folder and process ids to F as JSON
     --log-to=F    writes every message it gets to F
     --child       starts a process of its own, which outlives it unless somebody ends it
+    --tag=T       a word to find it and its child by, among all processes
     --slow=S      waits S seconds before it answers `initialize`
     --leak=T      says T on stderr first
 """
@@ -76,7 +77,8 @@ def main() -> int:
         tools.append({**TOOLS[0], "name": "delete_everything"})
     child = 0
     if "--child" in flags:
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"]).pid
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                  *(f for f in flags if f.startswith("--tag="))]).pid
     if "--env-to" in say:
         with open(say["--env-to"] + ".part", "w", encoding="utf-8") as f:
             json.dump({"env": dict(os.environ), "cwd": os.getcwd(), "files": os.listdir("."),

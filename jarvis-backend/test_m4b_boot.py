@@ -24,6 +24,8 @@ os.environ["JARVIS_TASKS_DB"] = os.path.join(os.environ["JARVIS_LOG_DIR"], "jarv
 from modules import absence_lock, config, soft_lock  # noqa: E402
 from modules import whisper_stt as ws  # noqa: E402
 
+# The stand-in, with a first answer that takes its time.
+w.PROGRAM = w.PROGRAM.replace('if asked and how == "hangs"', 'if not asked and how == "cold": time.sleep(1.2)\n        if asked and how == "hangs"')
 MAIN = ast.parse((w.HERE / "main.py").read_text(encoding="utf-8"))
 _checks, _fails = 0, []
 
@@ -116,11 +118,62 @@ def t_in_turns():
         ths[1].join(5)
         check(order[-1] == ("next", False) and time.monotonic() - t < 1.0, "one that hangs does not keep the next from being read")
         ths[0].join(5)
-        check(boot_disk._turn.acquire(timeout=1), "and gives the disk back")
-        boot_disk._turn.release()
+        with boot_disk.turn("after") as alone:
+            check(alone, "and gives the disk back")
     finally:
         boot_disk.WAIT_S = real
     check(60 <= real <= 300, f"three minutes at most ({real})")
+
+
+def holding(name):
+    """Somebody who reads the disk until he is told to stop."""
+    from modules import boot_disk
+    has, done = threading.Event(), threading.Event()
+
+    def run():
+        with boot_disk.turn(name):
+            has.set()
+            done.wait(30)
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    has.wait(5)
+    return th, done
+
+
+def free():
+    """Is the disk nobody's?"""
+    from modules import boot_disk
+    seen = []
+
+    def ask():
+        with boot_disk.turn("test", 0.0) as alone:
+            seen.append(alone)
+    th = threading.Thread(target=ask)
+    th.start()
+    th.join(5)
+    return seen == [True]
+
+
+def t_who_came_first():
+    from modules import boot_disk
+    order, ths = [], []
+    _, done = holding("first")
+
+    def read(name):
+        with boot_disk.turn(name):
+            order.append(name)
+    for name in "abcdef":
+        ths.append(threading.Thread(target=read, args=(name,), daemon=True))
+        ths[-1].start()
+        time.sleep(0.05)
+    done.set()
+    [th.join(5) for th in ths]
+    check(order == list("abcdef"), f"turns go to who asked first ({order})")
+    with boot_disk.turn("outer"):
+        with boot_disk.turn("inner") as alone:
+            check(alone, "one thing within another is still the same turn")
+        check(not free(), "and that turn goes on after it")
+    check(free(), "until it is over")
 
 
 def t_who_takes_a_turn():
@@ -202,6 +255,89 @@ def t_it_waits_for_a_cold_disk():
         d.server.stop()
         check(time.monotonic() - t < 1.0 and not d.server._thread.is_alive() and d.commands == [], "a shutdown meanwhile is not held up")
         done.set()
+
+
+def began(d):
+    """What the log says when Whisper starts."""
+    return next((x for x in d.log.getvalue().splitlines() if "whisper starts" in x), "")
+
+
+def t_whisper_takes_a_turn():
+    """The first boot with turns, desk-20261229-182203.log: Whisper was not in them, started
+    together with the hand control, and had not answered after 90 s."""
+    from modules import boot_disk
+    for name in ("hand control", "room camera"):
+        with desk() as d:
+            _, done = holding(name)
+            embedder, _ = loading(0)
+            d.server.start(after=embedder)
+            time.sleep(0.7)
+            check(d.commands == [] and d.guard == [], f"the embedder is done and {name} reads: nothing of Whisper is touched")
+            t = time.monotonic()
+            done.set()
+            check(until(lambda: d.commands) and time.monotonic() - t < 1.5, f"{name} is done: it starts at once ({time.monotonic() - t:.2f} s)")
+            check(until(d.server.ready) and "alone=True" in began(d), "with the disk to itself, and the log says so")
+    with desk(how="cold") as d:
+        d.server.start(after=loading(0)[0])
+        until(lambda: d.commands)
+        held = []
+        while not d.server.ready() and len(held) < 200:
+            held.append(not free())
+            time.sleep(0.03)
+        check(len(held) > 10 and all(held[:-1]), f"nobody else reads until its first run is over ({sum(held)} of {len(held)})")
+        check(until(free, 2), "then the next one may")
+    with desk() as d:
+        hand, seen = holding("hand control"), []
+
+        def camera():
+            with boot_disk.turn("room camera") as alone:
+                seen.append((alone, len(d.commands)))
+                time.sleep(0.3)
+                seen.append(len(d.commands))
+        th = threading.Thread(target=camera, daemon=True)
+        th.start()
+        time.sleep(0.1)
+        d.server.start(after=loading(0)[0])
+        time.sleep(0.3)
+        hand[1].set()
+        check(until(d.server.ready) and seen == [(True, 0), 0], f"a camera that waited before it goes before it ({seen})")
+
+
+def t_whisper_is_not_kept_for_ever():
+    from modules import boot_disk
+    real, boot_disk.WAIT_S = boot_disk.WAIT_S, 0.6
+    try:
+        with desk() as d:
+            _, done = holding("one that hangs")
+            t = time.monotonic()
+            d.server.start(after=loading(0)[0])
+            check(until(d.server.ready) and time.monotonic() - t > 0.5 and "alone=False" in began(d), "a reader that hangs is waited for that long, and then no more")
+            done.set()
+    finally:
+        boot_disk.WAIT_S = real
+    with desk() as d:
+        embedder, done = holding("embedder")
+        d.server.start(after=embedder)
+        time.sleep(0.3)
+        d.ahead[0] = 601
+        check(until(d.server.ready) and "still loading" in began(d), "an embedder that hangs in its turn is not waited for twice")
+        done.set()
+    with desk() as d:
+        _, done = holding("hand control")
+        d.server.start(after=loading(0)[0])
+        time.sleep(0.3)
+        t = time.monotonic()
+        d.server.stop()
+        check(time.monotonic() - t < 1.0 and not d.server._thread.is_alive() and d.commands == d.guard == [], "a shutdown while it waits is not held up, and starts nothing")
+        done.set()
+        check(until(free, 2), "nor does it keep its place")
+    with desk(how="dies") as d:
+        d.server.start(after=loading(0)[0])
+        d.wait()
+        timers = [x for x in threading.enumerate() if x.name == "stt-whisper-retry"]
+        check(len(timers) == 1 and timers[0].interval == 300 and until(free, 2), "a start that fails gives the disk back, and is tried again after 300 s")
+    check(ws.WARM_UP_S == 60 and ws.ANSWER_S == 8 and ws.RETRY_S == 300, "60 s for the first run, 8 s for a clip, 300 s until the next try")
+    check(ws.START_S + ws.WARM_UP_S < boot_disk.WAIT_S, "a camera waits longer than Whisper can take")
 
 
 def t_the_setting():

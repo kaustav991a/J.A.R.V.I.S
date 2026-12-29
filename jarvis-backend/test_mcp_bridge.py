@@ -58,8 +58,11 @@ def run(coro):
 
 
 def tmpfile(text):
+    import atexit
+    import shutil
     import tempfile
     path = Path(tempfile.mkdtemp(prefix="jarvis-mcp-")) / "mcp_servers.json"
+    atexit.register(shutil.rmtree, path.parent, ignore_errors=True)
     path.write_text(text, encoding="utf-8")
     return path
 

@@ -38,7 +38,7 @@ from modules.agent_search import CompositeRegistry  # noqa: E402
 from modules.tool_calls import ToolCall, ToolTurn  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-FAKE = [sys.executable, str(HERE / "test_mcp_server_fake.py")]
+FAKE = [sys.executable, str(HERE / "test_mcp_server_fake.py"), f"--tag={TMP.name}"]
 WINDOWS = os.name == "nt"
 SECRETS = {"GROQ_API_KEY": "gsk_madeup0123456789abcdef", "BRIDGE_SECRET": "made-up-bridge-77aa",
            "SYNC_SEAL_KEY": "made-up-seal-88bb", "TELEGRAM_BOT_TOKEN": "123456789:made-up-telegram-99cc"}
@@ -117,6 +117,17 @@ def got(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
+def ours():
+    """Every process of this machine that was started by a test in here: all of them have the
+    name of TMP on their command line. Not a list kept here, which could miss the one that matters."""
+    found = []
+    for p in psutil.process_iter():
+        with contextlib.suppress(psutil.Error):
+            if p.pid != os.getpid() and TMP.name in " ".join(p.cmdline()):
+                found.append(p)
+    return found
+
+
 def gone(*pids, wait=3.0):
     """Are all of these processes over? What is left is ended here, so that a failed check leaves nothing."""
     end = time.monotonic() + wait
@@ -164,6 +175,20 @@ def t_nor_from_the_folder_it_starts_in():
         check(reg.ok and Path(written(out)["cwd"]).name == "clean", "another folder that its entry names is used")
 
 
+def t_words_arrive_as_they_were():
+    """The process is made without subprocess.Popen on Windows, so this is ours to get right."""
+    folder, out = TMP / "my caf\u00e9 \U0001f600", file("env.json")
+    folder.mkdir()
+    told = {"NOTE": "caf\u00e9 \U0001f600 a=b", "EMPTY": "", "lower": "x"}
+    with bridge(f"--env-to={out}", "D:/my notes/", env=told, cwd=str(folder)) as reg:
+        got_ = written(out)
+        env = {k.upper(): v for k, v in got_["env"].items()}
+        check(reg.ok and all(env.get(k.upper()) == v for k, v in told.items()), "every letter of a variable, and an empty one")
+        check(Path(got_.get("cwd", ".")).name == folder.name, "and of a folder")
+    with bridge(env={"NOTE": "a\0GROQ_API_KEY=x"}) as reg:
+        check(not reg.ok and "null" in reg.failures["fake"], f"one variable cannot be two ({reg.failures.get('fake')!r})")
+
+
 # ── 2. what may be started ──────────────────────────────────────────────────
 def refused(command):
     client = mc.StdioMcpClient(name="fake", command=command, startup_timeout=3.0)
@@ -179,10 +204,10 @@ def refused(command):
 def t_only_approved_programs():
     script = FAKE[1]
     started = []
-    real = subprocess.Popen
+    real = mc._Tree
 
-    def popen(*a, **k):
-        started.append(a[0] if a else k.get("args"))
+    def tree(argv, _env, _cwd):
+        started.append(argv)
         raise OSError("not in this test")
     npx = TMP / "bin"
     npx.mkdir()
@@ -199,7 +224,7 @@ def t_only_approved_programs():
     for mark in "&|<>^%!;$`\"\n":
         bad[f"a {mark!r}"] = ["npx", "-y", "a@1.2.3", f"D:/notes{mark}calc"]
     with environ(PATH=str(npx) + os.pathsep + os.environ["PATH"]):
-        with swapped(subprocess, Popen=popen):
+        with swapped(mc, _Tree=tree):
             for what, command in bad.items():
                 before = len(started)
                 why = refused(command)
@@ -211,7 +236,7 @@ def t_only_approved_programs():
                 check(len(started) == 1 and os.path.isabs(started[0][0]) and list(started[0][1:]) == command[1:], f"{what}: started by its full path, the rest as it was")
             with swapped(os.path, isfile=lambda _p: True):
                 check("on this machine" in refused(bad["a folder on another machine"]), "a program on another machine is refused also when it is there")
-        check(subprocess.Popen is real, "(put back)")
+        check(mc._Tree is real, "(put back)")
 
 
 def t_the_path_and_nothing_else_is_searched():
@@ -236,7 +261,7 @@ def t_the_path_and_nothing_else_is_searched():
             with bridge() as reg:
                 reg.close()
                 e = entry()
-                e["command"] = ["npx", "-y", "@scope/fake@1.2.3", "D:/my notes", f"--env-to={out}", "--child"]
+                e["command"] = ["npx", "-y", "@scope/fake@1.2.3", "D:/my notes", f"--env-to={out}", "--child", FAKE[2]]
                 check(reg.connect(e), f"npx is a batch file on Windows, and it works ({reg.failures})")
                 told = written(out)
                 check(ask(reg, text="hello") == "hello", "end to end")
@@ -537,6 +562,7 @@ def t_every_other_end():
     out = file("env.json")
     with bridge("--child", f"--env-to={out}") as reg:
         told, t = written(out), time.monotonic()
+        check({told["pid"], told["child"]} <= {p.pid for p in ours()}, "(ours() finds a server and what it started)")
         reg.close()
         check(time.monotonic() - t < 3 and gone(told["pid"], told["child"]), "a shutdown ends both")
     if not WINDOWS:
@@ -558,6 +584,47 @@ def t_every_other_end():
     check(gone(told["pid"], told["child"]), "J.A.R.V.I.S. is killed and cleans up nothing: Windows does")
     host.wait(5)
     host.stdout.close()
+
+
+KILLED = """
+import sys, psutil
+from modules import mcp_client as mc
+at, me, seen = int(sys.argv[1]), psutil.Process(), []
+def end():
+    print(me.children()[0].pid, len(seen), flush=True)
+    me.kill()
+def line(frame, event, arg):
+    if event == "line" and (seen or me.children()):
+        seen.append(frame.f_lineno)
+        if len(seen) > at:
+            end()
+    return line
+def call(frame, event, arg):
+    return line if frame.f_code.co_qualname in ("_Tree.__init__", "JobProcess.__init__") else None
+sys.settrace(call)
+mc.StdioMcpClient(name="fake", command=sys.argv[2:]).start()
+end()
+"""
+
+
+def t_killed_at_any_moment_of_a_start():
+    """PID 23228, 2026-12-29: a mutation run ended this harness between the start of a server
+    and its place in a job object. It had been started asleep, so it slept until it was found.
+    Here J.A.R.V.I.S. is killed on the first line that runs once there is a server, on the
+    second, and so on, and once it is up."""
+    if not WINDOWS:
+        return
+    hosts = {at: subprocess.Popen([sys.executable, "-c", KILLED, str(at), *FAKE, "--child"], stdout=subprocess.PIPE, cwd=str(HERE))
+             for at in (0, 1, 2, 5, 7, 999)}
+    for at, host in hosts.items():
+        try:
+            pid, lines = map(int, host.communicate(timeout=40)[0].split())
+        except (ValueError, subprocess.TimeoutExpired):
+            host.kill()
+            check(False, f"(line {at}: the host did not get that far)")
+            continue
+        check(gone(pid), f"killed {'on line ' + str(lines) + ' after' if at < 999 else 'when all is up, long after'} its birth: the server ends too")
+    check(ours() == [], f"with all it started ({[p.pid for p in ours()]})")
 
 
 # ── 8. what it says ─────────────────────────────────────────────────────────
@@ -627,12 +694,21 @@ def t_he_can_be_asked():
 
 if __name__ == "__main__":
     only = sys.argv[1:]
-    for _name, _f in [(n, f) for n, f in list(globals().items()) if n.startswith("t_") and (not only or n in only)]:
-        try:
-            _f()
-        except Exception:  # noqa: BLE001
-            check(False, f"{_name} raised")
-            traceback.print_exc(file=sys.__stdout__)
+    try:
+        for _name, _f in [(n, f) for n, f in list(globals().items()) if n.startswith("t_") and (not only or n in only)]:
+            try:
+                _f()
+            except Exception:  # noqa: BLE001
+                check(False, f"{_name} raised")
+                traceback.print_exc(file=sys.__stdout__)
+    finally:                                    # also when somebody presses Ctrl+C
+        _end = time.monotonic() + 3
+        while (_left := ours()) and time.monotonic() < _end:
+            time.sleep(0.05)
+        check(_left == [], f"0 orphans: no server and nothing a server started is left ({len(_left)})")
+        for _p in _left:
+            print("LEFT", _p.pid, " ".join(_p.cmdline())[-200:], file=sys.__stdout__)
+            _p.kill()
     print(f"\n{_checks - len(_fails)}/{_checks} passed.")
     sys.stdout.flush()
     import shutil
