@@ -258,6 +258,8 @@ def main() -> int:
     # rows in it. Every harness gets a throwaway log dir instead.
     log_dir = tempfile.TemporaryDirectory(prefix="jarvis-suite-logs-", ignore_cleanup_errors=True)
     _CHILD_ENV["JARVIS_LOG_DIR"] = log_dir.name
+    # Importing modules/task_queue.py opens the task database: not the desk's own.
+    _CHILD_ENV["JARVIS_TASKS_DB"] = os.path.join(log_dir.name, "jarvis_tasks.db")
     live_before = _live_logs()
 
     missing = [h for h in HARNESSES if not (HERE / h).exists()]

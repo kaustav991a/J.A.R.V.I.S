@@ -284,7 +284,7 @@ def t_the_list_behind_a_lock():
     from fastapi.responses import JSONResponse
     from fastapi.testclient import TestClient
     app = FastAPI()
-    body = [n for n in MAIN.body if getattr(n, "name", None) in ("list_tasks", "cancel_task", "_refused_while_locked")]
+    body = [n for n in MAIN.body if getattr(n, "name", None) in ("list_tasks", "cancel_task", "_task_db", "_refused_while_locked")]
     ns = {"app": app, "asyncio": asyncio, "task_queue": q, "JSONResponse": JSONResponse, "Request": __import__("fastapi").Request}
     exec(compile(ast.Module(body=body, type_ignores=[]), "main.py", "exec"), ns)
 

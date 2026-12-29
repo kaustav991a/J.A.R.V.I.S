@@ -128,7 +128,9 @@ async def t_hidden_reminder():
         r.seen["fullscreen"] = False
         await r.ticks(1)
         check(r.said == [], "...nor when he goes straight back")
-        await r.ticks(5)
+        await r.ticks(10)
+        check(r.said == [], f"...nor in the first eleven seconds (M4A.1: it was two) ({r.said})")
+        await r.ticks(4)
         check(r.said == ["Your 'Dentist' starts at 3:07 PM, Sir."], f"the game is over: once, and still true ({r.said})")
         await r.ticks(120)
         check(len(r.said) == 1 and len(r.phone) == 1, f"...and never again ({r.said}, {r.phone})")
@@ -144,7 +146,7 @@ async def t_hidden_reminder():
         await r.ticks(30)
         check(r.said == [], "the window is small again and the call goes on: silent")
         r.seen["in_call"] = False
-        await r.ticks(5)
+        await r.ticks(15)
         check(len(r.said) == 1, f"...and after the call he hears it ({r.said})")
     with Care(at(15), fullscreen=True) as r:
         await r.remind()
@@ -157,7 +159,7 @@ async def t_hidden_reminder():
     with Care(at(15), fullscreen=True) as r:
         await r.remind("Oncology follow-up")
         r.seen.update(fullscreen=False, guest_present=True)
-        await r.ticks(5)
+        await r.ticks(15)
         check(len(r.said) == 1 and "Oncology" not in r.said[0] and "appointment" in r.said[0],
               f"a guest hears that there is something, not what ({r.said})")
     with Care(at(1), fullscreen=True) as r:
@@ -183,7 +185,7 @@ async def t_hidden_reminder():
         r.orch._on_missed = no_route
         await r.remind()
         r.seen["fullscreen"] = False
-        await r.ticks(5)
+        await r.ticks(15)
         check(len(failing) == 1 and len(r.said) == 1, f"a phone that cannot be reached costs him nothing here ({r.said})")
 
 
@@ -399,7 +401,7 @@ async def t_restraint():
     for exe, idle, want in (("blender.exe", 2.0, True), ("resolve.exe", 900.0, True), ("excel.exe", 2.0, False),
                             ("code.exe", 2.0, False), ("game.exe", 2.0, True)):
         s = AttentionSensor(owner="K", window_fn=lambda: Window(exe, "x", "", exe == "game.exe"), idle_fn=lambda: idle,
-                            mic_fn=lambda: (), meeting_fn=lambda: False, guest_fn=lambda: False).snapshot()
+                            mic_fn=lambda: (), meeting_fn=lambda: False, guest_fn=lambda: (None, None)).snapshot()
         check(getattr(s, "heavy_work", None) is want, f"{exe} after {idle:.0f} s: heavy is {want}")
 
 

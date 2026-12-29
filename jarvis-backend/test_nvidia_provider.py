@@ -301,10 +301,18 @@ def test_the_provider_is_registered_where_the_dispatch_reads_it():
           f"TOOL_PROVIDERS names it: {tc.TOOL_PROVIDERS}")
     check(tc.TOOL_PROVIDERS[-1] == "nvidia",
           "...last, behind the measured ones")
-    src = (HERE / "modules" / "llm_router.py").read_text(encoding="utf-8")
-    check('elif name == "nvidia":' in src,
-          "and the dispatch actually has a branch for it — a provider in the "
-          "list with no branch fails as 'cannot serve tool calls'")
+    real = r._tool_call_nvidia
+    r._tool_call_nvidia = lambda *a: tc.ToolTurn(ok=True, provider="nvidia", text="served")
+    try:
+        turn = r.universal_tool_call([{"role": "user", "content": "x"}],
+                                      [{"name": "t", "description": "d",
+                                        "input_schema": {"type": "object", "properties": {}}}],
+                                      provider="nvidia")
+    finally:
+        r._tool_call_nvidia = real
+    check(turn.ok and turn.provider == "nvidia",
+          "and the dispatch actually reaches it — a provider in the list it does "
+          f"not know fails as 'cannot serve tool calls' ({turn.error})")
 
 
 def test_the_chat_dispatch_has_its_branch_too():
@@ -312,8 +320,16 @@ def test_the_chat_dispatch_has_its_branch_too():
     body = src.split("def universal_llm_call(")[1].split("\ndef ")[0]
     check("_call_nvidia(" in body,
           "the chat dispatch calls it, so a routed turn is not silently dropped")
-    check("_reset_cloud_breaker(name)" in body.split("_call_nvidia(")[1][:200],
-          "...and a success closes its circuit breaker like every other leg")
+    real = r._call_nvidia, r._route_order
+    r._call_nvidia, r._route_order = (lambda *a, **k: "served"), (lambda *a, **k: ["nvidia"])
+    r._cloud_down_until["nvidia"] = r.time.monotonic() + 60.0
+    try:
+        said = r.universal_llm_call([{"role": "user", "content": "x"}])
+        check(said == "served" and "nvidia" not in r._cloud_down_until,
+              "...and a success closes its circuit breaker like every other leg")
+    finally:
+        r._call_nvidia, r._route_order = real
+        r._cloud_down_until.pop("nvidia", None)
 
 
 def test_the_measurement_is_recorded_beside_the_list_it_decided():

@@ -7,7 +7,8 @@ the calendar event that is running, and who the camera sees.
 
 PRIVACY. A window title is read here to tell a call from a web page, and it stops
 here. What leaves is `Attention`: a category out of eight words, booleans and a
-number of seconds. `AmbientStatePayload` refuses any other field.
+number of seconds. `AmbientStatePayload` refuses any other field, and the log line
+about a change of focus names two categories.
 
 Nothing here touches the network, the disk or a model, and every probe that fails
 answers "I do not know" instead of raising. Off Windows they all answer that.
@@ -15,6 +16,7 @@ answers "I do not know" instead of raising. Off Windows they all answer that.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import sys
 import threading
@@ -31,6 +33,11 @@ IDLE_AFTER_S = 300.0         # no key and no mouse for this long: he is not work
 ACTIVE_WITHIN_S = 600.0      # ...and for this long: he is probably not at the desk
 GUEST_LINGER_S = 120.0       # a guest who looks away has not left
 SAMPLE_EVERY_S = 5.0
+#: Camera reads in a row. One odd look at a badly lit face is not a guest, and three looks at
+#: him alone end the linger: run 020631 had two false guests in a dark room, two minutes each.
+GUEST_READS = 2
+OWNER_READS = 3
+CAMERA_READ_S = 4.5          # the sampler looks every 5 s, now and then a little early
 
 CALL_APPS = frozenset({"zoom.exe", "teams.exe", "ms-teams.exe", "skype.exe", "webex.exe", "ciscocollabhost.exe",
                        "discord.exe", "slack.exe", "whatsapp.exe", "whatsapp.root.exe", "telegram.exe"})
@@ -67,12 +74,30 @@ _HUD_TITLE = re.compile(r"^j\.a\.r\.v\.i\.s\b", re.I)
 _HUD_HOSTS = BROWSERS | {"electron.exe", "j.a.r.v.i.s. hud.exe"}
 
 
+#: Programs whose windows fill a screen without being a film or a game: the shell's own (the
+#: Alt+Tab picture is one), and J.A.R.V.I.S.'s overlays, which are Python windows.
+_BACKDROPS = frozenset({"explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "textinputhost.exe",
+                        "shellexperiencehost.exe", "lockapp.exe", "logonui.exe", "python.exe", "pythonw.exe"})
+_DESKTOP_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+
+
 class Window(NamedTuple):
     """The window in focus. It does not leave this module."""
     exe: str = ""
     title: str = ""
     path: str = ""
     fills_screen: bool = False
+    behind: bool = False         # a film or a game fills a monitor, whatever has the focus
+
+
+class Pane(NamedTuple):
+    """A window as large as its monitor's work area, from the scan."""
+    rect: tuple
+    monitor: tuple
+    work: tuple                  # the monitor without its taskbar
+    has_caption: bool = False
+    backdrop: bool = False       # the shell's, or J.A.R.V.I.S.'s own
+    focused: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,11 +176,32 @@ def elapsed_ms(now: int, then: int) -> int:
     return (int(now) - int(then)) & 0xFFFFFFFF
 
 
-def fills_screen() -> bool:
-    """Does the window in focus cover its whole monitor without a title bar? That is a
-    game, a film or a slide show; a maximised window keeps its caption."""
+def is_backdrop(exe: str, title: str = "") -> bool:
+    return exe.lower() in _BACKDROPS or is_own_hud(Window(exe, title))
+
+
+def screen_filled(panes: "Iterable[Pane]") -> bool:
+    """`panes` from the top down. Does a window without a title bar fill a monitor, with
+    nothing in front of it but small windows, the shell and J.A.R.V.I.S. himself?
+
+    A game behind a maximised editor does not count: he left it, and is working."""
+    hidden = set()
+    for p in panes:
+        if p.backdrop or p.monitor in hidden:
+            continue
+        if covers(p.rect, p.monitor, p.has_caption):
+            return True
+        hidden.add(p.monitor)
+    return False
+
+
+def panes(titles: bool = True) -> "list[Pane]":
+    """Every visible window as large as its monitor's work area, topmost first. About 1 ms;
+    empty off Windows or when Windows does not answer. A browser's title is compared with the
+    HUD's and dropped; `titles=False` does not even read it."""
     if sys.platform != "win32":
-        return False
+        return []
+    out: "list[Pane]" = []
     try:
         import ctypes
         from ctypes import wintypes
@@ -172,24 +218,50 @@ def fills_screen() -> bool:
         user32.MonitorFromWindow.restype = ctypes.c_void_p
         user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, wintypes.DWORD]
         user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Monitor)]
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return False
-        name = ctypes.create_unicode_buffer(64)
-        user32.GetClassNameW(hwnd, name, 64)
-        if name.value in ("Progman", "WorkerW", "Shell_TrayWnd"):    # the desktop itself
-            return False
-        rect, info = wintypes.RECT(), _Monitor()
-        info.cbSize = ctypes.sizeof(_Monitor)
-        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)) or not user32.GetMonitorInfoW(
-                user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
-            return False
-        has_caption = (user32.GetWindowLongW(hwnd, -16) & 0x00C00000) == 0x00C00000
-        m = info.rcMonitor
-        return covers((rect.left, rect.top, rect.right, rect.bottom), (m.left, m.top, m.right, m.bottom),
-                      has_caption)
+        user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        dwm = ctypes.WinDLL("dwmapi")
+        dwm.DwmGetWindowAttribute.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        in_focus = user32.GetForegroundWindow()
+        sides = lambda r: (r.left, r.top, r.right, r.bottom)  # noqa: E731
+
+        def look(hwnd: int, _: int) -> bool:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            rect, info = wintypes.RECT(), _Monitor()
+            info.cbSize = ctypes.sizeof(_Monitor)
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)) or not user32.GetMonitorInfoW(
+                    user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
+                return True
+            if not covers(sides(rect), sides(info.rcWork), False):
+                return True
+            # 0x080000A0: clicks go through it, it cannot take the focus, or it is a tool window.
+            cloaked, kind = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+            dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)
+            user32.GetClassNameW(hwnd, kind, 64)
+            if cloaked.value or user32.GetWindowLongW(hwnd, -20) & 0x080000A0 or kind.value in _DESKTOP_CLASSES:
+                return True
+            pid, exe, title = wintypes.DWORD(), "", ctypes.create_unicode_buffer(64)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == os.getpid():               # his own; asking it for a title could block
+                return True
+            try:
+                import psutil
+                exe = psutil.Process(pid.value).name()
+            except Exception:                          # noqa: BLE001 -- a protected game has no name
+                pass
+            if titles and exe.lower() in _HUD_HOSTS:
+                user32.GetWindowTextW(hwnd, title, 64)
+            out.append(Pane(sides(rect), sides(info.rcMonitor), sides(info.rcWork),
+                            (user32.GetWindowLongW(hwnd, -16) & 0x00C00000) == 0x00C00000,
+                            is_backdrop(exe, title.value), hwnd == in_focus))
+            return True
+
+        user32.EnumWindows(ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, wintypes.LPARAM)(look), 0)
     except Exception:                                  # noqa: BLE001
-        return False
+        return []
+    return out
 
 
 def covers(rect, monitor, has_caption: bool) -> bool:
@@ -198,12 +270,15 @@ def covers(rect, monitor, has_caption: bool) -> bool:
 
 
 def foreground() -> Window:
-    """The window `screen_context` already knows about, and whether it fills the screen.
-    A private window comes back without its name, and stays that way."""
+    """The window `screen_context` already knows about, whether it fills the screen, and
+    whether another one behind it does. A private window comes back without its name, and
+    stays that way."""
     from modules import screen_context
     snap = screen_context.current_context(probe=True)
+    big = panes(titles=snap is not None)
+    fills = any(p.focused and not p.backdrop and covers(p.rect, p.monitor, p.has_caption) for p in big)
     if snap is None:                                   # switched off by him: only the shape is read
-        return Window(fills_screen=fills_screen())
+        return Window(fills_screen=fills, behind=screen_filled(big))
     p, path = snap.payload, ""
     if p.pid and p.exe.lower() not in _HUD_HOSTS:
         try:
@@ -211,7 +286,7 @@ def foreground() -> Window:
             path = psutil.Process(p.pid).exe()
         except Exception:                              # noqa: BLE001 -- a protected process
             path = ""
-    return Window(p.exe, "" if p.excluded else p.title, path, fills_screen())
+    return Window(p.exe, "" if p.excluded else p.title, path, fills, screen_filled(big))
 
 
 _MIC_KEY = (r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone")
@@ -274,6 +349,23 @@ def guest_in_view(owner: str) -> bool:
         return False
 
 
+def camera_look(owner: str) -> "tuple[Optional[str], Any]":
+    """("guest"; "owner" when he is there alone; None when nobody is, or nobody looks),
+    and which picture says so. A picture that is None is a live reading."""
+    ambient, cache = sys.modules.get("ambient_vision"), {}
+    try:
+        if ambient is not None and ambient.vision_is_fresh():
+            cache = ambient.shared_optical_cache
+    except Exception:                                  # noqa: BLE001 -- the other camera still counts
+        pass
+    hands = getattr(sys.modules.get("gesture_daemon"), "gesture_state", None) or {}
+    if guest_in_view(owner):
+        return "guest", None if hands.get("stranger") else cache.get("last_updated")
+    if hands.get("owner"):
+        return "owner", None
+    return ("owner", cache.get("last_updated")) if cache.get("people_in_view") else (None, None)
+
+
 def meeting_now() -> bool:
     """Is a calendar event running? The schedule daemon's last look, no request."""
     calendar = sys.modules.get("modules.calendar_agent")
@@ -293,13 +385,17 @@ class AttentionSensor:
                  idle_fn: Callable[[], Optional[float]] = idle_seconds,
                  mic_fn: Callable[[], Iterable[str]] = mic_users,
                  meeting_fn: Callable[[], bool] = meeting_now,
-                 guest_fn: Optional[Callable[[], bool]] = None,
+                 guest_fn: "Optional[Callable[[], tuple[Optional[str], Any]]]" = None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._focus, self._window, self._idle = focus_fn, window_fn, idle_fn
         self._mic, self._meeting = mic_fn, meeting_fn
-        self._guest = guest_fn or (lambda: guest_in_view(owner))
+        self._guest = guest_fn or (lambda: camera_look(owner))
         self._clock = clock
         self._guest_seen: Optional[float] = None
+        self._looked: "tuple[float, Any]" = (float("-inf"), None)      # the last read: when, which picture
+        self._in_a_row: "tuple[Optional[str], int]" = (None, 0)
+        self._counting = threading.Lock()
+        self._focused: "Optional[tuple[str, bool]]" = None
         self._broken: "set[str]" = set()
 
     def _ask(self, name: str, probe: Callable[[], Any], unknown: Any) -> Any:
@@ -313,10 +409,27 @@ class AttentionSensor:
             return unknown
 
     def _guest_present(self) -> bool:
-        now = self._clock()
-        if self._ask("guest", self._guest, False):
-            self._guest_seen = now
-        return self._guest_seen is not None and now - self._guest_seen <= GUEST_LINGER_S
+        """Asked at every decision, but a camera read counts once: a picture already seen, or
+        a live reading taken a moment ago, says nothing new."""
+        who, picture = self._ask("guest", self._guest, (None, None))
+        with self._counting:
+            now = self._clock()
+            when, before = self._looked
+            if now - when >= CAMERA_READ_S and (picture is None or picture != before):
+                self._looked = (now, picture)
+                same, n = self._in_a_row
+                self._in_a_row = (who, n + 1 if who == same else 1)
+                if who == "guest" and self._in_a_row[1] >= GUEST_READS:
+                    self._guest_seen = now
+                elif who == "owner" and self._in_a_row[1] >= OWNER_READS:
+                    self._guest_seen = None
+            return self._guest_seen is not None and now - self._guest_seen <= GUEST_LINGER_S
+
+    def _note_focus(self, category: str, fullscreen: bool) -> None:
+        """What had the focus when a silence ended was nowhere in the log of run 020631."""
+        was, self._focused = self._focused, (category, fullscreen)
+        if was is not None and was != self._focused:
+            _log.info("focus moved", was=was[0], now=category, fullscreen=fullscreen)
 
     def snapshot(self) -> Attention:
         win = self._ask("window", self._window, Window())
@@ -324,12 +437,13 @@ class AttentionSensor:
         category = categorise(win)
         in_call = (bool(_CALL_TITLE.search(win.title)) and category == "call") or \
             holds_a_call(self._ask("mic", self._mic, ()))
-        fullscreen = win.fills_screen and not is_own_hud(win)
+        fullscreen = (win.fills_screen and not is_own_hud(win)) or win.behind
         gaming = category == "gaming"
         heavy = gaming or (category == "creative" and win.exe.lower() not in _OFFICE)
         # Somebody who watches a film or sits in a call touches nothing for an hour.
         if idle is not None and idle >= IDLE_AFTER_S and not (fullscreen or in_call or category == "media"):
             category = "idle"
+        self._note_focus(category, fullscreen)
         return Attention(
             app_category=category, fullscreen=fullscreen, gaming=gaming, in_call=in_call,
             in_meeting=bool(self._ask("meeting", self._meeting, False)),

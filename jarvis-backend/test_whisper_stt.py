@@ -381,9 +381,9 @@ def t_wiring():
             check(True, "without the server it raises")
     check("faster_whisper" not in (HERE / "modules" / "local_stt.py").read_text(encoding="utf-8"), "the package that was never there is not asked for")
     life = next(n for n in ast.parse((HERE / "main.py").read_text(encoding="utf-8")).body if getattr(n, "name", "") == "lifespan")
-    guarded = [n for n in life.body if isinstance(n, ast.If) and "is_server_process" in ast.unparse(n.test) and "whisper_stt.server.start()" in ast.unparse(n)]
+    guarded = [n for n in life.body if isinstance(n, ast.If) and "is_server_process" in ast.unparse(n.test) and "whisper_stt.server.start(" in ast.unparse(n)]
     text = ast.unparse(life)
-    check(len(guarded) == 1 and text.count("whisper_stt.server.start()") == 1, "main starts it once, and only as the server")
+    check(len(guarded) == 1 and text.count("whisper_stt.server.start(") == 1, "main starts it once, and only as the server")
     check("asyncio.to_thread(whisper_stt.server.stop)" in text and text.index("_VOICE_SESSION.close()") < text.index("whisper_stt.server.stop"), "and ends it after the voice session")
     check("jarvis-backend/models/whisper/" in (HERE.parent / ".gitignore").read_text(encoding="utf-8").splitlines(), "git ignores the program and the model")
 

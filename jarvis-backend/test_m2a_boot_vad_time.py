@@ -47,7 +47,7 @@ def t_the_recogniser_starts_last():
         check(len(found) == 1, f"{what!r} is in one place of lifespan ({found})")
         return found[0] if found else -1
 
-    starts, ready = at("whisper_stt.server.start()"), at("mark('server ready')")
+    starts, ready = at("whisper_stt.server.start("), at("mark('server ready')")
     serves = next(i for i, n in enumerate(life.body) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Yield))
     check(ready < starts < serves, f"after everything else is ready, before the first request ({ready}, {starts}, {serves})")
     check(at("kokoro_tts.voice.start()") < ready, "the voice still starts early: he greets with it")

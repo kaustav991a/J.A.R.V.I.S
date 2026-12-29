@@ -27,9 +27,15 @@ import sqlite3
 import uuid
 import datetime
 
+#: JARVIS_TASKS_DB: another file. The test suite sets it, because importing this
+#: module opens the database.
 _DB_PATH = os.path.abspath(
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jarvis_tasks.db")
+    os.getenv("JARVIS_TASKS_DB")
+    or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jarvis_tasks.db")
 )
+
+#: How long one statement waits for somebody else's lock.
+BUSY_S = 10.0
 
 # --- Status lifecycle -------------------------------------------------------
 PENDING            = "pending"
@@ -104,8 +110,24 @@ def _tell_worker(hook, *args) -> None:
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_DB_PATH, timeout=10.0)
+    """Write-ahead log: a reader never waits for a writer. With the old journal the
+    HUD's four-second poll got "database is locked" while the worker was still
+    committing to a slow disk (run 020631). synchronous stays FULL: a used-up
+    one-time approval must still be used up after a power cut.
+    """
+    conn = sqlite3.connect(_DB_PATH, timeout=BUSY_S)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(BUSY_S * 1000)}")
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":      # once: the file remembers
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass        # another connection is changing it now. SQLite does not wait for that.
+        conn.execute("PRAGMA synchronous=FULL")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

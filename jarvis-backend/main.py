@@ -1733,19 +1733,21 @@ async def lifespan(app: FastAPI):
     # first action turn and wedged the server (desk-20261221-224514.log:211-246).
     # Warm it once, in the background; turns use the keyword catalogue until then.
     # Serving only: a harness that runs lifespan must not load a real embedder.
+    _embedder_load = None
     if stall_monitor.is_server_process():
         try:
             from modules import action_router
-            action_router.start_background_warm()
+            _embedder_load = action_router.start_background_warm()
         except Exception as e:  # noqa: BLE001 - keyword catalogue still works
             print(f"[ACTION_ROUTER] background warm-up not started: {e}", flush=True)
     stall_monitor.mark("server ready")
     # The local speech recogniser last. It is a program of its own and stops nothing here,
     # but it reads 574 MB, and on a cold disk everything above waited for that: 50 s
     # between the first line of this function and "server ready", against 19 to 24 s
-    # without it (desk-20261228-115443.log).
+    # without it (desk-20261228-115443.log). It waits, on its own thread, for the embedder:
+    # side by side on that disk they took 88 s and Whisper gave up (desk-20261229-020631.log).
     if stall_monitor.is_server_process():
-        whisper_stt.server.start()
+        whisper_stt.server.start(after=_embedder_load)
 
     yield
     print("\n[SYSTEM] Gracefully shutting down...")
@@ -2278,13 +2280,26 @@ class TaskRequest(BaseModel):
     actions: list[dict] = []
     user: str = "KAUSTAV"
 
+async def _task_db(fn, *args):
+    """(answer, None), or (None, a 503) while another program holds the task database.
+    The HUD keeps the list it has and asks again in four seconds."""
+    import sqlite3
+    try:
+        return await asyncio.to_thread(fn, *args), None
+    except sqlite3.OperationalError as exc:
+        if not re.search(r"\b(locked|busy)\b", str(exc)):
+            raise
+        print(f"[API] task database busy: {fn.__name__} not done.", flush=True)
+        return None, JSONResponse(status_code=503, headers={"Retry-After": "4"}, content={
+            "success": False, "reason": "tasks_busy"})
+
 @app.post("/api/tasks")
 async def create_task(req: TaskRequest):
     """Queue a goal for the Overnight Worker Loop to pursue autonomously."""
     if _locked := _refused_while_locked("new task"):
         return _locked
-    tid = await asyncio.to_thread(task_queue.enqueue, req.title, req.actions, req.user)
-    return {"success": True, "task_id": tid}
+    tid, _busy = await _task_db(task_queue.enqueue, req.title, req.actions, req.user)
+    return _busy or {"success": True, "task_id": tid}
 
 @app.get("/api/tasks")
 async def list_tasks(status: str | None = None, limit: int = 50):
@@ -2295,8 +2310,8 @@ async def list_tasks(status: str | None = None, limit: int = 50):
     if absence_lock.desk_locked():
         return JSONResponse(status_code=423, content={
             "tasks": [], "count": 0, "locked": True, "reason": "desk_locked"})
-    items = await asyncio.to_thread(task_queue.list_tasks, status, limit)
-    return {"tasks": items, "count": len(items)}
+    items, _busy = await _task_db(task_queue.list_tasks, status, limit)
+    return _busy or {"tasks": items, "count": len(items)}
 
 @app.post("/api/tasks/{task_id}/cancel")
 async def cancel_task(task_id: str, request: Request):
@@ -2310,8 +2325,8 @@ async def cancel_task(task_id: str, request: Request):
                                                       "reason": "cross_site"})
     if _locked := _refused_while_locked("task cancel"):
         return _locked
-    cancelled = await asyncio.to_thread(task_queue.cancel, task_id)
-    return {"cancelled": cancelled}
+    cancelled, _busy = await _task_db(task_queue.cancel, task_id)
+    return _busy or {"cancelled": cancelled}
 
 # ── Phase 3: Overnight Autopilot (Figma → code via LangGraph) ───────────────
 class AutopilotRequest(BaseModel):

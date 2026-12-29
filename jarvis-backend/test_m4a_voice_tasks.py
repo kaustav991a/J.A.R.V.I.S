@@ -202,6 +202,7 @@ def t_deny_and_cancel():
                                  ("cancel", W, "tell her"), ("cancel", R, "the autopilot build"), ("cancel", P, "a search"),
                                  ("cancel the task", R, "a search"), ("please cancel that task", R, "a search"),
                                  ("Jarvis, cancel the autopilot task.", R, "the autopilot build"),
+                                 ("Yeah, cancel the task.", R, "a search"),         # run 020631, said three times
                                  ("stop the autopilot job", R, "the autopilot build"), ("abort the running task", R, "x")):
         with queue((title, status, [LOOK])) as ids:
             r = say(words)

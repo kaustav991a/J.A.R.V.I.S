@@ -53,8 +53,13 @@ NEED_RAM_MB, NEED_VRAM_MB = 450, 1000
 START_S = 90.0
 #: A clip takes 0.5 s. Something is wrong with the card when it takes this long.
 ANSWER_S = 8.0
-#: After a start that failed, or a server that died, not before this.
+#: ...but the first one after a start may, while the driver builds its shaders and the disk is
+#: busy. It failed at 8 s on a cold boot (desk-20261229-020631.log), and that was the end of it.
+WARM_UP_S = 60.0
+#: After a start that failed, or a server that died, it is tried again after this, by itself.
 RETRY_S = 300.0
+#: How long the start waits for the other big reader of the same disk. That took 88 s, cold.
+AFTER_S = 240.0
 #: Less speech than this in a clip, and Whisper is not asked. "Yes" has 380 ms. It was 200,
 #: and a clip with 192 ms, in which the wake word had just been heard, was not asked about
 #: (desk-20261228-160246.log).
@@ -177,44 +182,66 @@ class WhisperServer:
         self._process: Optional[subprocess.Popen] = None
         self._job: Any = None
         self._thread: Optional[threading.Thread] = None
+        self._timer: Optional[threading.Timer] = None
         self._ears: Optional[_Ears] = None
         self._url = ""
         self._begun_t = float("-inf")
 
     # -- its life ---------------------------------------------------------------
-    def start(self) -> None:
-        """J.A.R.V.I.S. boots. Returns at once; ready() says when it can be asked."""
+    def start(self, after: Optional[threading.Thread] = None) -> None:
+        """J.A.R.V.I.S. boots. Returns at once; ready() says when it can be asked. The model is
+        read once `after` has ended: two programs reading one hard disk take longer than both in turn."""
         if engine() == "google":
             return
         self._allowed = True
         atexit.register(self.stop)
-        self._begin()
+        self._begin(after)
 
-    def _begin(self) -> None:
+    def _begin(self, after: Optional[threading.Thread] = None) -> None:
         """Start it, unless it is there, coming, or was tried a moment ago."""
         with self._lock:
             if not self._allowed or self._ready or (self._thread is not None and self._thread.is_alive()) \
                     or time.monotonic() - self._begun_t < RETRY_S:
                 return
             self._begun_t = time.monotonic()
-            self._thread = threading.Thread(target=self._launch, name="stt-whisper", daemon=True)
+            self._thread = threading.Thread(target=self._launch, args=(after,), name="stt-whisper", daemon=True)
             self._thread.start()
 
-    def _launch(self) -> None:
+    def _launch(self, after: Optional[threading.Thread] = None) -> None:
+        latest = time.monotonic() + AFTER_S
+        while after is not None and after.is_alive() and self._allowed and time.monotonic() < latest:
+            after.join(0.2)
+        if not self._load():
+            self._retry_later()
+
+    def _retry_later(self) -> None:
+        """It used to come back only when Google failed as well, which is when it was needed."""
+        with self._lock:
+            if not self._allowed:
+                return
+            if self._timer is not None:
+                self._timer.cancel()
+            self._timer = threading.Timer(RETRY_S, self._begin)
+            self._timer.name, self._timer.daemon = "stt-whisper-retry", True
+            self._timer.start()
+        _log.info("whisper is tried again", in_s=round(RETRY_S))
+
+    def _load(self) -> bool:
+        """False: it is worth another try."""
         try:
             missing = [p.name for p in (SERVER, MODEL, VAD) if not p.is_file()]
             if missing:
                 print(f"[STT] whisper not used: {', '.join(missing)} not in models/whisper.", flush=True)
-                return
+                return True
             if not ram_budget.can_load_local_model(NEED_RAM_MB, NEED_VRAM_MB):     # it has said why
-                return
+                return False
             from modules.config import get_settings
             t, on_card = time.monotonic(), threading.Event()
             self._ears = self._ears or _Ears()
             port, path = get_settings().jarvis_whisper_port, "/" + secrets.token_hex(8)
             with self._lock:
                 if not self._allowed:
-                    return
+                    return True
                 self._url = f"http://{HOST}:{port}{path}"
                 process = self._process = subprocess.Popen(
                     _command(port, path), cwd=str(SERVER.parent), stdin=subprocess.DEVNULL,
@@ -229,14 +256,16 @@ class WhisperServer:
                 time.sleep(0.1)
             if not on_card.wait(1.0):               # 19 s for a sentence instead of 0.5 s
                 raise RuntimeError("it does not use the graphics card")
-            self._ask(np.zeros(RATE, np.int16))     # the first run is slow: 1 to 3 s
+            self._ask(np.zeros(RATE, np.int16), WARM_UP_S)     # the first run is slow: 1 to 3 s, warm
             with self._lock:
                 self._ready = self._allowed
             _log.info("whisper_vulkan ready", load_ms=round((time.monotonic() - t) * 1000))
+            return True
         except Exception as e:  # noqa: BLE001 -- Google and Vosk are still there
             if self._allowed:
                 print(f"[STT] whisper not used ({type(e).__name__}: {str(e)[:120]}).", flush=True)
             self._end()
+            return False
 
     @staticmethod
     def _read(process: subprocess.Popen, on_card: threading.Event) -> None:
@@ -261,6 +290,9 @@ class WhisperServer:
     def stop(self) -> None:
         """J.A.R.V.I.S. stops. Nothing of the server is left when this returns."""
         self._allowed = False
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
         self._end()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -284,10 +316,10 @@ class WhisperServer:
         except Exception:  # noqa: BLE001 -- not yet
             return False
 
-    def _ask(self, clip: np.ndarray, **fields: str) -> str:
+    def _ask(self, clip: np.ndarray, timeout: Optional[float] = None, **fields: str) -> str:
         with self._http() as http:
             r = http.post(self._url + "/inference", files={"file": ("clip.wav", _wav(clip), "audio/wav")},
-                          data={"response_format": "json", "temperature": "0.0", **fields}, timeout=ANSWER_S)
+                          data={"response_format": "json", "temperature": "0.0", **fields}, timeout=timeout or ANSWER_S)
         r.raise_for_status()
         return str(r.json()["text"])
 
@@ -315,6 +347,7 @@ class WhisperServer:
         except (requests.ConnectionError, requests.Timeout) as e:
             print(f"[STT] whisper does not answer ({type(e).__name__}): it is ended.", flush=True)
             self._end()
+            self._retry_later()
         except Exception as e:  # noqa: BLE001 -- a dead fallback must not raise
             print(f"[STT] whisper failed ({type(e).__name__}).", flush=True)
         return None

@@ -94,7 +94,7 @@ class World:
         self.__dict__.update(kw)
         self.sensor = AttentionSensor(
             owner=OWNER, window_fn=lambda: self.win, idle_fn=lambda: self.idle, mic_fn=lambda: self.mic,
-            meeting_fn=lambda: self.meeting, guest_fn=lambda: self.guest, focus_fn=lambda: self.focus,
+            meeting_fn=lambda: self.meeting, guest_fn=lambda: ("guest" if self.guest else None, None), focus_fn=lambda: self.focus,
             clock=lambda: self.t)
 
     def see(self, **kw):
@@ -108,7 +108,7 @@ def t_idle():
     check(at.elapsed_ms(1_000, 0xFFFFFFFF - 999) == 2_000, "...also when the 49.7-day counter has just wrapped")
     with swapped(at, sys=types.SimpleNamespace(platform="linux", modules=sys.modules)):
         check(at.idle_seconds() is None, "off Windows: unknown, not zero")
-        check(at.fills_screen() is False and at.mic_users() == [], "...and the other two probes stay quiet")
+        check(at.panes() == [] and at.mic_users() == [], "...and the other two probes stay quiet")
     if sys.platform == "win32":
         idle = at.idle_seconds()
         check(isinstance(idle, float) and 0 <= idle < 50 * 86400, "the real GetLastInputInfo gives seconds")
@@ -231,9 +231,10 @@ def t_guest():
         check(not at.guest_in_view(OWNER) and "ambient_vision" not in sys.modules,
               "no camera running: no guest, and none is started to look")
     w = World()
-    check(w.see(guest=True).guest_present, "a guest is present")
-    check(w.see(guest=False, t=119).guest_present, "...still, when they look away for a moment")
-    check(not w.see(t=121).guest_present, "...and gone after two minutes")
+    w.see(guest=True)
+    check(w.see(t=5).guest_present, "a guest is present, from the second look on (test_m4a1_attention.py)")
+    check(w.see(guest=False, t=124).guest_present, "...still, when they look away for a moment")
+    check(not w.see(t=126).guest_present, "...and gone after two minutes")
 
 
 # ── nothing gets out ────────────────────────────────────────────────────────

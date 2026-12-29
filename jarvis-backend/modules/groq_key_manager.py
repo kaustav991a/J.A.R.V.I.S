@@ -220,6 +220,23 @@ def _client(api_key: str) -> Groq:
         return c
 
 
+def drop_client(client: Any) -> bool:
+    """Forget a cached client that stopped answering and build that key a new one.
+    True when it was one of ours.
+
+    The old one is NOT closed here: close() takes the connection pool's own lock,
+    which is what a stuck call may be holding (run 020631). Whoever still uses it
+    keeps it until they finish.
+    """
+    with _clients_lock:
+        keys = [k for k, c in _clients.items() if c is client]
+        for k in keys:
+            del _clients[k]
+    for _ctor, api_key in keys:
+        _sync_brain_module_client(_client(api_key))
+    return bool(keys)
+
+
 def _retry_after(exc: BaseException) -> str | None:
     """The server's retry-after on a 429, as '12s' or '350ms'; None when absent."""
     headers = getattr(getattr(exc, "response", None), "headers", None)

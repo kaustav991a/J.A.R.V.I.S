@@ -43,9 +43,10 @@ WAITS_FOR_TURN = frozenset({"greeting", "reminder", "task_report"})
 #: ...and the ones that go to his phone when that chance never came: he left while the line
 #: waited, or it went stale.
 MIRRORED_WHEN_MISSED = frozenset({"reminder", "task_report"})
-#: A held reminder is said this long after the game was left (not at an Alt+Tab), and this
-#: long after he came back, so that the greeting goes first and can take it along.
-SETTLE_S = 2.0
+#: A held reminder is said this long after the game was left (not at an Alt+Tab, and not when
+#: something takes the focus for a moment: run 020631), and this long after he came back, so
+#: that the greeting goes first and can take it along.
+SETTLE_S = 12.0
 RETURN_SETTLE_S = 15.0
 #: One he missed while he was out is kept this long for the line he hears on his return.
 MISSED_KEPT_S = 12 * 3600.0

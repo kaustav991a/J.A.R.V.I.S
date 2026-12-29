@@ -22,9 +22,11 @@ or a generator of string chunks (stream=True). Two new optional kwargs were adde
 `complexity` ("standard" | "heavy") and `model` (force a specific local model).
 """
 
-import os
-import itertools
+import contextvars
+import functools
 import json
+import os
+import queue
 import re
 import time
 import threading
@@ -32,7 +34,7 @@ from collections import OrderedDict
 import requests
 from modules import brain_mode as _brain_mode
 from modules import turn_timing as _turn_timing
-from modules.groq_key_manager import groq_model, run_with_key_rotation
+from modules.groq_key_manager import drop_client, groq_model, run_with_key_rotation
 
 # --- Configuration (all env-overridable) ------------------------------------
 OLLAMA_URL        = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
@@ -242,6 +244,186 @@ def _trip_cloud_breaker(name: str, err: Exception) -> None:
           f"({type(err).__name__}) — {why}.", flush=True)
 
 
+# ===========================================================================
+# One provider call: a wall clock on it, and its connection always closed
+# ===========================================================================
+# Run 020631: a cancelled speculative turn left its Groq stream open. Nothing
+# closed it (`itertools.chain` has no close()), so Python's garbage collector did,
+# in the middle of the NEXT call and on the thread already holding the connection
+# pool's lock. That lock is not re-entrant: the turn waited for itself, for ever.
+# An HTTP `timeout` is per socket read and covers no lock. Hence both halves here:
+# every stream is closed by the thread that reads it, and the caller waits on a
+# clock, never on the provider.
+
+#: Held back from a whole-reply call for the providers behind the one being asked.
+FALLBACK_RESERVE_S = 15.0
+#: How long close() waits for the connection to be released.
+CLOSE_WAIT_S = 0.5
+
+
+class LLMDeadline(TimeoutError):
+    """A provider call passed its wall-clock limit. Its text says "timed out", so
+    the breaker and the step to the next provider treat it as any other timeout."""
+
+
+def _close_quietly(thing) -> None:
+    close = getattr(thing, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 -- it is being thrown away
+            pass
+
+
+class _Closeable:
+    """Shared by both streams below: iterate it, `with` it, close() it."""
+
+    def __iter__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+
+class _ChunkStream(_Closeable):
+    """A chunk already read, then the rest of `source`. The connection behind
+    `source` is closed at its end, on a fault, or by close(), whichever is first."""
+
+    def __init__(self, head: str, source):
+        self._head, self._source, self._rest = head, source, iter(source)
+
+    def __next__(self) -> str:
+        if self._head:
+            head, self._head = self._head, ""
+            return head
+        if self._source is None:
+            raise StopIteration
+        try:
+            return next(self._rest)
+        except BaseException:       # its end or its fault: over either way
+            self.close()
+            raise
+
+    def close(self) -> None:
+        source, self._source, self._head = self._source, None, ""
+        _close_quietly(source)
+
+
+#: `.used`: on a provider call's thread, how to drop each client it has tried.
+_leg_tls = threading.local()
+
+
+def _using(drop, client) -> None:
+    """Note the client this call is about to use. No-op outside a _Leg."""
+    used = getattr(_leg_tls, "used", None)
+    if used is not None:
+        used.append(functools.partial(drop, client))
+
+
+class _Leg:
+    """One provider call on its own thread. A thread stuck in a lock or a socket
+    cannot be interrupted, only left behind; so the caller is never that thread."""
+
+    def __init__(self, name: str, call, ends: float):
+        self.name, self._call, self._ends = name, call, ends
+        self._items: queue.SimpleQueue = queue.SimpleQueue()
+        self._used: list = []
+        self.stopped = False        # a plain flag: __del__ may set it from the collector
+        self.released = threading.Event()
+        threading.Thread(target=contextvars.copy_context().run, args=(self._run,),
+                         name=f"llm-{name}", daemon=True).start()
+
+    def _run(self) -> None:
+        _leg_tls.used = self._used
+        out = None
+        try:
+            out = self._call()
+            last = ("answer", out)
+            if isinstance(out, _Closeable):
+                self._items.put(("open", None))
+                last = ("end", None)
+                for chunk in out:
+                    if self.stopped:
+                        break
+                    if time.monotonic() > self._ends:
+                        raise LLMDeadline(f"{self.name} timed out: still streaming at its deadline")
+                    self._items.put(("chunk", chunk))
+        except BaseException as exc:  # noqa: BLE001 -- re-raised on the caller's thread
+            last = ("fault", exc)
+        _close_quietly(out)           # released before the caller hears it is over
+        self.released.set()
+        self._items.put(last)
+
+    def take(self, ends: float):
+        """What the call produced next, at once if it is here already. Past `ends` the
+        call is given up."""
+        try:
+            return self._items.get(timeout=max(0.0, ends - time.monotonic()))
+        except queue.Empty:
+            self.stopped = True
+            if self._used:
+                self._used[-1]()    # the next call must not wait on the same pool
+            raise LLMDeadline(f"{self.name} timed out: no answer by its wall-clock "
+                              f"deadline") from None
+
+
+class LLMStream(_Closeable):
+    """What a streaming caller gets. close() releases the provider's connection;
+    simply dropping it does too, one chunk later."""
+
+    def __init__(self, leg: _Leg, ends: float):
+        self._leg, self._ends, self._over = leg, ends, False
+
+    def __next__(self) -> str:
+        if self._over:
+            raise StopIteration
+        try:
+            kind, value = self._leg.take(self._ends)
+        except LLMDeadline:
+            self._over = True
+            raise
+        if kind == "chunk":
+            return value
+        self._over = True
+        if kind == "fault":
+            raise value
+        raise StopIteration
+
+    def close(self) -> None:
+        self._over = self._leg.stopped = True
+        self._leg.released.wait(CLOSE_WAIT_S)
+
+    def __del__(self):
+        self._leg.stopped = True
+
+
+def _bounded(name: str, call, limit: float, ends: float | None = None):
+    """call()'s answer, or its stream once the first word is in, within `limit`
+    seconds of wall clock. A stream as a whole ends by `ends`."""
+    now = time.monotonic()
+    ends = max(ends or 0.0, now + limit)
+    leg = _Leg(name, call, ends)
+    kind, value = leg.take(now + limit)
+    if kind == "fault":
+        raise value
+    return LLMStream(leg, ends) if kind == "open" else value
+
+
+def _leg_limit(left: float, last: bool, stream: bool) -> float:
+    """How much of the `left` seconds one provider may use. The last takes them
+    all. On 2026-12-29 the desk logs held 214 streamed answers, the slowest first
+    word 1.8 s, so half is plenty there; a whole reply can need nearly everything."""
+    if last:
+        return left
+    return left / 2 if stream else max(left / 2, left - FALLBACK_RESERVE_S)
+
+
 def _reject_empty(name: str, out, stream: bool):
     """An empty 200 is a FAILURE, and must escalate rather than end the cascade.
 
@@ -269,11 +451,11 @@ def _reject_empty(name: str, out, stream: bool):
     that ends without a word is the same empty answer arriving more slowly.
     """
     if stream:
-        rest, head = iter(out), ""
+        rest, head = _ChunkStream("", out), ""
         for chunk in rest:
             head += chunk or ""
             if head.strip():
-                return itertools.chain([head], rest)
+                return _ChunkStream(head, rest)
         raise RuntimeError(f"{name} returned an empty 200 stream")
     if not str(out or "").strip():
         raise RuntimeError(f"{name} returned an empty 200 response")
@@ -586,6 +768,10 @@ def universal_llm_call(
     (_purpose_overrides). A provider answering under an override does not open
     its shared breaker when it fails: a bad classify-only id must not take the
     provider away from the reply.
+
+    `timeout` is a wall clock for the WHOLE call: every cloud provider tried and,
+    for a stream, its last chunk (run 020631). Local Ollama keeps its own limit
+    and does not use the cloud's time up. A stream comes back as an LLMStream.
     """
     providers = _route_order(complexity, model, messages, max_tokens)
     overrides = _purpose_overrides(purpose)
@@ -601,51 +787,50 @@ def universal_llm_call(
     providers = usable or providers
 
     last_err: Exception | None = None
+    cloud_ends: float | None = None     # the caller's clock, from the first cloud provider
+
+    def _ask(name: str, limit: float):
+        """One provider's answer. Runs on the provider call's own thread."""
+        ov = overrides.get(name, {})
+        if name == "ollama":
+            return _call_ollama(messages, temperature, max_tokens, stream, json_mode, model, limit)
+        if name == "gemini":
+            return _reject_empty(name, _call_gemini(
+                messages, temperature, max_tokens, stream, json_mode, limit, **ov), stream)
+        if name == "openrouter":
+            return _reject_empty(name, _call_openrouter(
+                messages, temperature, max_tokens, stream, json_mode, limit), stream)
+        if name == "nvidia":
+            return _reject_empty(name, _call_nvidia(
+                messages, temperature, max_tokens, stream, json_mode, limit), stream)
+        return _reject_empty(name, _call_groq(
+            messages, temperature, max_tokens, stream, json_mode, limit, **ov), stream)
 
     for name in providers:
         _t0 = time.perf_counter()
         try:
             if name == "ollama":
                 # local streaming gets a slightly longer ceiling than a single sync call
-                local_timeout = LOCAL_TIMEOUT if not stream else max(LOCAL_TIMEOUT, 60.0)
-                result = _call_ollama(
-                    messages, temperature, max_tokens, stream, json_mode, model, local_timeout
-                )
+                limit, ends = LOCAL_TIMEOUT if not stream else max(LOCAL_TIMEOUT, 60.0), None
+            else:
+                left = timeout if cloud_ends is None else cloud_ends - time.monotonic()
+                cloud_ends = cloud_ends or time.monotonic() + timeout
+                limit, ends = _leg_limit(left, name == providers[-1], stream), cloud_ends
+                if limit <= 0:
+                    raise LLMDeadline(f"{name} not asked: the call timed out after {timeout:g} s")
+            out = _bounded(name, functools.partial(_ask, name, limit), limit, ends)
+            if name == "ollama":
                 _reset_ollama_breaker()  # local answered — keep using it
                 if _local_probe["state"] == "down":
                     _local_probe["at"] = 0.0   # it answered: the cached "down" is wrong
-                _log_answer(name, model or LOCAL_MODEL, _t0, stream)
-                return result
-            elif name == "gemini":
-                ov = overrides.get(name, {})
-                out = _reject_empty(name, _call_gemini(
-                    messages, temperature, max_tokens, stream, json_mode,
-                    timeout, **ov), stream)
+                answered = model or LOCAL_MODEL
+            else:
                 _reset_cloud_breaker(name)
-                _log_answer(name, ov.get("model", GEMINI_MODEL), _t0, stream)
-                return out
-            elif name == "openrouter":
-                out = _reject_empty(name, _call_openrouter(
-                    messages, temperature, max_tokens, stream, json_mode,
-                    timeout), stream)
-                _reset_cloud_breaker(name)
-                _log_answer(name, _answered_model.get(name, "?"), _t0, stream)
-                return out
-            elif name == "nvidia":
-                out = _reject_empty(name, _call_nvidia(
-                    messages, temperature, max_tokens, stream, json_mode,
-                    timeout), stream)
-                _reset_cloud_breaker(name)
-                _log_answer(name, _answered_model.get(name, "?"), _t0, stream)
-                return out
-            else:  # groq
-                ov = overrides.get(name, {})
-                out = _reject_empty(name, _call_groq(
-                    messages, temperature, max_tokens, stream, json_mode,
-                    timeout, **ov), stream)
-                _reset_cloud_breaker(name)
-                _log_answer(name, ov.get("model", GROQ_MODEL), _t0, stream)
-                return out
+                answered = (_answered_model.get(name, "?") if name in ("openrouter", "nvidia")
+                            else overrides.get(name, {}).get(
+                                "model", GEMINI_MODEL if name == "gemini" else GROQ_MODEL))
+            _log_answer(name, answered, _t0, stream)
+            return out
         except Exception as e:
             last_err = e
             if not trip_breaker or name in overrides:
@@ -737,11 +922,7 @@ def _call_ollama(messages, temperature, max_tokens, stream, json_mode, model, ti
         # rather than hand back a silently-empty generator. This raises inside
         # universal_llm_call's try, so the breaker trips and cloud takes over.
         raise RuntimeError("ollama returned an empty 200 stream")
-
-    def _safe():
-        yield first
-        yield from g
-    return _safe()
+    return _ChunkStream(first, g)
 
 
 # ===========================================================================
@@ -758,6 +939,14 @@ _GROQ_REASONING_FAMILIES = ("openai/gpt-oss",)
 def _groq_reasoning_kwargs(model: str) -> dict:
     return ({"reasoning_format": "hidden"}
             if model.startswith(_GROQ_REASONING_FAMILIES) else {})
+
+
+def _groq_create(kwargs: dict):
+    """One Groq request through the key rotation; a deadline drops the client in use."""
+    def _once(client):
+        _using(drop_client, client)
+        return client.chat.completions.create(**kwargs)
+    return run_with_key_rotation(_once)
 
 
 def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout,
@@ -778,8 +967,7 @@ def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout,
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        completion = run_with_key_rotation(lambda c: c.chat.completions.create(**kwargs))
-        return completion.choices[0].message.content.strip()
+        return _groq_create(kwargs).choices[0].message.content.strip()
 
     kwargs = {
         "model": model_id,
@@ -792,18 +980,15 @@ def _call_groq(messages, temperature, max_tokens, stream, json_mode, timeout,
     }
 
     def _gen():
-        completion_stream = run_with_key_rotation(lambda c: c.chat.completions.create(**kwargs))
-        for chunk in completion_stream:
-            yield (chunk.choices[0].delta.content or "") if chunk.choices else ""
+        completion_stream = _groq_create(kwargs)
+        try:
+            for chunk in completion_stream:
+                yield (chunk.choices[0].delta.content or "") if chunk.choices else ""
+        finally:
+            _close_quietly(completion_stream)   # the SDK closes only a stream read to its end
 
     g = _gen()
-    first = next(g, "")  # triggers the request; raises on auth/rate errors
-
-    def _safe():
-        if first:
-            yield first
-        yield from g
-    return _safe()
+    return _ChunkStream(next(g, ""), g)  # next() sends the request; raises on auth/rate errors
 
 
 # ===========================================================================
@@ -948,6 +1133,21 @@ def _gemini_model(genai, model_name: str, **kw):
         return model_obj
 
 
+def _drop_gemini_client(key: str) -> None:
+    """Forget `key`'s client and models after a call on it passed its deadline."""
+    global _gemini_configured_for
+    if not _gemini_lock.acquire(timeout=1.0):
+        return                          # the stuck call holds it: nothing to drop safely
+    try:
+        for cache in (_gemini_clients, _gemini_models):
+            for k in [k for k in cache if k[1] == key]:
+                del cache[k]
+        if _gemini_configured_for and _gemini_configured_for[1] == key:
+            _gemini_configured_for = None       # the SDK keeps its own copy until configured again
+    finally:
+        _gemini_lock.release()
+
+
 def _run_with_gemini_rotation(fn):
     """Run fn(genai) trying each configured Gemini key, starting from the last
     one that worked. Rotates on PROVIDER errors (quota, auth, transient);
@@ -989,6 +1189,7 @@ def _run_with_gemini_rotation(fn):
         # process-global and is no longer called once per attempt: it runs only
         # when a key's client is first built (_gemini_client_for).
         _gemini_tls.key = keys[idx]
+        _using(_drop_gemini_client, keys[idx])
         try:
             result = fn(genai)
             _gemini_key_idx = idx  # sticky: keep using the key that worked
@@ -1095,19 +1296,24 @@ def _call_gemini(messages, temperature, max_tokens, stream, json_mode, timeout,
         model_obj = _gemini_model(
             genai, model_id, system_instruction=system_instruction, generation_config=gen_cfg
         )
-        it = iter(model_obj.generate_content(contents, stream=True, request_options=req_opts))
+        reply = model_obj.generate_content(contents, stream=True, request_options=req_opts)
+        it = iter(reply)
         # Pull the first chunk INSIDE the rotation so auth/quota errors rotate keys.
-        first = next(it, None)
-        return first, it
+        return next(it, None), it, getattr(reply, "_iterator", None)
 
-    first_chunk, rest = _run_with_gemini_rotation(_start)
+    first_chunk, rest, call = _run_with_gemini_rotation(_start)
 
-    def _safe():
-        if first_chunk is not None:
-            yield getattr(first_chunk, "text", "") or ""
-        for chunk in rest:
-            yield getattr(chunk, "text", "") or ""
-    return _safe()
+    def _gen():
+        try:
+            if first_chunk is not None:
+                yield getattr(first_chunk, "text", "") or ""
+            for chunk in rest:
+                yield getattr(chunk, "text", "") or ""
+        finally:
+            cancel = getattr(call, "cancel", None)      # this SDK's word for close
+            if callable(cancel):
+                cancel()
+    return _gen()
 
 
 # ===========================================================================
@@ -1223,13 +1429,9 @@ def _call_openrouter_model(model, messages, temperature, max_tokens, stream, jso
     if not first.strip():
         # F-79: an empty stream is an empty answer arriving slowly. Ollama has
         # raised here since G5.7; this leg returned nothing and ended the cascade.
+        g.close()
         raise RuntimeError("openrouter returned an empty 200 stream")
-
-    def _safe():
-        if first:
-            yield first
-        yield from g
-    return _safe()
+    return _ChunkStream(first, g)
 
 
 # ===========================================================================
@@ -1405,13 +1607,9 @@ def _call_nvidia_model(model, messages, temperature, max_tokens, stream,
     g = _gen()
     first = next(g, "")  # triggers the request; raises on auth/limit errors
     if not first.strip():
+        g.close()
         raise RuntimeError("nvidia returned an empty 200 stream")  # F-79
-
-    def _safe():
-        if first:
-            yield first
-        yield from g
-    return _safe()
+    return _ChunkStream(first, g)
 
 
 # ===========================================================================
@@ -1502,6 +1700,7 @@ def universal_tool_call(
     one route); by default the cascade is walked.
 
     Temperature defaults LOW: tool selection is a decision, not prose.
+    `timeout` is a wall clock for the whole call, as in `universal_llm_call`.
     """
     from modules.tool_calls import ToolTurn, to_openai_tools, validate_tool_defs
 
@@ -1518,29 +1717,27 @@ def universal_tool_call(
     if not providers:
         return ToolTurn.failed("no tool-capable provider is configured")
 
+    legs = {"groq": _tool_call_groq, "gemini": _tool_call_gemini,
+            "openrouter": _tool_call_openrouter, "nvidia": _tool_call_nvidia}
     last_err: str | None = None
+    ends: float | None = None
     for name in providers:
+        if name not in legs:
+            last_err = f"'{name}' cannot serve tool calls"
+            print(f"[ROUTER] {last_err}.", flush=True)
+            continue
         tools = to_openai_tools(registry, provider=name)
         # Each leg gets its OWN copy of the history, shaped for it (Gemini's
         # thought signatures); the caller's list is never touched.
         sent = _outbound_messages(messages, name)
         try:
-            if name == "groq":
-                turn = _tool_call_groq(sent, tools, tool_choice,
-                                       temperature, max_tokens, timeout)
-            elif name == "gemini":
-                turn = _tool_call_gemini(sent, tools, tool_choice,
-                                         temperature, max_tokens, timeout)
-            elif name == "openrouter":
-                turn = _tool_call_openrouter(sent, tools, tool_choice,
-                                             temperature, max_tokens, timeout)
-            elif name == "nvidia":
-                turn = _tool_call_nvidia(sent, tools, tool_choice,
-                                         temperature, max_tokens, timeout)
-            else:
-                last_err = f"'{name}' cannot serve tool calls"
-                print(f"[ROUTER] {last_err}.", flush=True)
-                continue
+            left = timeout if ends is None else ends - time.monotonic()
+            ends = ends or time.monotonic() + timeout
+            limit = _leg_limit(left, name == providers[-1], False)
+            if limit <= 0:
+                raise LLMDeadline(f"{name} not asked: the call timed out after {timeout:g} s")
+            turn = _bounded(name, functools.partial(
+                legs[name], sent, tools, tool_choice, temperature, max_tokens, limit), limit)
             if turn.ok:
                 return turn
             # A normalised-but-empty answer counts as a failure worth escalating:
@@ -1632,7 +1829,7 @@ def _tool_call_groq(messages, tools, tool_choice, temperature, max_tokens, timeo
         "timeout": timeout,
     }
     try:
-        completion = run_with_key_rotation(lambda c: c.chat.completions.create(**kwargs))
+        completion = _groq_create(kwargs)
     except Exception as e:  # noqa: BLE001
         tool = _groq_off_shelf_tool(e)
         if tool is None:
@@ -1881,7 +2078,7 @@ def universal_vision_call(prompt: str, img_b64: str,
                     request_options={"timeout": min(timeout, _GEMINI_FIRST_LEG_S)},
                 )
                 return (resp.text or "").strip()
-            return _run_with_gemini_rotation(_once) or ""
+            return _bounded("gemini", lambda: _run_with_gemini_rotation(_once), timeout) or ""
         except Exception as e:  # noqa: BLE001
             last_err = e
             print(f"[ROUTER] Gemini vision failed ({type(e).__name__}: {e}) — "
@@ -1898,6 +2095,7 @@ def universal_vision_call(prompt: str, img_b64: str,
             from modules import reasoning_guard
 
             def _groq_vision(client):
+                _using(drop_client, client)
                 resp = client.chat.completions.create(
                     model=groq_vision_model(),
                     messages=[{"role": "user", "content": [
@@ -1912,7 +2110,7 @@ def universal_vision_call(prompt: str, img_b64: str,
                 return reasoning_guard.strip_reasoning(
                     resp.choices[0].message.content or "").strip()
 
-            return run_with_key_rotation(_groq_vision) or ""
+            return _bounded("groq", lambda: run_with_key_rotation(_groq_vision), timeout) or ""
         except Exception as e:                          # noqa: BLE001
             last_err = last_err or e
             print(f"[ROUTER] Groq vision failed ({type(e).__name__}: {e}) - "

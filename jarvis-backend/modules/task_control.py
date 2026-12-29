@@ -112,7 +112,10 @@ async def run(engine: Any, actions: list, trace_id: Optional[str], *, queue: Any
 _YES = "approve|authorise|authorize|resume"
 _NO = "deny|reject|decline|drop"
 _CANCEL = "cancel|abort|stop"
-_LEAD = r"(?:(?:hey |ok |okay )?jarvis )?(?:please )?(?:go ahead and )?"
+#: Up to four words of run-up ("yeah", "hey Jarvis", "ok so please"), then "can you".
+#: Run 020631: "yeah cancel the task" was not understood.
+_LEAD = (r"(?:(?:yeah|yes|ok|okay|hey|um|so|please|jarvis) ){0,4}"
+         r"(?:can you )?(?:please )?(?:go ahead and )?")
 _TAIL = r"(?: (?:please|now|sir|jarvis))*"
 _BARE = re.compile(rf"{_LEAD}({_YES}|{_NO}|{_CANCEL})( it| that| this)?{_TAIL}")
 _JOB = r"(?:tasks?|jobs?)"
