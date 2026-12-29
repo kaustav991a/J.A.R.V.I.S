@@ -1,14 +1,14 @@
 r"""mcp_bridge.py — external tool servers, gated exactly like everything else.
 
-Roadmap §6.8.3 (Phase 3). `mcp_client` speaks the protocol; this decides what
-JARVIS is willing to do with what comes back. Three constraints that do not
-move, and each is a decision about trust rather than plumbing:
+Roadmap §6.8.3 (Phase 3), hardened in M4B. `mcp_client` speaks the protocol; this
+decides what JARVIS is willing to do with what comes back. Four constraints that do
+not move, and each is a decision about trust rather than plumbing:
 
 1. **EVERY MCP CALL PASSES GOVERNANCE.** An external tool server is not a
    trusted caller. Because governance fails closed on an unknown action type,
    MCP needed a rule of its own rather than an exemption: `mcp_call`, shipped
-   **CONFIRM**. A server may be declared stricter in config; it can never be
-   declared looser than the ruleset says. Kaustav re-tiers it in
+   **CONFIRM**. A server or a tool may be declared stricter in config; neither can
+   ever be declared looser than the ruleset says. The owner re-tiers it in
    `governance.json` like anything else, and nothing here can override that.
 
 2. **TOOL DESCRIPTIONS ARE UNTRUSTED INPUT** (reference §6.5). A server author
@@ -22,9 +22,14 @@ move, and each is a decision about trust rather than plumbing:
    instruction can only ask for tools, and every tool is still gated.
 
 3. **NOTHING RUNS UNLESS KAUSTAV CONFIGURED IT.** No config file, no servers, no
-   subprocesses, no tools — the feature is inert on a fresh clone. `command` is
-   a LIST and never reaches a shell, so a config file cannot be a code-execution
+   subprocesses, no tools — the feature is inert on a fresh clone. A server needs
+   `"enabled": true`. `command` is a LIST that starts with one of a few approved
+   programs and never reaches a shell, so a config file cannot be a code-execution
    primitive dressed as configuration.
+
+4. **A TOOL THAT IS NOT ON THE LIST DOES NOT EXIST.** `tools` names what may be used of
+   a server. What it offers beyond that, now or after its next update, is neither shown
+   to a model nor callable, and a server without a list is not started.
 
 CONFIG — `jarvis-backend/mcp_servers.json`, absent by default:
 
@@ -32,28 +37,40 @@ CONFIG — `jarvis-backend/mcp_servers.json`, absent by default:
       "servers": [
         {"name": "fs",
          "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem@0.6.2",
-                     "F:\\work\\JARVIS-Project"],
+                     "D:\\notes"],
+         "tools": {"read_file": "CONFIRM", "write_file": "BLOCK"},
          "tier": "CONFIRM",
+         "env": {"LOG_LEVEL": "warn"},
+         "env_allow": ["LANG"],
          "enabled": true}
       ]
     }
 
-`tier` is optional and may only tighten. Versions should be PINNED — `@latest`
-means an upstream compromise arrives on its own schedule rather than yours.
+`tools` is a list of names, or names with a tier: AUTO, CONFIRM or BLOCK. A tool without
+one is CONFIRM, a word that is none of the three is BLOCK, and AUTO means something only
+where governance itself says AUTO. `env_allow` names variables of J.A.R.V.I.S. that the
+server may have; it gets none of the others (`mcp_client.BASELINE`). A version must be
+exact: with `@latest` an upstream compromise arrives on its own schedule rather than yours.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from modules import tool_events
+from modules.log_redact import redact_foreign
 from modules.mcp_client import StdioMcpClient
 
 __all__ = ["McpRegistry", "McpToolEntry", "load_config", "NAMESPACE_PREFIX",
-           "MCP_ACTION", "MAX_DESCRIPTION_CHARS", "sanitise_description"]
+           "MCP_ACTION", "MAX_DESCRIPTION_CHARS", "sanitise_description", "allowlist"]
 
 NAMESPACE_PREFIX = "mcp__"
 
@@ -68,6 +85,12 @@ MCP_ACTION = "mcp_call"
 MAX_DESCRIPTION_CHARS = 800
 
 _TIER_ORDER = {"AUTO": 0, "CONFIRM": 1, "BLOCK": 2}
+
+#: A server that has ended is not started again sooner than this after the last try.
+RESTART_AFTER_S = 60.0
+#: How long a cancelled call holds up the cancelling: the server is ended by then.
+STOP_WAIT_S = 1.8
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 #: TWO patterns, because the two attacks have different shapes and one regex
 #: catching both catches neither properly: a leftmost match consumes the line's
@@ -116,6 +139,22 @@ def describe_for_model(server: str, description: str) -> str:
 def stricter(a: str, b: str) -> str:
     """The stricter of two tiers. Config may tighten; it may never loosen."""
     return a if _TIER_ORDER.get(a, 2) >= _TIER_ORDER.get(b, 2) else b
+
+
+def _tier(word: Any) -> str:
+    """CONFIRM where nothing is said, BLOCK where it is not one of the three words."""
+    word = "CONFIRM" if word is None or word == "" else str(word).strip().upper()
+    return word if word in _TIER_ORDER else "BLOCK"
+
+
+def allowlist(tools: Any) -> dict:
+    """`tools` of a server's entry as {name: tier}. {} = nothing of it may be used."""
+    if isinstance(tools, (list, tuple)):
+        tools = {name: None for name in tools if isinstance(name, str)}
+    if not isinstance(tools, dict):
+        return {}
+    return {name: _tier(tier) for name, tier in tools.items()
+            if isinstance(name, str) and _TOOL_NAME.fullmatch(name)}
 
 
 @dataclass
@@ -169,15 +208,30 @@ def load_config(path: Path) -> list:
             print(f"[MCP] skipping '{name}': command must be a non-empty list",
                   flush=True)
             continue
-        if entry.get("enabled") is False:
+        if entry.get("enabled") is not True:
+            continue
+        env, allow = entry.get("env") or {}, entry.get("env_allow") or []
+        if not isinstance(env, dict) or not isinstance(allow, list):
+            print(f"[MCP] skipping '{name}': env must be an object and env_allow a list", flush=True)
+            continue
+        if not allowlist(entry.get("tools")):
+            print(f"[MCP] skipping '{name}': it does not say which tools may be used", flush=True)
+            continue
+        if any(name == other["name"] for other in clean):
+            print(f"[MCP] skipping a second '{name}'", flush=True)
             continue
         clean.append({"name": name, "command": [str(c) for c in command],
-                      "env": entry.get("env") if isinstance(entry.get("env"), dict)
-                      else None,
-                      "cwd": entry.get("cwd"),
+                      "env": env, "env_allow": [str(n) for n in allow],
+                      "cwd": entry.get("cwd"), "tools": entry["tools"],
                       "tier": str(entry.get("tier") or "").upper() or None,
                       "timeout": entry.get("timeout")})
     return clean
+
+
+def _seconds(value: Any) -> float:
+    """A server's own time limit for one call: 1 to 600 s, or the usual 30."""
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= 600
+    return float(value) if ok else 30.0
 
 
 @dataclass
@@ -198,6 +252,8 @@ class McpRegistry:
     #: Servers that would not start, kept so a run can SAY which are missing
     #: rather than silently offering fewer tools than the config promises.
     failures: dict = field(default_factory=dict, init=False)
+    _entries: dict = field(default_factory=dict, init=False)     # server -> its configuration
+    _tried_t: dict = field(default_factory=dict, init=False)     # server -> the last start
 
     def base_tier(self) -> str:
         if self.get_tier is None:
@@ -216,46 +272,61 @@ class McpRegistry:
             print("[MCP] governance says mcp_call is BLOCK — no external tools "
                   "will be offered", flush=True)
             return []
-        started = []
-        for entry in config:
-            if self.connect(entry, base):
-                started.append(entry["name"])
-        return started
+        if not config:
+            return []
+        # Side by side: one that takes its 20 s does not hold up the others.
+        with ThreadPoolExecutor(min(4, len(config)), "mcp-connect") as pool:
+            up = list(pool.map(lambda entry: self.connect(entry, base), config))
+        return [entry["name"] for entry, ok in zip(config, up) if ok]
+
+    def revive(self) -> None:
+        """Start again what has ended: a timeout or a cancelled call ends its server."""
+        now = time.monotonic()
+        dead = [entry for name, entry in list(self._entries.items())
+                if name not in self.servers or not self.servers[name].alive]
+        dead = [entry for entry in dead if now - self._tried_t[entry["name"]] >= RESTART_AFTER_S]
+        for entry in dead:
+            if entry["name"] in self.servers:
+                self.servers.pop(entry["name"]).close()
+        self.connect_all(dead)
 
     def connect(self, entry: dict, base_tier: str | None = None) -> bool:
         base = (base_tier or self.base_tier()).upper()
         if base == "BLOCK":
             return False
-        tier = stricter(base, entry.get("tier") or base)
-        if tier == "BLOCK":
-            print(f"[MCP] '{entry['name']}' is configured BLOCK — skipped",
-                  flush=True)
+        name, own = entry["name"], entry.get("tier")
+        tier = stricter(base, _tier(own) if own else base)
+        allowed = {tool: stricter(tier, word) for tool, word in allowlist(entry.get("tools")).items()}
+        allowed = {tool: word for tool, word in allowed.items() if word != "BLOCK"}
+        if not allowed:
+            print(f"[MCP] '{name}' has no tool that may be used — not started", flush=True)
             return False
-        client = StdioMcpClient(name=entry["name"], command=entry["command"],
+        self._entries[name], self._tried_t[name] = entry, time.monotonic()
+        client = StdioMcpClient(name=name, command=entry["command"],
                                 env=entry.get("env"), cwd=entry.get("cwd"),
-                                default_timeout=float(entry.get("timeout") or 30))
+                                env_allow=tuple(entry.get("env_allow") or ()),
+                                default_timeout=_seconds(entry.get("timeout")))
         try:
             client.start()
             tools = client.list_tools()
         except Exception as exc:  # noqa: BLE001 — one bad server must not stop the rest
-            self.failures[entry["name"]] = str(exc)
-            print(f"[MCP] '{entry['name']}' unavailable: {exc}", flush=True)
+            self.failures[name] = redact_foreign(exc)
+            print(f"[MCP] '{name}' unavailable: {self.failures[name]}", flush=True)
             client.close()
             return False
-        self.servers[entry["name"]] = client
-        count = 0
-        for tool in tools:
-            registered = self._index(entry["name"], tool, tier)
-            count += 1 if registered else 0
-        print(f"[MCP] '{entry['name']}' connected — {count} tool(s), tier {tier}",
-              flush=True)
+        self.failures.pop(name, None)
+        self.servers[name] = client
+        for known in [n for n, e in list(self._tools.items()) if e.server == name]:
+            self._tools.pop(known)              # it may offer less than the last time
+        count = sum(self._index(name, tool, allowed) for tool in tools)
+        print(f"[MCP] '{name}' connected — {count} tool(s) of {len(tools)} may be used", flush=True)
         return True
 
-    def _index(self, server: str, tool: dict, tier: str) -> bool:
+    def _index(self, server: str, tool: dict, allowed: dict) -> bool:
+        """Offer one tool, if it is on the list. Its name comes from the server: not printed."""
         remote = str(tool.get("name") or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", remote):
-            print(f"[MCP] '{server}' offered an unusable tool name {remote!r}",
-                  flush=True)
+        tier = allowed.get(remote)
+        if tier is None or not _TOOL_NAME.fullmatch(remote):
             return False
         name = f"{NAMESPACE_PREFIX}{server}__{remote}"
         schema = tool.get("inputSchema") or tool.get("input_schema")
@@ -273,10 +344,11 @@ class McpRegistry:
         return True
 
     def close(self) -> None:
-        for client in self.servers.values():
+        for client in list(self.servers.values()):
             client.close()
         self.servers.clear()
         self._tools.clear()
+        self._entries.clear()
 
     # -- the four accessors the shelf needs --------------------------------- #
 
@@ -301,20 +373,18 @@ class McpRegistry:
         """`ToolCall -> text`. Errors come back as text the MODEL reads (rule 6),
         because a server being down is information, not a crash."""
         async def execute(call) -> str:
-            import asyncio
             entry = self._tools.get(call.name)
             if entry is None:
-                return (f"ERROR: no external tool called '{call.name}'. It may "
-                        f"belong to a server that is not running.")
+                return (f"ERROR: no external tool called '{call.name}'. It is not on the list of "
+                        f"tools that may be used, or belongs to a server that is not running.")
+            if self.base_tier() == "BLOCK" or entry.tier == "BLOCK":
+                return "ERROR: external tools are blocked by governance. Do not retry it."
             client = self.servers.get(entry.server)
             if client is None or not client.alive:
                 return (f"ERROR: the '{entry.server}' server is not running, so "
                         f"'{entry.remote_name}' could not be called. Do not "
                         f"retry it; use a JARVIS tool or say it is unavailable.")
-            # The client is blocking sockets-and-pipes work; off-thread it so
-            # the HUD and the voice loop keep running while a server thinks.
-            text, is_error = await asyncio.to_thread(
-                client.call_tool, entry.remote_name, dict(call.arguments or {}))
+            text, is_error = await self._call(client, entry, dict(call.arguments or {}))
             if is_error:
                 return (f"ERROR from the '{entry.server}' server: {text}. That is "
                         f"the server's own message — decide whether to try a "
@@ -322,3 +392,29 @@ class McpRegistry:
             return text
 
         return execute
+
+    @staticmethod
+    async def _call(client: StdioMcpClient, entry: McpToolEntry, arguments: dict) -> "tuple[str, bool]":
+        """One call, in a thread: the client blocks, and the HUD and the voice loop must not.
+
+        Progress goes to the card of the step it belongs to, or to one of its own, through
+        tool_events, which holds it back to two a second and carries a percentage and no
+        words. A cancelled run, or a queued step told to stop, ends the server."""
+        step = tool_events.current()
+        feed = step or tool_events.ToolFeed(re.sub(r"\W", "_", entry.name.lower())[:40]).start()
+        gone, status = threading.Event(), "failed"
+        work = asyncio.ensure_future(asyncio.to_thread(
+            client.call_tool, entry.remote_name, arguments, stops=(gone, feed.stop),
+            progress=lambda percent: feed.progress("working", percent)))
+        try:
+            text, is_error = await asyncio.shield(work)
+            status = "failed" if is_error else "done"
+            return text, is_error
+        except asyncio.CancelledError:
+            status = "cancelled"
+            gone.set()
+            await asyncio.wait({work}, timeout=STOP_WAIT_S)
+            raise
+        finally:
+            if step is None:
+                feed.result(status)

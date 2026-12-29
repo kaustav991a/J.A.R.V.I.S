@@ -219,10 +219,12 @@ class AmbientVisionDaemon(SensorDaemon):
             return None
         if self.model is None:
             try:
-                from ultralytics import YOLO
+                from modules import boot_disk
+                with boot_disk.turn("room camera"):
+                    from ultralytics import YOLO
 
-                print("[AMBIENT VISION] Loading YOLOv8n...", flush=True)
-                self.model = YOLO("yolov8n.pt")
+                    print("[AMBIENT VISION] Loading YOLOv8n...", flush=True)
+                    self.model = YOLO("yolov8n.pt")
             except Exception as e:
                 print(f"[AMBIENT VISION] Error loading YOLO: {e}")
                 self._yolo_failed = True

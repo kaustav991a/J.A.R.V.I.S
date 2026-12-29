@@ -36,14 +36,19 @@ a black box that returns one string at the end.
 
 from __future__ import annotations
 
+import asyncio
+import atexit
 import os
 import re
+import threading
+import time
 from typing import Any
 
 from modules import (agent_confirm, agent_core, agent_metrics, agent_skills,
                      agent_subagents, agent_yield)
 from modules.agent_core import AgentLimits, Decision
 from modules.agent_search import CompositeRegistry, ToolShelf
+from modules.log_redact import redact_foreign
 from modules.tool_calls import ToolCall
 
 #: Feature flag. OFF by default — the one-shot path stays the default everywhere.
@@ -266,6 +271,10 @@ def system_prompt(skills=None) -> str:
 
 
 _mcp = None
+_mcp_lock = threading.Lock()
+#: After a try in which no server came up, the next run does not wait for them again before this.
+MCP_RETRY_S = 300.0
+_mcp_not_before = float("-inf")
 
 
 def mcp_enabled(env: dict | None = None) -> bool:
@@ -277,16 +286,42 @@ def mcp_enabled(env: dict | None = None) -> bool:
 
 
 def mcp_registry(config_path=None):
-    """Connected MCP servers, started once per process.
+    """Connected MCP servers, started once per process. BLOCKING, for up to 50 s: a
+    handshake and a list of tools from programs somebody else wrote. Never on the event loop.
 
     Servers are long-lived subprocesses, so they are NOT restarted per run —
     a filesystem server respawned on every command would spend more time
-    starting than serving. `None` when nothing is configured, which is the
-    normal state.
+    starting than serving. One that has ended is started again. `None` when nothing
+    is configured, which is the normal state.
     """
-    global _mcp
-    if _mcp is not None and config_path is None:
+    global _mcp, _mcp_not_before
+    if config_path is not None:
+        return _connect_mcp(config_path)
+    with _mcp_lock:                 # two runs at once must not start everything twice
+        if _mcp is not None:
+            _mcp.revive()
+        elif time.monotonic() >= _mcp_not_before:
+            _mcp_not_before = time.monotonic() + MCP_RETRY_S
+            _mcp = _connect_mcp(None)
+            if _mcp is not None:
+                atexit.register(close_mcp)
         return _mcp
+
+
+def close_mcp() -> None:
+    """J.A.R.V.I.S. stops: every server, and whatever it has started, is ended."""
+    global _mcp
+    if _mcp_lock.acquire(timeout=2.0):          # a connect in progress ends with the process
+        try:
+            registry, _mcp = _mcp, None
+        finally:
+            _mcp_lock.release()
+        if registry is not None:
+            registry.close()
+
+
+def _connect_mcp(config_path):
+    global _mcp_not_before
     from pathlib import Path
 
     from modules import mcp_bridge
@@ -294,6 +329,7 @@ def mcp_registry(config_path=None):
         Path(__file__).resolve().parent.parent / "mcp_servers.json"
     config = mcp_bridge.load_config(path)
     if not config:
+        _mcp_not_before = float("-inf")         # nothing was tried, so nothing is held back
         return None
     registry = mcp_bridge.McpRegistry()
     # `connect_all` SPAWNS SUBPROCESSES. A raise partway through used to leave
@@ -304,7 +340,7 @@ def mcp_registry(config_path=None):
     try:
         registry.connect_all(config)
     except Exception as exc:  # noqa: BLE001 — MCP is optional; the run is not
-        print(f"[AGENT] mcp: connect failed ({exc}) — continuing with local "
+        print(f"[AGENT] mcp: connect failed ({redact_foreign(exc)}) — continuing with local "
               f"tools only.", flush=True)
         try:
             registry.close()
@@ -314,8 +350,6 @@ def mcp_registry(config_path=None):
     if not registry.names():
         registry.close()
         return None
-    if config_path is None:
-        _mcp = registry
     return registry
 
 
@@ -559,6 +593,10 @@ def make_away_authorizer(registry, send, goal: str, *, parked: list,
         decision = base(call)
         if decision.allowed or entry is None or entry.tier != "CONFIRM":
             return decision
+        # A tool of an external server cannot be parked: the queue runs J.A.R.V.I.S.'s own
+        # actions and nothing else. The refusal says that he has to be there.
+        if getattr(entry, "server", None):
+            return decision
         # A CONFIRM tool called with arguments missing is the model's mistake, not
         # something to wake the owner about — let the base refusal stand so the
         # loop spends its repair on the real problem.
@@ -642,7 +680,9 @@ async def run_agent_command(
     # evicted and governed by the code that already does it for local ones.
     # That is the constraint that does not move: an MCP server is not a trusted
     # caller, so it does not get a softer check than `action_engine` gets.
-    mcp = mcp_registry() if mcp_enabled() else None
+    # In a thread: a server may take 20 s to say hello and 30 s to list its tools, and
+    # his voice and /health live on this loop.
+    mcp = await asyncio.to_thread(mcp_registry) if mcp_enabled() else None
     searchable = registry if mcp is None else CompositeRegistry(registry, mcp)
     if mcp is not None:
         print(f"[AGENT] mcp: {len(mcp.names())} external tool(s) from "

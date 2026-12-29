@@ -1182,8 +1182,10 @@ class GestureDaemon:
 
             landmarker = None
             try:
-                import mediapipe as mp
-                from mediapipe.tasks.python import BaseOptions, vision
+                from modules import boot_disk
+                with boot_disk.turn("hand control"):
+                    import mediapipe as mp
+                    from mediapipe.tasks.python import BaseOptions, vision
                 landmarker = vision.HandLandmarker.create_from_options(
                     vision.HandLandmarkerOptions(
                         base_options=BaseOptions(model_asset_path=MODEL_PATH),

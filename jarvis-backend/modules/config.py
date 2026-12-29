@@ -146,6 +146,8 @@ class Settings(BaseSettings):
     jarvis_stt_engine: Annotated[str, BeforeValidator(_stt_engine)] = "auto"
     jarvis_whisper_port: Annotated[int, BeforeValidator(_whisper_port)] = WHISPER_PORT
     jarvis_whisper_prompt: str = ""                        # empty = one sentence with the owner and the city
+    # how long Whisper lets the embedder have the disk first; it starts as soon as that is done
+    jarvis_whisper_after_embedder_s: Annotated[int, BeforeValidator(_whole(600, 0, 3600))] = 600
     jarvis_audio_in_device: str = ""                       # empty = system default
     # eyes
     jarvis_cam_sources: str = ""

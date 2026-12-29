@@ -33,7 +33,7 @@ def check(cond, label):
 @contextlib.contextmanager
 def desk(how="works", limits=None, **kw):
     """A desk whose server has not been started. The module's numbers are put back at the end."""
-    names = ("WARM_UP_S", "AFTER_S")
+    names = ("WARM_UP_S",)
     saved = {n: getattr(ws, n) for n in names if hasattr(ws, n)}
     with w.Desk(how=how, start=False, **kw) as d:
         for n, v in (limits or {}).items():
@@ -107,7 +107,7 @@ def t_one_at_a_time_on_the_disk():
     with desk() as d:
         d.server.start(after=None)
         check(until(d.server.ready), "nor does one that was never started")
-    with desk(limits={"AFTER_S": 0.4}) as d:
+    with desk(whisper_after_embedder_s="1") as d:
         th, done = reader(20)
         d.server.start(after=th)
         check(until(d.server.ready) and th.is_alive(), "one that never ends is not waited for for ever")

@@ -1780,6 +1780,8 @@ async def lifespan(app: FastAPI):
         await _bounded(_VOICE_SESSION.close(), "voice_session")
     await _bounded(asyncio.to_thread(kokoro_tts.voice.unload), "local_voice")
     await _bounded(asyncio.to_thread(whisper_stt.server.stop), "whisper_server")
+    from modules import agent_runner as _agent_runner
+    await _bounded(asyncio.to_thread(_agent_runner.close_mcp), "mcp_servers")
     if _audio_stack is not None:
         await _bounded(_vs.stop_audio_stack(_audio_stack), "audio_stack")
     if _screen_ctx is not None:
@@ -2245,6 +2247,12 @@ async def health_summary():
 @app.get("/api/actions/runtime")
 async def actions_runtime():
     """Returns ActionEngine runtime state and recent trace events."""
+    # A trace holds the target and the result of an action: whom he wrote to, what was found.
+    # Behind any lock there is none, as with /api/tasks.
+    from modules import absence_lock
+    if absence_lock.desk_locked():
+        return JSONResponse(status_code=423, content={
+            "state": "LOCKED", "trace_id": None, "recent_traces": [], "locked": True, "reason": "desk_locked"})
     try:
         return await asyncio.to_thread(engine.get_runtime_telemetry)
     except Exception as e:

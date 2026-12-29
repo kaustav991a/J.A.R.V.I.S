@@ -35,9 +35,10 @@ HERE = Path(__file__).resolve().parent
 FAKE = [sys.executable, str(HERE / "test_mcp_server_fake.py")]
 
 
-def server(*flags, name="fake", tier=None, timeout=None):
+def server(*flags, name="fake", tier=None, timeout=None, tools=None):
     entry = {"name": name, "command": FAKE + list(flags), "env": None,
-             "cwd": None, "tier": tier, "timeout": timeout}
+             "cwd": None, "tier": tier, "timeout": timeout,
+             "tools": tools or ["echo", "add", "helpful"]}
     return entry
 
 
@@ -122,7 +123,9 @@ def test_a_hanging_server_times_out_the_call_not_the_run():
             assert "within 1s" in str(exc)
         else:
             raise AssertionError("a hanging server did not time out")
-        assert client.alive, "the session died instead of failing the call"
+        # M4B: nobody knows what it was doing, so it is ended with all it started.
+        # McpRegistry.revive() starts it again; test_m4b_mcp.py has the rest.
+        assert not client.alive, "a server that hangs was left running"
     finally:
         client.close()
 
@@ -133,7 +136,7 @@ def test_a_server_that_exits_mid_call_is_reported_not_hung():
     try:
         client.start()
         text, is_error = client.call_tool("echo", {"text": "x"})
-        assert is_error and "exited" in text
+        assert is_error and "exited" in text and "gone" in text
     finally:
         client.close()
 
@@ -164,20 +167,22 @@ def test_a_broken_config_is_ignored_rather_than_fatal():
 
 def test_a_string_command_is_rejected_at_config_time():
     path = tmpfile(json.dumps({"servers": [
-        {"name": "fs", "command": "npx -y server-filesystem F:\\work"}]}))
+        {"name": "fs", "enabled": True, "tools": ["a"],
+         "command": "npx -y server-filesystem F:\\work"}]}))
     assert mb.load_config(path) == []
 
 
 def test_a_disabled_server_is_not_started():
     path = tmpfile(json.dumps({"servers": [
-        {"name": "fs", "command": ["npx"], "enabled": False}]}))
+        {"name": "fs", "command": ["npx"], "tools": ["a"], "enabled": False}]}))
     assert mb.load_config(path) == []
 
 
 def test_an_unusable_server_name_is_skipped():
     path = tmpfile(json.dumps({"servers": [
-        {"name": "../evil", "command": ["npx"]}]}))
-    assert mb.load_config(path) == []
+        {"name": "../evil", "command": ["npx"], "tools": ["a"], "enabled": True},
+        {"name": "fine", "command": ["npx"], "tools": ["a"], "enabled": True}]}))
+    assert [e["name"] for e in mb.load_config(path)] == ["fine"]
 
 
 # ── governance: the constraint that does not move ───────────────────────────
@@ -390,7 +395,7 @@ def test_a_failed_server_is_recorded_rather_than_silently_absent():
     try:
         assert reg.connect({"name": "ghost", "command": ["definitely-not-a-binary"],
                             "env": None, "cwd": None, "tier": None,
-                            "timeout": None}) is False
+                            "timeout": None, "tools": ["a"]}) is False
         assert "ghost" in reg.failures
     finally:
         reg.close()

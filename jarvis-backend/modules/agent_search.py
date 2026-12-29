@@ -184,6 +184,26 @@ class CompositeRegistry:
                 for d in (self.primary.defs([name]) if name in local_names
                           else self.secondary.defs([name]))]
 
+    # The desk authorizer asks for these two before it asks HIM. They were missing until
+    # M4B, so every CONFIRM call to an external tool ended in an AttributeError.
+    def missing_required(self, call) -> list[str]:
+        if self.primary.get(call.name) is not None:
+            return self.primary.missing_required(call)
+        entry = self.secondary.get(call.name)
+        needed = entry.input_schema.get("required") if entry is not None else None
+        args = call.arguments or {}
+        return [str(r) for r in needed if args.get(r) in (None, "")] if isinstance(needed, list) else []
+
+    def to_payload(self, call) -> dict:
+        """For the question. An external call is never handed to `action_engine`; what he
+        is asked about is which tool of which server."""
+        if self.primary.get(call.name) is not None:
+            return self.primary.to_payload(call)
+        entry = self.secondary.get(call.name)
+        if entry is None:
+            raise KeyError(f"unknown tool '{call.name}'")
+        return {"action_type": entry.action_type, "target": f"{entry.remote_name} on the '{entry.server}' server"}
+
     def authorizer(self, allow_confirm: bool = False):
         """Local calls take the local path; foreign calls are gated on the tier
         governance gave `mcp_call`, which is the whole of §6.8.3's first

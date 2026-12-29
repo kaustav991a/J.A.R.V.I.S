@@ -7,6 +7,7 @@ JARVIS_STT_ENGINE      auto     (default) Google; this one when Google fails or 
                        whisper  this one; Google when it is not there
                        google   Google only, this one is never started
 JARVIS_WHISPER_PORT    8178
+JARVIS_WHISPER_AFTER_EMBEDDER_S    600: how long the start waits for the embedder at most
 JARVIS_WHISPER_PROMPT  instead of prompt()
 
 It is faster than Google (0.7 to 0.8 s) and still not first. 45 real sentences, read by synthetic voices,
@@ -58,8 +59,6 @@ ANSWER_S = 8.0
 WARM_UP_S = 60.0
 #: After a start that failed, or a server that died, it is tried again after this, by itself.
 RETRY_S = 300.0
-#: How long the start waits for the other big reader of the same disk. That took 88 s, cold.
-AFTER_S = 240.0
 #: Less speech than this in a clip, and Whisper is not asked. "Yes" has 380 ms. It was 200,
 #: and a clip with 192 ms, in which the wake word had just been heard, was not asked about
 #: (desk-20261228-160246.log).
@@ -77,6 +76,17 @@ def engine() -> str:
         return get_settings().jarvis_stt_engine
     except Exception:  # noqa: BLE001 -- another broken setting must not make him deaf
         return "auto"
+
+
+def after_embedder_s() -> float:
+    """How long the start waits for the other big reader of the same disk. That took 88 s cold
+    in one run and 374 s in another (desk-20261229-152246.log), where 240 s were not enough and
+    the two read against each other for the last two and a half minutes."""
+    try:
+        from modules.config import get_settings
+        return float(get_settings().jarvis_whisper_after_embedder_s)
+    except Exception:  # noqa: BLE001
+        return 600.0
 
 
 def prompt() -> str:
@@ -208,9 +218,12 @@ class WhisperServer:
             self._thread.start()
 
     def _launch(self, after: Optional[threading.Thread] = None) -> None:
-        latest = time.monotonic() + AFTER_S
-        while after is not None and after.is_alive() and self._allowed and time.monotonic() < latest:
+        begun, most = time.monotonic(), after_embedder_s()
+        while after is not None and after.is_alive() and self._allowed and time.monotonic() - begun < most:
             after.join(0.2)
+        if after is not None and self._allowed:
+            _log.info("whisper starts", waited_s=round(time.monotonic() - begun),
+                      embedder="still loading" if after.is_alive() else "done")
         if not self._load():
             self._retry_later()
 

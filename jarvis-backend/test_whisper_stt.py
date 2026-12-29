@@ -46,7 +46,7 @@ import speech_recognition as sr  # noqa: E402
 
 from modules import local_stt, ram_budget, stt_route, whisper_stt  # noqa: E402
 
-VARS = ("JARVIS_STT_ENGINE", "JARVIS_WHISPER_PORT", "JARVIS_WHISPER_PROMPT", "JARVIS_OWNER", "JARVIS_CITY", "JARVIS_STT_LANG")
+VARS = ("JARVIS_STT_ENGINE", "JARVIS_WHISPER_PORT", "JARVIS_WHISPER_PROMPT", "JARVIS_WHISPER_AFTER_EMBEDDER_S", "JARVIS_OWNER", "JARVIS_CITY", "JARVIS_STT_LANG")
 SAID = " Open the *thud* note-pad, please.\\n"
 HEARD = "Open the note-pad please"
 _checks = 0
